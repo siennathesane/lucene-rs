@@ -2,7 +2,7 @@
 # Alternating Rust/Lucene latency runs (3 rounds) on term/AND/OR and phrase query sets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-CP="java/classes:jars/lucene-core-10.5.2.jar:jars/lucene-analysis-common-10.5.2.jar"
+CP="java/classes:jars/lucene-core-10.6.1.jar:jars/lucene-analysis-common-10.6.1.jar"
 JAVA="java -Xms4g -Xmx4g --add-modules jdk.incubator.vector -cp $CP Bench"
 mkdir -p results
 for r in 1 2 3; do

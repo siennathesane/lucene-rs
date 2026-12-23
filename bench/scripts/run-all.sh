@@ -3,7 +3,7 @@
 # Run from anywhere; needs java/javac 21+, cargo, uv, curl. About 4 GB of disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-V=10.5.2
+V=10.6.1
 mkdir -p jars data results
 for a in lucene-core lucene-analysis-common; do
   [ -f jars/$a-$V.jar ] || curl -sSL -o jars/$a-$V.jar https://repo1.maven.org/maven2/org/apache/lucene/$a/$V/$a-$V.jar
