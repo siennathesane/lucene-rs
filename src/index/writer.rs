@@ -233,6 +233,7 @@ impl IndexWriter {
         if let Some(r) = self.readers.get(name) {
             return Ok(r.clone());
         }
+        #[allow(clippy::arc_with_non_send_sync)]
         let r = Arc::new(SegmentReader::open(&self.dir, name, 0)?);
         self.readers.insert(name.to_string(), r.clone());
         Ok(r)

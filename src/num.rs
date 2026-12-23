@@ -17,6 +17,7 @@ pub const fn usize_from(v: u32) -> usize {
 /// `usize` to `u64` (lossless on every supported target).
 #[allow(clippy::as_conversions)]
 #[inline]
+#[allow(dead_code)]
 pub const fn u64_from(v: usize) -> u64 {
     v as u64
 }

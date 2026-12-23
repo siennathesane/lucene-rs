@@ -250,7 +250,8 @@ pub(crate) fn merge_segments(
     for (r, map) in readers.iter().zip(&maps) {
         for (d, new) in (0..r.max_doc()).zip(map) {
             if new.is_some() {
-                stored.add_raw(r.stored_raw(d)?);
+                let rec = r.stored_raw(d)?;
+                stored.add_raw(&rec);
             }
         }
     }

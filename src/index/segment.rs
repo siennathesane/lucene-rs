@@ -245,11 +245,17 @@ enum DvStore {
 }
 
 /// An open, immutable segment plus its current deletions.
+///
+/// The stored-fields chunk cache is a `RefCell`, so a reader is not `Sync` yet; M6's
+/// concurrent search swaps it for shared immutable chunks.
+#[allow(clippy::arc_with_non_send_sync)]
 pub struct SegmentReader {
     dvm: Option<Mmap>,
     dv: DvStore,
     pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
     vec: Option<(Mmap, BTreeMap<u32, crate::index::vector::VectorField>)>,
+    stored_index: crate::index::stored::StoredIndex,
+    stored_cache: std::cell::RefCell<(u32, Vec<u8>)>,
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -296,6 +302,7 @@ impl SegmentReader {
             }
             None => None,
         };
+        let stored_index = crate::index::stored::StoredIndex::parse(&fdx, info.max_doc)?;
         let dv = match dvm.as_ref() {
             Some(data) if info.format_version >= 3 => {
                 DvStore::Mmap(doc_values::parse_columns(data, info.max_doc, &info.fields)?.columns)
@@ -310,7 +317,7 @@ impl SegmentReader {
         check_header(&pos, POS_CODEC, VERSION, ".pos")?;
         check_header(&tim, TIM_CODEC, VERSION, ".tim")?;
         check_header(&nrm, NRM_CODEC, VERSION, ".nrm")?;
-        StoredFieldsReader::open(&fdt, &fdx, info.max_doc)?;
+        crate::index::stored::check_fdt(&fdt)?;
         let mut terms = HashMap::new();
         for f in info.fields.iter() {
             let Some(s) = info.field_stats(f.number) else {
@@ -346,6 +353,8 @@ impl SegmentReader {
             dv,
             pts,
             vec,
+            stored_index,
+            stored_cache: std::cell::RefCell::new((u32::MAX, Vec::new())),
             numeric,
             info,
             del_gen,
@@ -647,8 +656,8 @@ impl SegmentReader {
         )?)
     }
 
-    pub(crate) fn stored_raw(&self, doc: u32) -> Result<&[u8]> {
-        StoredFieldsReader::open(&self.fdt, &self.fdx, self.info.max_doc)?.raw(doc)
+    pub(crate) fn stored_raw(&self, doc: u32) -> Result<Vec<u8>> {
+        StoredFieldsReader::open(&self.fdt, &self.stored_index, &self.stored_cache)?.raw(doc)
     }
 
     /// The stored fields of `doc` (segment-local ID).
@@ -657,8 +666,8 @@ impl SegmentReader {
     /// [`Error::Corrupt`](crate::Error::Corrupt) if the stored fields are damaged, or
     /// `IllegalArgument`-style corruption errors for out-of-range doc IDs.
     pub fn document(&self, doc: u32) -> Result<Document> {
-        let values =
-            StoredFieldsReader::open(&self.fdt, &self.fdx, self.info.max_doc)?.document(doc)?;
+        let values = StoredFieldsReader::open(&self.fdt, &self.stored_index, &self.stored_cache)?
+            .document(doc)?;
         let mut d = Document::new();
         for (number, value) in values {
             let name = self

@@ -51,13 +51,16 @@ public class Indexer {
     boolean docValues = false;
     boolean points = false;
     int vectorsDim = 0;
+    boolean storedBody = false;
     for (int i = 0; i < args.length; i++) {
       if (args[i].equals("--positions")) positions = true;
       if (args[i].equals("--doc-values")) docValues = true;
       if (args[i].equals("--points")) points = true;
+      if (args[i].equals("--stored-body")) storedBody = true;
       if (args[i].equals("--vectors") && i + 1 < args.length) vectorsDim = Integer.parseInt(args[i + 1]);
     }
     ft.setIndexOptions(positions ? IndexOptions.DOCS_AND_FREQS_AND_POSITIONS : IndexOptions.DOCS_AND_FREQS);
+    ft.setStored(storedBody);
     ft.freeze();
 
     IndexWriterConfig iwc = new IndexWriterConfig(analyzer);
