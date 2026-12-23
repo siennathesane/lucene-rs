@@ -114,8 +114,8 @@ fn numeric_ranges_sorting_and_lifecycle() {
             .score
             .to_bits()
     );
-    w.delete_documents(Term::new("id", "b"));
-    w.update_document(Term::new("id", "d"), &doc("d", Some(0)))
+    w.delete_documents(&Term::new("id", "b"));
+    w.update_document(&Term::new("id", "d"), &doc("d", Some(0)))
         .unwrap();
     w.force_merge(1).unwrap();
     w.commit().unwrap();
@@ -153,7 +153,7 @@ fn doubles_keywords_and_rejected_update() {
     }
     assert!(
         w.update_document(
-            Term::new("id", "a"),
+            &Term::new("id", "a"),
             &doc("a", None).with(Field::numeric_f64("price", f64::NAN, Store::No))
         )
         .is_err()

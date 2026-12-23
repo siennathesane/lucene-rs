@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 const WRITE_LOCK: &str = "write.lock";
 
@@ -84,14 +85,20 @@ impl IndexWriterConfig {
 }
 
 /// The writer's mutable state, mutex-guarded so [`IndexWriter`] is callable from
-/// concurrent indexing threads (Lucene's thread-safe `IndexWriter`; document processing
-/// itself serializes on the lock).
+/// concurrent indexing threads. Document processing does NOT touch this lock: each
+/// indexing thread appends to its own [`ThreadBuffer`] (Lucene's
+/// `DocumentsWriterPerThread`) and only flushes take the state lock briefly.
 struct WriterState {
     infos: SegmentInfos,
+    /// Shared field schema: every flushed segment's fields merge in here, so
+    /// `load_field_infos` and merges see the union.
     field_infos: FieldInfos,
-    buffer: DocumentsBuffer,
-    /// (term, number of buffered docs when the delete was issued)
-    pending_deletes: Vec<(Term, u32)>,
+    /// (term, doc watermark, segment bound, visible segments): applied on the next
+    /// flush. `Some(seg)` binds the delete to the first `watermark` docs of that
+    /// segment (a per-thread buffer's own segment); `None` covers exactly the segments
+    /// that existed when the delete was issued (the snapshot), never segments flushed
+    /// afterwards — later docs are covered by their own buffers' bound copies.
+    pending_deletes: Vec<(Term, u32, Option<String>, Vec<String>)>,
     readers: HashMap<String, Arc<SegmentReader>>,
     live: HashMap<String, LiveDocs>,
     dirty_live: HashSet<String>,
@@ -103,18 +110,33 @@ struct WriterState {
     changed: bool,
 }
 
+/// One indexing thread's segment builder (Lucene's `DocumentsWriterPerThread`): document
+/// processing appends here under this buffer's OWN lock, so concurrent threads never
+/// contend. Carries the thread's field-schema copy (segments are self-describing in
+/// `.si`, so per-thread field numbers are consistent) and the deletes that were issued
+/// while this buffer held docs — a delete must not reach documents added after it.
+struct ThreadBuffer {
+    buffer: DocumentsBuffer,
+    field_infos: Option<FieldInfos>,
+    /// (term, number of docs buffered here when the delete was issued)
+    pending_deletes: Vec<(Term, u32)>,
+}
+
 /// Writes an index in a directory.
 ///
 /// One writer per directory at a time (enforced with an OS lock on `write.lock`); the
-/// writer is thread-safe — concurrent [`IndexWriter::add_document`] calls serialize on
-/// the internal state lock. Changes become visible to other processes after
-/// [`IndexWriter::commit`]; in-process readers see flushed state via
-/// [`IndexWriter::get_reader`]. Dropping a writer without committing discards
+/// writer is thread-safe — concurrent [`IndexWriter::add_document`] calls append to
+/// per-thread buffers and never contend on shared state. Changes become visible to
+/// other processes after [`IndexWriter::commit`]; in-process readers see flushed state
+/// via [`IndexWriter::get_reader`]. Dropping a writer without committing discards
 /// uncommitted changes.
 pub struct IndexWriter {
     dir: PathBuf,
     config: IndexWriterConfig,
     state: Mutex<WriterState>,
+    /// Registered per-thread buffers; flush drains all of them. The registry lock is
+    /// taken only on thread registration and at flush.
+    buffers: Mutex<HashMap<thread::ThreadId, Arc<Mutex<ThreadBuffer>>>>,
     _lock: File,
 }
 
@@ -171,7 +193,6 @@ impl IndexWriter {
             state: Mutex::new(WriterState {
                 infos,
                 field_infos: FieldInfos::default(),
-                buffer: DocumentsBuffer::new(),
                 pending_deletes: Vec::new(),
                 readers: HashMap::new(),
                 live: HashMap::new(),
@@ -180,6 +201,7 @@ impl IndexWriter {
                 pending_liv: Vec::new(),
                 changed,
             }),
+            buffers: Mutex::new(HashMap::new()),
             _lock: lock,
         };
         w.load_field_infos()?;
@@ -221,44 +243,133 @@ impl IndexWriter {
     /// Live documents, including buffered ones (buffered deletes are not yet applied).
     #[must_use]
     pub fn num_docs(&self) -> u64 {
-        let Ok(state) = self.state.lock() else {
-            return 0; // poisoned writer: report the committed fallback
-        };
-        state
-            .infos
-            .num_docs()
-            .saturating_add(u64::from(state.buffer.max_doc))
+        let mut buffered = 0u64;
+        if let Ok(reg) = self.buffers.lock() {
+            for buf in reg.values() {
+                if let Ok(tb) = buf.lock() {
+                    buffered = buffered.saturating_add(u64::from(tb.buffer.max_doc));
+                }
+            }
+        }
+        if let Ok(state) = self.state.lock() {
+            return state.infos.num_docs().saturating_add(buffered);
+        }
+        buffered // poisoned writer: report the buffered fallback
     }
 
-    /// Buffers a document; may flush a segment (and merge) when the buffer is full.
-    /// Thread-safe: concurrent calls serialize on the writer's state lock.
+    /// The calling thread's buffer, registered on first use. The hot path takes only
+    /// the registry lock (a lookup) and the buffer's own lock — never the state lock.
+    /// Lock order note: the state lock must never be taken while holding the registry
+    /// lock (flush takes state first, then the registry).
+    fn thread_buffer(&self) -> Result<Arc<Mutex<ThreadBuffer>>> {
+        let id = thread::current().id();
+        if let Ok(reg) = self.buffers.lock()
+            && let Some(existing) = reg.get(&id)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let base = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?
+            .field_infos
+            .clone();
+        let mut reg = self
+            .buffers
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Ok(Arc::clone(reg.entry(id).or_insert_with(|| {
+            Arc::new(Mutex::new(ThreadBuffer {
+                buffer: DocumentsBuffer::new(),
+                field_infos: Some(base),
+                pending_deletes: Vec::new(),
+            }))
+        })))
+    }
+
+    /// Drains one thread buffer into its own segment (if it holds docs), binding its
+    /// local deletes to that segment and committing the buffer's field schema to the
+    /// shared one. The state lock is held by the caller; the buffer lock is taken here,
+    /// never the other way around.
+    fn flush_one_buffer(
+        state: &mut WriterState,
+        dir: &Path,
+        tb: &Arc<Mutex<ThreadBuffer>>,
+    ) -> Result<()> {
+        let Ok(mut b) = tb.lock() else {
+            return Err(Error::Corrupt("thread buffer poisoned".into()));
+        };
+        let infos = b
+            .field_infos
+            .take()
+            .unwrap_or_else(|| state.field_infos.clone());
+        if b.buffer.is_empty() {
+            b.field_infos = Some(infos);
+            return Ok(());
+        }
+        let name = state.infos.new_segment_name();
+        let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
+        let info = buffer.flush(dir, name.clone(), &infos)?;
+        for f in info.fields.iter() {
+            state.field_infos.insert(f.clone())?;
+        }
+        state.infos.segments.push(SegmentCommitInfo {
+            name: name.clone(),
+            max_doc: info.max_doc,
+            del_gen: 0,
+            del_count: 0,
+        });
+        state.pending_segments.push(name.clone());
+        state.changed = true;
+        // deletes issued while this buffer held docs: bound to this segment's
+        // first-`watermark` docs (committed segments are covered by the unbound
+        // copies recorded at delete time)
+        for (term, upto) in b.pending_deletes.drain(..) {
+            state
+                .pending_deletes
+                .push((term, upto, Some(name.clone()), Vec::new()));
+        }
+        // re-seed the thread's schema from the merged shared one: a fresh default
+        // would let the next segment re-register a field with a different type
+        b.field_infos = Some(state.field_infos.clone());
+        Ok(())
+    }
+
+    /// Buffers a document into the calling thread's own segment builder; may flush that
+    /// builder (and merge) when it exceeds the RAM/doc limits. Thread-safe: concurrent
+    /// calls append to per-thread buffers and never contend on shared state.
     ///
     /// # Errors
     /// [`Error::IllegalArgument`] for an invalid document (e.g. a field indexed
     /// inconsistently), or I/O errors from an automatic flush.
     pub fn add_document(&self, doc: &Document) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        {
-            let analyzer = self.config.analyzer.clone();
-            let WriterState {
-                buffer,
-                field_infos,
-                ..
-            } = &mut *state;
-            buffer.add_document(doc, &*analyzer, field_infos)?;
-        }
-        state.changed = true;
+        let buf = self.thread_buffer()?;
         let ram_limit = usize_from(self.config.ram_buffer_size_mb).saturating_mul(1 << 20);
-        let over_ram = state.buffer.ram_bytes_used() > ram_limit;
-        let over_docs = self
-            .config
-            .max_buffered_docs
-            .is_some_and(|n| state.buffer.max_doc >= n);
+        let (over_ram, over_docs) = {
+            let Ok(mut tb) = buf.lock() else {
+                return Err(Error::Corrupt("thread buffer poisoned".into()));
+            };
+            let analyzer = self.config.analyzer.clone();
+            let mut infos = tb.field_infos.take().unwrap_or_else(FieldInfos::default);
+            // restore the schema even on error: validate() mutates its own clone, so
+            // `infos` is unchanged when add fails — losing it would strand the buffer's
+            // buffered docs with no field schema at flush
+            let res = tb.buffer.add_document(doc, &*analyzer, &mut infos);
+            tb.field_infos = Some(infos);
+            res?;
+            (
+                tb.buffer.ram_bytes_used() > ram_limit,
+                self.config
+                    .max_buffered_docs
+                    .is_some_and(|n| tb.buffer.max_doc >= n),
+            )
+        };
         if over_ram || over_docs {
-            Self::flush_state(&mut state, &self.dir)?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+            Self::flush_one_buffer(&mut state, &self.dir, &buf)?;
             Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         }
         Ok(())
@@ -266,48 +377,50 @@ impl IndexWriter {
 
     /// Deletes all documents containing `term` (including buffered ones added before this
     /// call). Applied on the next flush or commit.
-    pub fn delete_documents(&self, term: Term) {
+    pub fn delete_documents(&self, term: &Term) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let upto = state.buffer.max_doc;
-        state.pending_deletes.push((term, upto));
-        state.changed = true;
+        let visible: Vec<String> = state
+            .infos
+            .segments
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        state
+            .pending_deletes
+            .push((term.clone(), u32::MAX, None, visible));
+        drop(state);
+        if let Ok(reg) = self.buffers.lock() {
+            for buf in reg.values() {
+                if let Ok(mut tb) = buf.lock() {
+                    let upto = tb.buffer.max_doc;
+                    tb.pending_deletes.push((term.clone(), upto));
+                }
+            }
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.changed = true;
+        }
     }
 
     /// Atomically deletes documents containing `term` and adds `doc`.
     ///
     /// # Errors
     /// As for [`IndexWriter::add_document`].
-    pub fn update_document(&self, term: Term, doc: &Document) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+    pub fn update_document(&self, term: &Term, doc: &Document) -> Result<()> {
         {
-            crate::index::buffer::validate(doc, &mut state.field_infos.clone())?;
-            let upto = state.buffer.max_doc;
-            state.pending_deletes.push((term, upto));
-            state.changed = true;
-            let analyzer = self.config.analyzer.clone();
-            let WriterState {
-                buffer,
-                field_infos,
-                ..
-            } = &mut *state;
-            buffer.add_document(doc, &*analyzer, field_infos)?;
+            // validate against the calling thread's schema FIRST: a rejected update
+            // must not delete the document it was meant to replace
+            let buf = self.thread_buffer()?;
+            let Ok(tb) = buf.lock() else {
+                return Err(Error::Corrupt("thread buffer poisoned".into()));
+            };
+            let mut infos = tb.field_infos.clone().unwrap_or_default();
+            crate::index::buffer::validate(doc, &mut infos)?;
         }
-        let ram_limit = usize_from(self.config.ram_buffer_size_mb).saturating_mul(1 << 20);
-        let over_ram = state.buffer.ram_bytes_used() > ram_limit;
-        let over_docs = self
-            .config
-            .max_buffered_docs
-            .is_some_and(|n| state.buffer.max_doc >= n);
-        if over_ram || over_docs {
-            Self::flush_state(&mut state, &self.dir)?;
-            Self::maybe_merge(&self.config, &mut state, &self.dir)?;
-        }
-        Ok(())
+        self.delete_documents(term);
+        self.add_document(doc)
     }
 
     /// Deletes every document (on the next commit).
@@ -315,7 +428,6 @@ impl IndexWriter {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.buffer = DocumentsBuffer::new();
         state.pending_deletes.clear();
         state.infos.segments.clear();
         state.readers.clear();
@@ -324,6 +436,15 @@ impl IndexWriter {
         state.pending_segments.clear();
         state.pending_liv.clear();
         state.changed = true;
+        drop(state);
+        if let Ok(reg) = self.buffers.lock() {
+            for buf in reg.values() {
+                if let Ok(mut tb) = buf.lock() {
+                    tb.buffer = DocumentsBuffer::new();
+                    tb.pending_deletes.clear();
+                }
+            }
+        }
     }
 
     /// A non-commit reader over the writer's current state, INCLUDING flushed-but-
@@ -383,34 +504,46 @@ impl IndexWriter {
             .state
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, &self.dir)
+        let mut reg = self
+            .buffers
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, Some(&mut reg), &self.dir)
     }
 
-    fn flush_state(state: &mut WriterState, dir: &Path) -> Result<()> {
-        let new_segment = if state.buffer.is_empty() {
-            None
-        } else {
-            let name = state.infos.new_segment_name();
-            let buffer = std::mem::replace(&mut state.buffer, DocumentsBuffer::new());
-            let info = buffer.flush(dir, name.clone(), &state.field_infos)?;
-            state.infos.segments.push(SegmentCommitInfo {
-                name: name.clone(),
-                max_doc: info.max_doc,
-                del_gen: 0,
-                del_count: 0,
-            });
-            state.pending_segments.push(name.clone());
-            Some(name)
-        };
+    /// Drains every registered thread buffer (one segment each), then applies buffered
+    /// deletes. Lock order: the state lock is already held; each buffer is locked
+    /// briefly inside [`Self::flush_one_buffer`].
+    fn flush_state(
+        state: &mut WriterState,
+        buffers: Option<&mut HashMap<thread::ThreadId, Arc<Mutex<ThreadBuffer>>>>,
+        dir: &Path,
+    ) -> Result<()> {
+        // segments flushed by this pass; their docs are covered by their buffers' bound
+        // deletes, so unbound deletes skip them
+        if let Some(reg) = buffers {
+            let all: Vec<Arc<Mutex<ThreadBuffer>>> = reg.values().cloned().collect();
+            for tb in &all {
+                Self::flush_one_buffer(state, dir, tb)?;
+            }
+        }
         let deletes = std::mem::take(&mut state.pending_deletes);
         let segments = state.infos.segments.clone();
-        for (term, upto) in &deletes {
+        for (term, upto, bound, visible) in &deletes {
             for seg in &segments {
-                // Deletes apply to docs added before them: all docs of older segments, the
-                // first `upto` docs of the segment just flushed.
-                let limit = if new_segment.as_deref() == Some(seg.name.as_str()) {
+                // A bound delete applies only to its own segment's first `upto` docs;
+                // an unbound delete applies exactly to the segments that existed when
+                // the delete was issued — later segments are covered by their own
+                // buffers' bound copies (a delete never reaches docs added after it).
+                let limit = if let Some(name) = bound {
+                    if seg.name != *name {
+                        continue;
+                    }
                     *upto
                 } else {
+                    if !visible.contains(&seg.name) {
+                        continue;
+                    }
                     u32::MAX
                 };
                 let reader = Self::reader(dir, &mut state.readers, &seg.name)?;
@@ -532,7 +665,11 @@ impl IndexWriter {
             .state
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, &self.dir)?;
+        let mut reg = self
+            .buffers
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, Some(&mut reg), &self.dir)?;
         let n = state.infos.segments.len();
         if max_segments == 1 {
             if n > 1
@@ -569,7 +706,11 @@ impl IndexWriter {
             .state
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, &self.dir)?;
+        let mut reg = self
+            .buffers
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, Some(&mut reg), &self.dir)?;
         Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         Self::sync_pending(&mut state, &self.dir)?;
         if !state.changed {

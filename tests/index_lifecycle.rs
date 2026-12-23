@@ -91,11 +91,11 @@ fn updates_and_deletes_respect_order_across_flushes_and_merges() {
             .unwrap();
     }
     // delete then re-add: the re-added doc must survive (delete applies to earlier docs only)
-    w.delete_documents(Term::new("id", "5"));
+    w.delete_documents(&Term::new("id", "5"));
     w.add_document(&doc("5", "t", "common replaced")).unwrap();
-    w.update_document(Term::new("id", "7"), &doc("7", "t", "common updated"))
+    w.update_document(&Term::new("id", "7"), &doc("7", "t", "common updated"))
         .unwrap();
-    w.delete_documents(Term::new("body", "n3"));
+    w.delete_documents(&Term::new("body", "n3"));
     w.commit().unwrap();
 
     let s = open(dir.path());
