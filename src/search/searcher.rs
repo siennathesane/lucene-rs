@@ -379,6 +379,58 @@ impl IndexSearcher {
                 total = total.saturating_add(seg.multi_term_doc_freq_sum(field, automaton));
                 continue;
             }
+            // Pure-conjunction fast path (every clause MUST or FILTER, no scoring): lead
+            // with the cheapest sub-scorer and chase it with the others — the generic
+            // ConjunctionScorer pays a min/argmin re-scan over all subs per candidate.
+            if let Weight::Boolean {
+                clauses,
+                min_should_match,
+            } = &weight
+                && *min_should_match == 0
+                && clauses
+                    .iter()
+                    .all(|(_, occur)| matches!(occur, Occur::Must | Occur::Filter))
+            {
+                let mut subs: Vec<BoxScorer> = Vec::with_capacity(clauses.len());
+                let mut dead = false;
+                for (cw, _) in clauses {
+                    if let Some(s) = scorer(cw, seg)? {
+                        subs.push(s);
+                    } else {
+                        subs.clear();
+                        dead = true;
+                        break;
+                    }
+                }
+                if dead {
+                    continue;
+                }
+                let lead = subs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.cost())
+                    .map(|(i, _)| i)
+                    .unwrap_or_default();
+                let mut lead = subs.swap_remove(lead);
+                let live = seg.live_docs();
+                let mut n = 0u64;
+                let mut d = lead.next_doc();
+                'walk: while d != NO_MORE_DOCS {
+                    for s in &mut subs {
+                        if s.doc_id() < d {
+                            let got = s.advance(d);
+                            if got > d {
+                                d = lead.advance(got);
+                                continue 'walk;
+                            }
+                        }
+                    }
+                    n = n.saturating_add(u64::from(is_live(live, d)));
+                    d = lead.next_doc();
+                }
+                total = total.saturating_add(n);
+                continue;
+            }
             if let Some(mut s) = scorer(&weight, seg)? {
                 let live = seg.live_docs();
                 loop {
