@@ -14,8 +14,14 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TopFieldDocs;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.MMapDirectory;
@@ -53,6 +59,22 @@ public class Bench {
     return sorted[(int) Math.round((sorted.length - 1) * p)];
   }
 
+  // The sorted-query gate: same six fixed queries as bench/rust/src/bin/sortbench.rs.
+  record SQ(String name, Query filter, String field, boolean reverse, Sort sort) {}
+
+  static SQ[] sortQueries() {
+    Query matchAll = new MatchAllDocsQuery();
+    Query the = new TermQuery(new Term("body", "the"));
+    return new SQ[] {
+      new SQ("ALL_N_ASC", matchAll, "n", false, new Sort(new SortField("n", SortField.Type.LONG))),
+      new SQ("ALL_N_DESC", matchAll, "n", true, new Sort(new SortField("n", SortField.Type.LONG, true))),
+      new SQ("ALL_TAG_ASC", matchAll, "tag", false, new Sort(new SortField("tag", SortField.Type.STRING))),
+      new SQ("ALL_TAG_DESC", matchAll, "tag", true, new Sort(new SortField("tag", SortField.Type.STRING, true))),
+      new SQ("TERM_N_ASC", the, "n", false, new Sort(new SortField("n", SortField.Type.LONG))),
+      new SQ("TERM_TAG_DESC", the, "tag", true, new Sort(new SortField("tag", SortField.Type.STRING, true))),
+    };
+  }
+
   public static void main(String[] args) throws Exception {
     long tOpen = System.nanoTime();
     DirectoryReader reader = DirectoryReader.open(new MMapDirectory(Paths.get(args[0])));
@@ -60,8 +82,12 @@ public class Bench {
     searcher.setQueryCache(null);
     double openMs = (System.nanoTime() - tOpen) / 1e6;
     if (reader.leaves().size() != 1) throw new IllegalStateException("expected 1 segment");
-    List<Q> queries = load(args[1]);
+    if (args[1].equals("sortdump") || args[1].equals("sortbench")) {
+      runSort(searcher, args[1], args[2]);
+      return;
+    }
     String mode = args[2];
+    List<Q> queries = load(args[1]);
     if (mode.equals("dump")) {
       LeafReader leaf = reader.leaves().get(0).reader();
       try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(args[3])))) {
@@ -118,4 +144,46 @@ public class Bench {
     sb.append("],\"sink\":").append(sink).append('}');
     System.out.println(sb);
   }
+
+  static void runSort(IndexSearcher searcher, String mode, String outPath) throws Exception {
+    SQ[] queries = sortQueries();
+    if (mode.equals("sortdump")) {
+      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+        for (SQ q : queries) {
+          TopFieldDocs td = searcher.search(q.filter, 10, q.sort);
+          StringBuilder sb = new StringBuilder();
+          for (ScoreDoc sd : td.scoreDocs) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(sd.doc);
+            if (sd instanceof FieldDoc fd && fd.fields != null && fd.fields.length > 0) {
+              Object v = fd.fields[0];
+              sb.append(':').append(v instanceof BytesRef br ? br.utf8ToString() : v);
+            }
+          }
+          out.println(q.name + "\t" + sb);
+        }
+      }
+      return;
+    }
+    int warmup = 5;
+    int timed = 30;
+    for (SQ q : queries) sink += searcher.search(q.filter, 10, q.sort).totalHits.value();
+    for (int w = 0; w < warmup; w++)
+      for (SQ q : queries) sink += searcher.search(q.filter, 10, q.sort).totalHits.value();
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    for (SQ q : queries) {
+      double total = 0;
+      for (int it = 0; it < timed; it++) {
+        long s = System.nanoTime();
+        sink += searcher.search(q.filter, 10, q.sort).totalHits.value();
+        total += (System.nanoTime() - s) / 1e3;
+      }
+      sb.append(String.format(Locale.ROOT, "\"%s\":%.2f,", q.name, total / timed));
+    }
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  static long sink = 0;
 }

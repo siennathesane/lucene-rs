@@ -9,7 +9,9 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
@@ -28,7 +30,12 @@ public class Indexer {
         };
     FieldType ft = new FieldType();
     ft.setTokenized(true);
-    boolean positions = args.length > 2 && args[2].equals("--positions");
+    boolean positions = false;
+    boolean docValues = false;
+    for (String a : args) {
+      if (a.equals("--positions")) positions = true;
+      if (a.equals("--doc-values")) docValues = true;
+    }
     ft.setIndexOptions(positions ? IndexOptions.DOCS_AND_FREQS_AND_POSITIONS : IndexOptions.DOCS_AND_FREQS);
     ft.freeze();
 
@@ -46,11 +53,19 @@ public class Indexer {
       Document doc = new Document();
       Field body = new Field("body", "", ft);
       NumericDocValuesField id = new NumericDocValuesField("id", 0);
+      NumericDocValuesField dvN = docValues ? new NumericDocValuesField("n", 0) : null;
+      SortedDocValuesField dvTag =
+          docValues ? new SortedDocValuesField("tag", new BytesRef("")) : null;
       doc.add(body);
       doc.add(id);
+      if (dvN != null) doc.add(dvN);
+      if (dvTag != null) doc.add(dvTag);
       for (String line; (line = r.readLine()) != null; ) {
         body.setStringValue(line);
-        id.setLongValue(n++);
+        id.setLongValue(n);
+        if (dvN != null) dvN.setLongValue(n);
+        if (dvTag != null) dvTag.setBytesValue(new BytesRef(String.format("t%03d", n % 1000)));
+        n++;
         w.addDocument(doc);
       }
       double invert = (System.nanoTime() - t0) / 1e9;

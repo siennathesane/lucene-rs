@@ -1,10 +1,11 @@
-//! `index <corpus.txt> <index-dir> [--positions]`: one document per line in field `body`,
-//! whitespace-tokenized, single segment. Without `--positions` the field is indexed with
-//! docs and freqs only, matching `bench/java/Indexer.java`.
+//! `index <corpus.txt> <index-dir> [--positions] [--doc-values]`: one document per line in
+//! field `body`, whitespace-tokenized, single segment. With `--doc-values` each document
+//! also carries a numeric doc value `n` (its index) and a keyword doc value `tag`
+//! (`t000`..`t999`), matching `bench/java/Indexer.java`.
 
 use lucene_rs::analysis::WhitespaceAnalyzer;
 use lucene_rs::index::OpenMode;
-use lucene_rs::{Document, Field, FieldType, IndexOptions, IndexWriter, IndexWriterConfig};
+use lucene_rs::{Document, Field, FieldType, IndexOptions, IndexWriter, IndexWriterConfig, Store};
 use lucene_rs_bench::FIELD;
 use std::io::BufRead;
 use std::time::Instant;
@@ -12,9 +13,10 @@ use std::time::Instant;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let (Some(corpus), Some(dir)) = (args.get(1), args.get(2)) else {
-        return Err("usage: index <corpus.txt> <index-dir> [--positions]".into());
+        return Err("usage: index <corpus.txt> <index-dir> [--positions] [--doc-values]".into());
     };
     let positions = args.iter().any(|a| a == "--positions");
+    let doc_values = args.iter().any(|a| a == "--doc-values");
     let options = if positions {
         IndexOptions::DocsAndFreqsAndPositions
     } else {
@@ -28,7 +30,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut w = IndexWriter::open(dir, config)?;
     let mut docs = 0u64;
     for line in std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(corpus)?).lines() {
-        w.add_document(&Document::new().with(Field::new(FIELD, line?, field_type)))?;
+        let mut doc = Document::new().with(Field::new(FIELD, line?, field_type));
+        if doc_values {
+            doc.add(Field::numeric_i64("n", i64::try_from(docs)?, Store::No));
+            doc.add(Field::sorted_keyword(
+                "tag",
+                format!("t{:03}", docs % 1000),
+                Store::No,
+            ));
+        }
+        w.add_document(&doc)?;
         docs = docs.saturating_add(1);
     }
     let added = t.elapsed().as_secs_f64();
