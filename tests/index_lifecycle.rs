@@ -163,6 +163,7 @@ fn write_lock_rollback_and_create_mode() {
     w.delete_all();
     w.add_document(&doc("c", "t", "x")).unwrap();
     w.close().unwrap();
+    drop(w); // the write lock releases when the writer drops
     assert_eq!(ids(&open(dir.path()), &Query::MatchAll), ["c"]);
 
     let w = IndexWriter::open(
@@ -172,6 +173,7 @@ fn write_lock_rollback_and_create_mode() {
     .unwrap();
     w.add_document(&doc("d", "t", "x")).unwrap();
     w.close().unwrap();
+    drop(w);
     assert_eq!(ids(&open(dir.path()), &Query::MatchAll), ["d"]);
     // only the files of the newest commit remain
     let files: Vec<String> = std::fs::read_dir(dir.path())
