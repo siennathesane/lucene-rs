@@ -28,13 +28,17 @@ actually runs, check the answers are identical, then time both.
 
 ## New in 0.2.0
 
-The embeddable engine now has typed numeric ranges, single-value doc values, field sorting
-and stateless `search_after` collection. [Strata](https://github.com/pc-style/strata), a
-separate search-server repository, consumes the published crate; no HTTP server or web
+Typed numeric ranges with whole-leaf point counting, single-value and multi-valued doc
+values, field sorting, stateless `search_after` collection, wildcard/fuzzy/regexp/prefix
+queries over an automaton-guided term dictionary, HNSW vector search, sloppy phrases,
+LZ4-compressed stored fields, highlighting with offsets, per-thread concurrent indexing
+with NRT readers, and concurrent segment search. [Strata](https://github.com/pc-style/strata),
+a separate search-server repository, consumes the published crate; no HTTP server or web
 framework is included in this workspace.
 
-The charts and parity counts here describe the recorded **0.1 text-search benchmark**,
-not the new numeric collector or HTTP server. No 0.2 performance claim is made.
+The charts and text-search parity counts here describe the recorded **0.1 text-search
+benchmark** on the original benchmark machine; the newer gates (below) were recorded on an
+Apple Silicon machine and are not directly comparable to those numbers.
 
 ## Quick start
 
@@ -57,7 +61,7 @@ fn main() -> lucene_rs::Result<()> {
             .with(Field::text("title", "Rust in Action", Store::Yes))
             .with(Field::text("body", "systems programming in rust", Store::No)),
     )?;
-    writer.update_document(Term::new("id", "1"), &Document::new() /* ... */)?;
+    writer.update_document(&Term::new("id", "1"), &Document::new() /* ... */)?;
     writer.commit()?;
 
     let searcher = IndexSearcher::new(DirectoryReader::open("my-index")?);
@@ -70,7 +74,8 @@ fn main() -> lucene_rs::Result<()> {
 }
 ```
 
-Queries can also be built directly:
+Queries can also be built directly — including the multi-term, point-range, vector and
+fuzzy shapes:
 
 ```rust
 use lucene_rs::{BooleanQuery, PhraseQuery, Query};
@@ -80,6 +85,15 @@ let q = BooleanQuery::new()
     .should(Query::term("title", "guide").boost(2.0))
     .must_not(Query::term("tags", "draft"))
     .build();
+
+let fuzzy = Query::fuzzy("body", "lukcene", 2)?;             // Damerau-Levenshtein, transpositions
+let wildcard = Query::wildcard("title", "rust*");           // also: prefix, regexp
+let range = Query::I64Range {                                // BKD-style 1-D points
+    field: "year".into(),
+    lower: std::ops::Bound::Included(2020),
+    upper: std::ops::Bound::Unbounded,
+};
+let knn = Query::knn("embedding", &query_vector, 10);        // HNSW graph search
 ```
 
 See [`examples/basic.rs`](examples/basic.rs) for a complete program.
@@ -99,53 +113,70 @@ lucene-rs check  ./idx                                          # verify every c
 
 ## What is ported
 
-| lucene-rs | Lucene 10.5 |
+| lucene-rs | Lucene 10.6.1 |
 |---|---|
 | `codec::forutil` (+ generated `forutil_gen`) | `ForUtil`, `PForUtil`: 256-value FOR/PFOR blocks in Lucene's 8/16/32-bit lane layout |
-| `codec::postings_writer`, `codec::postings_reader` | `Lucene104PostingsWriter`/`Reader`: FOR or bitset doc blocks, PFOR freqs and positions, two-level skip data with impacts, lazy freq decoding |
+| `codec::postings_writer`, `codec::postings_reader` | `Lucene104PostingsWriter`/`Reader`: FOR or bitset doc blocks, PFOR freqs and positions, two-level skip data with impacts, lazy freq decoding, offset blocks |
+| `codec::lz4` + `index::stored` | LZ4 block compression for stored fields (Lucene90 chunked layout: 128 docs / 16 KB) |
 | `sim` | `SmallFloat` norms, `BM25Similarity` (same float operations) |
 | `search::term_scorer` | `TermScorer`, `MaxScoreCache`, `ImpactsDISI` |
 | `search::bulk` | `BatchScoreBulkScorer`, `MaxScoreBulkScorer`, `BlockMaxConjunctionBulkScorer`, `ScorerUtil` |
-| `search::collector` | `TopScoreDocCollector` (exact hit counts up to 1,000, then dynamic pruning) |
+| `search::collector` | `TopScoreDocCollector` (exact hit counts up to 1,000, then dynamic pruning), sort and `search_after` collectors |
 | `search::scorer` | `ConjunctionScorer`, `DisjunctionSumScorer`, `ReqExclScorer`, `ReqOptSumScorer`, exact `PhraseScorer` |
-| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery`, `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
-| `index` | `IndexWriter`, `DirectoryReader`, `SegmentInfos`, `LogDocMergePolicy`, live docs, `CodecUtil` checksums |
-| `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: per-document multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
+| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery` (+ slop), `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
+| `automaton` | `LevenshteinAutomata` (transpositions), wildcard/regexp compilation; `FieldTerms::intersect` replaces the BlockTree/FST walk with an automaton-guided seek over a block index |
+| `index::points` | BKD-style 1-D numeric points: sorted leaves with whole-leaf counting (`count` never decodes matching docs) |
+| `index::vector` | `HNSW` graph build and search with Lucene's diversity heuristic (levels from a seeded RNG, `VectorSimilarity::Euclidean/Dot/Cosine`) |
+| `search::highlight` | passage scoring over matched offset spans, multi-term query expansion |
+| `index` | `IndexWriter` (thread-safe, per-thread segment builders like `DocumentsWriterPerThread`), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, `CodecUtil` checksums, concurrent segment search |
+| `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
 
+### Not byte-compatible with Lucene — byte-stable across lucene-rs implementations
+
+The file formats follow Lucene104's postings *layout* but are not file-compatible with
+Lucene; the term dictionary is a block index instead of BlockTree/FST. What the project
+guarantees instead is **cross-implementation byte stability** of its own formats:
+[`FORMAT.md`](FORMAT.md) specifies every file byte-for-byte (headers, vint variants,
+footers, per-file layouts), encoders are deterministic, and a Java reference codec in
+`bench/` writes a segment byte-identical to the Rust writer. The gate
+(`bench/scripts/tests/test_byte_parity.py`) byte-compares every file on each run and
+cross-verifies: the Java reader walks the Rust-written index and the Rust reader
+(`fmtgate`) walks the Java-written one. A format change bumps the file's version and
+updates the spec and both codecs in the same commit.
+
 ### Not yet
 
-BKD numeric points, vectors, highlighting, wildcard/fuzzy/regex queries, sloppy phrases,
-stored-field compression, concurrent indexing and search threads, and other similarities
-than BM25. The file format follows Lucene104's
-postings layout but is not file-compatible with Lucene; the term dictionary is a simpler
-block index instead of BlockTree/FST.
+An FST-style term dictionary (Lucene prunes fuzzy/wildcard *count* at arc granularity;
+lucene-rs decodes candidate blocks — count on scattered fuzzy matches is a few times
+slower, while search sets are exact and wildcard/prefix counts are faster), additional
+similarities beyond BM25, and reading Lucene's own index files. Doc values are native:
+multi-valued numeric, keyword and binary columns with a shared dictionary and packed
+table/blocked encoding, read from the mapped segment without loading into RAM.
+`search_after` collects hits after a score/sort-value and document-ID boundary, without
+cursor state or a total count — call `count` separately when needed.
 
-Doc values are native (not byte-compatible with Lucene's codecs): multi-valued numeric,
-keyword and binary columns with a shared dictionary and packed table/blocked encoding, read
-from the mapped segment without loading into RAM; numeric range lookup keeps a sorted
-in-memory index. `search_after` collects hits after a score/sort-value and document-ID
-boundary, without cursor state or a total count. Call `count` separately when needed. The
-current collector still scans all matches; its heap is bounded by the requested size, but
-range matching materializes document IDs. Existing `search` retains block pruning. Callers
-must keep the reader snapshot, query and sort consistent; token encoding, expiry, pagination
-limits and session validation belong to applications.
-
-New segments (format version 3) cannot be read by 0.2 or 0.1; 0.3 reads 0.1 and 0.2
-indexes. Back up before upgrading; downgrade requires restoring the backup.
+Segments written by a newer format version cannot be read by older crate versions; the
+reader accepts the versions listed in [`FORMAT.md`](FORMAT.md). Back up before upgrading.
 
 ## Correctness
 
-- **Against Lucene.** `bench/` indexes the same corpus with both engines and diffs the top-10
-  of every query. Result: 1,201/1,201 queries identical (docs, order, bit-identical scores,
-  hit counts). See [`bench/README.md`](bench/README.md).
+- **Against Lucene.** `bench/` indexes the same corpus with both engines and diffs the
+  top-10 of every query — the text suite is 1,201/1,201 identical (docs, order,
+  bit-identical scores, hit counts). Gated milestone suites add: prefix/wildcard/fuzzy
+  match sets exactly equal on 60 derived queries (twice-checked after two harness bugs —
+  an approximate fuzzy rewrite and an unflushed Java dump buffer — were found and fixed
+  in the *harness*, not the engine), sloppy-phrase doc sets 300/300 exact, offset spans
+  60/60 exact, and point-range results equal. See [`bench/README.md`](bench/README.md).
 - **Against a brute-force model.** `tests/random_vs_reference.rs` indexes random documents
   across many segments (flushes and merges) and checks 1,500 random queries of every shape
   against BM25 computed directly from the raw tokens. Planting bugs in the pruning or matching
   logic makes it fail.
+- **Byte equality.** `bench/scripts/tests/test_byte_parity.py` (M7 gate, above).
 - **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
-  merges, commit visibility, reopen, locking, rollback, corruption detection and the parser.
+  merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
+  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility.
 
 ## Performance
 
@@ -164,6 +195,14 @@ Panama vector module enabled.
 | open index | 2.2 ms | 378 ms | 169x |
 | first pass over 901 queries (cold) | 106 ms | 672 ms | 6.4x |
 <!-- bench:summary:end -->
+
+Gated milestone results against Lucene 10.6.1 on the Apple Silicon bench machine (JDK 27,
+`target-cpu=native`; not comparable to the Xeon table above — see
+[`bench/README.md`](bench/README.md) for methodology): text suite 1.32x mean with
+bit-identical results · doc-value sort 1.53x · point ranges 1.4–13x · wildcard **18x** and
+prefix **7.4x** faster counts (fuzzy count 4.7x slower — the FST gap) · HNSW top-10 search
+4.1x faster at equal recall · stored-field fetch 1.9x · concurrent search 2.6–3.1x QPS ·
+concurrent indexing 1.5x · NRT refresh at parity.
 
 Methodology, percentiles and the JVM experiments (GC choice, JDK 25, vector API on and off)
 are in [`bench/README.md`](bench/README.md).

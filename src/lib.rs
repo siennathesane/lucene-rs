@@ -1,9 +1,19 @@
-//! A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.5: the
+//! A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6: the
 //! Lucene104 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based
-//! indexing with deletes and merges, analyzers and the classic query parser.
+//! indexing with deletes and merges, BKD-style 1-D points, HNSW vector search, automaton
+//! queries (wildcard/fuzzy/regexp/prefix), sloppy phrases, LZ4-compressed stored fields,
+//! highlighting, doc values, analyzers and the classic query parser. Indexing is thread-safe
+//! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
+//! near-real-time readers, and search can run across segments concurrently.
+//!
+//! The index formats are a byte-stable, versioned specification
+//! ([`FORMAT.md`](https://github.com/pc-style/lucene-rs/blob/main/FORMAT.md)): any
+//! implementation of the spec reads files written by any other, and the same documents
+//! produce byte-identical segments (a Java reference codec in `bench/` is the gate).
 //!
 //! On the benchmark corpus (469k Wikipedia articles) it returns the same top-10 documents with
-//! bit-identical scores as Lucene 10.5.2, about 1.6–2x faster per query.
+//! bit-identical scores as Lucene 10.6.1, about 1.6–2x faster per query on the recorded
+//! benchmark machine.
 //!
 //! # Quick start
 //!
