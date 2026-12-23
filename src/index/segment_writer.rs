@@ -19,7 +19,7 @@ use crate::codec::store::Out;
 use crate::document::IndexOptions;
 use crate::error::{Error, Result};
 use crate::index::codec_util::{write_footer, write_header};
-use crate::index::commit::write_synced;
+use crate::index::commit::write_unsynced;
 use crate::index::doc_values::{self, Columns};
 use crate::index::field_infos::FieldInfos;
 use crate::index::points::{self, PointFields};
@@ -264,8 +264,11 @@ impl SegmentWriter {
             fields,
             stats,
         };
+        // Unsynced: visibility comes with the .si below, durability with the writer's
+        // commit() (which fsyncs pending files before publishing segments_N — the NRT
+        // flush path must not pay an fsync per file).
         let write = |ext: &str, data: &[u8]| -> Result<()> {
-            write_synced(&dir.join(format!("{}.{ext}", info.name)), data)
+            write_unsynced(&dir.join(format!("{}.{ext}", info.name)), data)
         };
         write("doc", &pw.doc_out.buf)?;
         write("pos", &pw.pos_out.buf)?;

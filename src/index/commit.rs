@@ -7,7 +7,7 @@ use crate::index::codec_util::{
     check_header, read_string, verify_checksum, write_footer, write_header, write_string,
 };
 use crate::num::{u32_from, usize_from};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
@@ -153,6 +153,27 @@ pub fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = File::create(path)?;
     f.write_all(data)?;
     f.sync_all()?;
+    Ok(())
+}
+
+/// Writes `data` to `path` WITHOUT fsync — Lucene's NRT semantics: `flush` only makes the
+/// segment visible to `get_reader`; durability is deferred to `commit`, which syncs every
+/// pending file before publishing `segments_N`. A crash between flush and commit may leave
+/// garbage files, which are unreferenced and removed by the next commit.
+pub fn write_unsynced(path: &Path, data: &[u8]) -> Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+/// fsyncs a previously written file through a write handle (see [`write_synced`]). Files that
+/// vanished since (deleted before the commit landed) are skipped.
+pub fn sync_file(path: &Path) -> Result<()> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(f) => f.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 

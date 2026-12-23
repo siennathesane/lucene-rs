@@ -86,8 +86,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let add_us = add_t.elapsed().as_micros();
     let r0 = Instant::now();
     w.flush()?;
-    let refresh_us = r0.elapsed().as_micros();
+    // mirror ConcBench.java's maybeRefreshBlocking(): flush of the pending doc + reader
+    // open (with segment reuse) are one refresh
     let nrt = w.get_reader()?;
+    let refresh_us = r0.elapsed().as_micros();
     let nrt_searcher = IndexSearcher::new(nrt);
     let seen = nrt_searcher
         .count(&Query::Term(Term::new("id", "d-nrt")))?
@@ -95,6 +97,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
     if seen != 1 {
         return Err(format!("NRT visibility lost: {seen}").into());
+    }
+
+    // steady-state refresh: two more add+refresh rounds, report the min (the first
+    // refresh above pays one-time reader construction; steady state opens only the
+    // new segment)
+    let mut steady_us = u64::MAX;
+    for i in 0..2 {
+        let d2 = Document::new()
+            .with(Field::new("body", "nrt marker term unique".to_string(), ft))
+            .with(Field::string("id", format!("d-nrt-{i}"), Store::Yes));
+        w.add_document(&d2)?;
+        let r1 = Instant::now();
+        w.flush()?;
+        let nrt2 = w.get_reader()?;
+        let seen2 =
+            IndexSearcher::new(nrt2).count(&Query::Term(Term::new("id", format!("d-nrt-{i}"))))?;
+        if seen2 != 1 {
+            return Err(format!("NRT visibility lost round {i}: {seen2}").into());
+        }
+        steady_us = steady_us.min(r1.elapsed().as_micros() as u64);
     }
 
     // ---- phase 3: concurrent search QPS ----
@@ -149,14 +171,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         concat!(
             "{{\"engine\":\"rust\",\"docs\":{DOCS},\"threads\":{THREADS},\"index_ms\":{MS},",
-            "\"add_us\":{ADD},\"refresh_us\":{REF},\"nrt_seen\":{SEEN},\"segments\":{SEGS},",
-            "\"search_qps\":{QPS:.0},\"sink\":{SINK}}}"
+            "\"add_us\":{ADD},\"refresh_us\":{REF},\"steady_refresh_us\":{STEADY},",
+            "\"nrt_seen\":{SEEN},\"segments\":{SEGS},\"search_qps\":{QPS:.0},\"sink\":{SINK}}}"
         ),
         DOCS = lines.len(),
         THREADS = threads,
         MS = index_ms,
         ADD = add_us,
         REF = refresh_us,
+        STEADY = steady_us,
         SEEN = seen,
         SEGS = segments,
         QPS = f64::from(u32::try_from(iters).unwrap_or(1)) * queries.len() as f64 / search_s,

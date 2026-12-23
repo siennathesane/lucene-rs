@@ -121,6 +121,20 @@ public class ConcBench {
       }
       if (seen != 1) throw new IllegalStateException("NRT visibility lost: " + seen);
 
+      // steady-state refresh: two more add+refresh rounds on a warm SearcherManager,
+      // report the min (the first refresh above pays one-time reader construction)
+      long steadyUs = Long.MAX_VALUE;
+      for (int i = 0; i < 2; i++) {
+        Document d2 = new Document();
+        d2.add(new Field("body", "nrt marker term unique", ft));
+        d2.add(new org.apache.lucene.document.StringField("id", "d-nrt-" + i,
+            org.apache.lucene.document.Field.Store.NO));
+        w.addDocument(d2);
+        long r1 = System.nanoTime();
+        mgr.maybeRefreshBlocking();
+        steadyUs = Math.min(steadyUs, (System.nanoTime() - r1) / 1_000);
+      }
+
       // ---- phase 3: concurrent search QPS ----
       mgr.maybeRefreshBlocking();
       Query[] queries = {
@@ -178,12 +192,14 @@ public class ConcBench {
       }
       System.out.printf(
           "{\"engine\":\"lucene\",\"docs\":%d,\"threads\":%d,\"index_ms\":%.0f,\"add_us\":%d,"
-              + "\"refresh_us\":%d,\"nrt_seen\":%d,\"segments\":%d,\"search_qps\":%.0f,\"sink\":%d}%n",
+              + "\"refresh_us\":%d,\"steady_refresh_us\":%d,\"nrt_seen\":%d,\"segments\":%d,"
+              + "\"search_qps\":%.0f,\"sink\":%d}%n",
           lines.size(),
           threads,
           indexNs / 1e6,
           addUs,
           refreshUs,
+          steadyUs,
           seen,
           nSeg,
           (double) threads * iters / threads * queries.length / (searchNs / 1e9),

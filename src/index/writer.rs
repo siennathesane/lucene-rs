@@ -6,7 +6,9 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::index::Term;
 use crate::index::buffer::DocumentsBuffer;
-use crate::index::commit::{PREFIX, SegmentCommitInfo, SegmentInfos, sync_dir, write_synced};
+use crate::index::commit::{
+    PREFIX, SegmentCommitInfo, SegmentInfos, sync_dir, sync_file, write_unsynced,
+};
 use crate::index::field_infos::FieldInfos;
 use crate::index::live_docs::LiveDocs;
 use crate::index::merge::{LogMergePolicy, merge_segments};
@@ -93,6 +95,11 @@ struct WriterState {
     readers: HashMap<String, Arc<SegmentReader>>,
     live: HashMap<String, LiveDocs>,
     dirty_live: HashSet<String>,
+    /// Segment names written since the last commit (flush or merge) — `commit` fsyncs
+    /// their files before publishing `segments_N` (Lucene's prepareCommit semantics).
+    pending_segments: Vec<String>,
+    /// `.liv` files written since the last commit; synced with `pending_segments`.
+    pending_liv: Vec<String>,
     changed: bool,
 }
 
@@ -169,6 +176,8 @@ impl IndexWriter {
                 readers: HashMap::new(),
                 live: HashMap::new(),
                 dirty_live: HashSet::new(),
+                pending_segments: Vec::new(),
+                pending_liv: Vec::new(),
                 changed,
             }),
             _lock: lock,
@@ -312,6 +321,8 @@ impl IndexWriter {
         state.readers.clear();
         state.live.clear();
         state.dirty_live.clear();
+        state.pending_segments.clear();
+        state.pending_liv.clear();
         state.changed = true;
     }
 
@@ -388,6 +399,7 @@ impl IndexWriter {
                 del_gen: 0,
                 del_count: 0,
             });
+            state.pending_segments.push(name.clone());
             Some(name)
         };
         let deletes = std::mem::take(&mut state.pending_deletes);
@@ -437,8 +449,9 @@ impl IndexWriter {
                 continue;
             }
             let del_gen = state.infos.new_del_gen();
-            let path = dir.join(live_docs_file(&name, del_gen));
-            write_synced(&path, &live.encode())?;
+            let file = live_docs_file(&name, del_gen);
+            write_unsynced(&dir.join(&file), &live.encode())?;
+            state.pending_liv.push(file);
             if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
                 s.del_gen = del_gen;
                 s.del_count = del_count;
@@ -467,12 +480,13 @@ impl IndexWriter {
         let refs: Vec<&SegmentReader> = readers.iter().collect();
         let merged = merge_segments(dir, &refs, name.clone(), &state.field_infos)?;
         let replacement = merged.map(|info| SegmentCommitInfo {
-            name,
+            name: name.clone(),
             max_doc: info.max_doc,
             del_gen: 0,
             del_count: 0,
         });
         state.infos.segments.splice(range, replacement);
+        state.pending_segments.push(name);
         for s in &segs {
             state.readers.remove(&s.name);
             state.live.remove(&s.name);
@@ -557,6 +571,7 @@ impl IndexWriter {
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
         Self::flush_state(&mut state, &self.dir)?;
         Self::maybe_merge(&self.config, &mut state, &self.dir)?;
+        Self::sync_pending(&mut state, &self.dir)?;
         if !state.changed {
             return Ok(());
         }
@@ -564,6 +579,26 @@ impl IndexWriter {
         state.infos.write(&self.dir)?;
         state.changed = false;
         Self::delete_unreferenced_files(&state, &self.dir)
+    }
+
+    /// fsyncs every segment/`.liv` file written since the last commit, so the published
+    /// `segments_N` never references un-synced bytes (Lucene's prepareCommit step).
+    fn sync_pending(state: &mut WriterState, dir: &Path) -> Result<()> {
+        if state.pending_segments.is_empty() && state.pending_liv.is_empty() {
+            return Ok(());
+        }
+        for e in fs::read_dir(dir)? {
+            let name = e?.file_name().to_string_lossy().into_owned();
+            let stem = name.split('.').next().unwrap_or_default();
+            if state.pending_segments.iter().any(|s| s == stem) || state.pending_liv.contains(&name)
+            {
+                sync_file(&dir.join(&name))?;
+            }
+        }
+        state.pending_segments.clear();
+        state.pending_liv.clear();
+        sync_dir(dir);
+        Ok(())
     }
 
     /// Commits. The write lock releases when the writer (and every `Arc` to it) drops.
