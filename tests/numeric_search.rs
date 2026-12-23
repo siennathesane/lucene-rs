@@ -446,6 +446,7 @@ fn point_ranges_without_doc_values() {
         w.add_document(&d).unwrap();
     }
     w.close().unwrap();
+    drop(w); // the write lock releases when the writer drops
     let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
     let q = |lo: std::ops::Bound<i64>, hi: std::ops::Bound<i64>| Query::I64Range {
         field: "p".into(),
