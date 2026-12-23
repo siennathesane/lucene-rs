@@ -85,6 +85,7 @@ pub(super) enum Weight {
         field: String,
         terms: Vec<(Vec<u8>, u32)>,
         sim: Option<Bm25>,
+        slop: u32,
     },
     MatchAll {
         score: f32,
@@ -228,6 +229,7 @@ impl IndexSearcher {
                     field: p.field.clone(),
                     terms: p.terms.clone(),
                     sim,
+                    slop: p.slop,
                 }
             }
             Query::Boost(inner, b) => self.create_weight(inner, boost * b),
@@ -364,8 +366,13 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
             return Ok(());
         }
         Weight::Term { sim: None, .. } | Weight::MatchNone => return Ok(()),
-        Weight::Phrase { field, terms, sim } => {
-            if let Some(mut s) = phrase_scorer(seg, field, terms, sim.as_ref())? {
+        Weight::Phrase {
+            field,
+            terms,
+            sim,
+            slop,
+        } => {
+            if let Some(mut s) = phrase_scorer(seg, field, terms, sim.as_ref(), *slop)? {
                 s.score_top_k(c, live);
             }
             return Ok(());
@@ -537,6 +544,7 @@ fn phrase_scorer<'a>(
     field: &str,
     terms: &[(Vec<u8>, u32)],
     sim: Option<&Bm25>,
+    slop: u32,
 ) -> Result<Option<PhraseScorer<'a>>> {
     let Some(info) = seg.field_infos().get(field) else {
         return Ok(None);
@@ -554,12 +562,13 @@ fn phrase_scorer<'a>(
         };
         let pos = i32::try_from(*pos)
             .map_err(|_| Error::IllegalArgument("phrase position too large".into()))?;
-        postings.push((seg.postings(&fi, &meta, true), pos));
+        postings.push((seg.postings(&fi, &meta, true), pos, t.clone()));
     }
     Ok(Some(PhraseScorer::new(
         postings,
         sim.clone(),
         seg.norms(info.number),
+        slop,
     )))
 }
 
@@ -607,9 +616,13 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
         Weight::ConstantScore { inner, score } => {
             scorer(inner, seg)?.map(|s| -> BoxScorer { Box::new(ConstantScorer::new(s, *score)) })
         }
-        Weight::Phrase { field, terms, sim } => {
-            phrase_scorer(seg, field, terms, sim.as_ref())?.map(|s| -> BoxScorer { Box::new(s) })
-        }
+        Weight::Phrase {
+            field,
+            terms,
+            sim,
+            slop,
+        } => phrase_scorer(seg, field, terms, sim.as_ref(), *slop)?
+            .map(|s| -> BoxScorer { Box::new(s) }),
         Weight::Boolean {
             clauses,
             min_should_match,

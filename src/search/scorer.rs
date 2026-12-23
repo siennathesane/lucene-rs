@@ -376,7 +376,7 @@ impl Scorer for ConstantScorer<'_> {
 /// of the terms' idf, like Lucene.
 pub struct PhraseScorer<'a> {
     /// (postings, query position), cheapest first
-    postings: Vec<(Box<PostingsEnum<'a>>, i32)>,
+    postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
     sim: Bm25,
     norms: Option<&'a [u8]>,
     doc: i32,
@@ -384,15 +384,35 @@ pub struct PhraseScorer<'a> {
     order: Vec<(u32, usize)>,
     cands: Vec<i32>,
     next: Vec<i32>,
+    /// Slop > 0 switches matching to Lucene's `SloppyPhraseMatcher`.
+    slop: u32,
+    /// Sloppy phrase frequency (sum of 1/(1+matchLength) over matches) for the current doc.
+    sloppy_freq: f32,
+    /// Term bytes per query position (repeat detection).
+    terms: Vec<Vec<u8>>,
+    /// Sloppy state: current position per query ordinal, and positions left in the doc.
+    slop_pos: Vec<i32>,
+    slop_left: Vec<u32>,
+    ord_heap: Vec<usize>,
+    slop_end: i32,
+    match_length: i32,
+    positioned: bool,
+    checked_rpts: bool,
+    has_rpts: bool,
+    rpt_group: Vec<i32>,
+    rpt_ind: Vec<usize>,
+    rpt_groups: Vec<Vec<usize>>,
 }
 
 impl<'a> PhraseScorer<'a> {
     pub fn new(
-        mut postings: Vec<(Box<PostingsEnum<'a>>, i32)>,
+        mut postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
         sim: Bm25,
         norms: Option<&'a [u8]>,
+        slop: u32,
     ) -> Self {
-        postings.sort_by_key(|(p, _)| p.cost());
+        postings.sort_by_key(|(p, _, _)| p.cost());
+        let terms: Vec<Vec<u8>> = postings.iter().map(|(_, _, t)| t.clone()).collect();
         let n = postings.len();
         PhraseScorer {
             postings,
@@ -403,6 +423,20 @@ impl<'a> PhraseScorer<'a> {
             order: Vec::with_capacity(n),
             cands: Vec::new(),
             next: Vec::new(),
+            slop,
+            sloppy_freq: 0.0,
+            terms,
+            slop_pos: vec![0; n],
+            slop_left: vec![0; n],
+            ord_heap: Vec::with_capacity(n),
+            slop_end: i32::MIN,
+            match_length: i32::MAX,
+            positioned: false,
+            checked_rpts: false,
+            has_rpts: false,
+            rpt_group: vec![-1; n],
+            rpt_ind: vec![0; n],
+            rpt_groups: Vec::new(),
         }
     }
 
@@ -438,7 +472,7 @@ impl<'a> PhraseScorer<'a> {
             self.postings
                 .iter_mut()
                 .enumerate()
-                .map(|(i, (p, _))| (p.freq(), i)),
+                .map(|(i, (p, _, _))| (p.freq(), i)),
         );
         order.sort_unstable();
         let mut cands = std::mem::take(&mut self.cands);
@@ -446,7 +480,7 @@ impl<'a> PhraseScorer<'a> {
         cands.clear();
         let mut terms = order.iter();
         if let Some(&(freq, i)) = terms.next() {
-            let (p, off) = &mut self.postings[i];
+            let (p, off, _) = &mut self.postings[i];
             for _ in 0..freq {
                 cands.push(p.next_position() as i32 - *off);
             }
@@ -455,7 +489,7 @@ impl<'a> PhraseScorer<'a> {
             if cands.is_empty() {
                 break;
             }
-            let (p, off) = &mut self.postings[i];
+            let (p, off, _) = &mut self.postings[i];
             next.clear();
             let mut c = 0;
             for _ in 0..freq {
@@ -504,7 +538,7 @@ impl<'a> PhraseScorer<'a> {
                     // all enums sit on `doc`, so their current blocks bound (doc, up_to]
                     block_up_to = NO_MORE_DOCS;
                     block_bound = f32::INFINITY;
-                    for (pe, _) in &self.postings {
+                    for (pe, _, _) in &self.postings {
                         block_up_to = block_up_to.min(pe.doc_id_up_to(0));
                         let x = pe.max_impact_x(0, self.sim.norm_inverses());
                         block_bound = block_bound.min(self.sim.score_x(x));
@@ -520,7 +554,7 @@ impl<'a> PhraseScorer<'a> {
                 let min_freq = self
                     .postings
                     .iter_mut()
-                    .map(|(pe, _)| pe.freq())
+                    .map(|(pe, _, _)| pe.freq())
                     .min()
                     .unwrap_or(0);
                 if self.sim.score(min_freq as f32, self.norm(doc)) < min_comp {
@@ -529,9 +563,18 @@ impl<'a> PhraseScorer<'a> {
                 }
             }
             if live.is_none_or(|l| l.get(doc as u32)) {
-                let f = self.phrase_freq();
-                if f > 0 {
-                    c.collect(doc, self.sim.score(f as f32, self.norm(doc)));
+                if self.slop == 0 {
+                    let f = self.phrase_freq();
+                    if f > 0 {
+                        c.collect(doc, self.sim.score(f as f32, self.norm(doc)));
+                    }
+                } else {
+                    // term freqs remain an upper bound on the sloppy freq, so the block
+                    // pruning above stays valid (Lucene uses dummy impacts instead)
+                    let f = self.sloppy_freq();
+                    if f > 0.0 {
+                        c.collect(doc, self.sim.score(f, self.norm(doc)));
+                    }
                 }
             }
             doc = self.postings[0].0.next_doc();
@@ -545,14 +588,353 @@ impl<'a> PhraseScorer<'a> {
                 self.doc = doc;
                 return doc;
             }
-            let f = self.phrase_freq();
-            if f > 0 {
-                self.freq = f;
-                self.doc = doc;
-                return doc;
+            if self.slop == 0 {
+                let f = self.phrase_freq();
+                if f > 0 {
+                    self.freq = f;
+                    self.doc = doc;
+                    return doc;
+                }
+            } else {
+                let f = self.sloppy_freq();
+                if f > 0.0 {
+                    self.sloppy_freq = f;
+                    self.doc = doc;
+                    return doc;
+                }
             }
             doc = self.postings[0].0.next_doc();
         }
+    }
+
+    /// Lucene's `SloppyPhraseMatcher`, driven per candidate document: initialize the
+    /// phrase positions (resolving repeat groups), then accumulate `1 / (1 + matchLength)`
+    /// per sloppy match.
+    fn sloppy_freq(&mut self) -> f32 {
+        self.positioned = self.init_positions();
+        self.match_length = i32::MAX;
+        let first = self.next_match();
+        if !first {
+            return 0.0;
+        }
+        let mut freq = self.sloppy_weight();
+        while self.next_match() {
+            freq += self.sloppy_weight();
+        }
+        freq
+    }
+
+    fn sloppy_weight(&self) -> f32 {
+        1.0 / (1.0 + self.match_length as f32)
+    }
+
+    /// Lucene's `initPhrasePositions`.
+    fn init_positions(&mut self) -> bool {
+        self.slop_end = i32::MIN;
+        // per-doc position budgets
+        for (i, (p, _, _)) in self.postings.iter_mut().enumerate() {
+            self.slop_pos[i] = 0;
+            self.slop_left[i] = p.freq();
+        }
+        if self.checked_rpts && !self.has_rpts {
+            self.init_simple();
+            return true;
+        }
+        if self.checked_rpts {
+            return self.init_complex();
+        }
+        self.init_first_time()
+    }
+
+    /// No repeats: place every term on its first position and heap them.
+    fn init_simple(&mut self) {
+        self.ord_heap.clear();
+        for ord in 0..self.postings.len() {
+            self.step_position(ord);
+            if self.slop_pos[ord] > self.slop_end {
+                self.slop_end = self.slop_pos[ord];
+            }
+            self.heap_add(ord);
+        }
+    }
+
+    /// Repeats: place first positions, disambiguate the repeat groups, then heap.
+    fn init_complex(&mut self) -> bool {
+        for ord in 0..self.postings.len() {
+            self.step_position(ord);
+        }
+        if !self.advance_repeat_groups() {
+            return false;
+        }
+        self.fill_queue();
+        true
+    }
+
+    fn fill_queue(&mut self) {
+        self.ord_heap.clear();
+        for ord in 0..self.postings.len() {
+            if self.slop_pos[ord] > self.slop_end {
+                self.slop_end = self.slop_pos[ord];
+            }
+            self.heap_add(ord);
+        }
+    }
+
+    /// Consumes one position of `ord`, storing `position - query offset` (Lucene's
+    /// `PhrasePositions.nextPosition`: an exact phrase then has all pps equal).
+    fn step_position(&mut self, ord: usize) -> bool {
+        if self.slop_left[ord] == 0 {
+            return false;
+        }
+        self.slop_left[ord] -= 1;
+        let off = self.postings[ord].1;
+        let (p, _, _) = &mut self.postings[ord];
+        self.slop_pos[ord] = i32::try_from(p.next_position())
+            .unwrap_or(i32::MAX)
+            .saturating_sub(off);
+        true
+    }
+
+    /// Lucene's `advancePP`: consume a position and grow `end`.
+    fn advance_pp(&mut self, ord: usize) -> bool {
+        if !self.step_position(ord) {
+            return false;
+        }
+        if self.slop_pos[ord] > self.slop_end {
+            self.slop_end = self.slop_pos[ord];
+        }
+        true
+    }
+
+    /// Min-heap of ords by (position, ordinal) — Lucene's `PhraseQueue`.
+    fn heap_less(&self, a: usize, b: usize) -> bool {
+        (self.slop_pos[a], a) < (self.slop_pos[b], b)
+    }
+
+    fn heap_add(&mut self, ord: usize) {
+        self.ord_heap.push(ord);
+        let mut i = self.ord_heap.len() - 1;
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if self.heap_less(self.ord_heap[parent], self.ord_heap[i]) {
+                break;
+            }
+            self.ord_heap.swap(parent, i);
+            i = parent;
+        }
+    }
+
+    fn heap_pop(&mut self) -> usize {
+        let last = self.ord_heap.len() - 1;
+        self.ord_heap.swap(0, last);
+        let ord = self.ord_heap.pop().unwrap_or(0);
+        let mut i = 0;
+        loop {
+            let (l, r) = (i * 2 + 1, i * 2 + 2);
+            let mut smallest = i;
+            if l < self.ord_heap.len() && self.heap_less(self.ord_heap[l], self.ord_heap[smallest])
+            {
+                smallest = l;
+            }
+            if r < self.ord_heap.len() && self.heap_less(self.ord_heap[r], self.ord_heap[smallest])
+            {
+                smallest = r;
+            }
+            if smallest == i {
+                break;
+            }
+            self.ord_heap.swap(smallest, i);
+            i = smallest;
+        }
+        ord
+    }
+
+    fn heap_top_pos(&self) -> i32 {
+        self.slop_pos[*self.ord_heap.first().unwrap_or(&0)]
+    }
+
+    /// Actual doc position of a query ordinal (position + query offset): Lucene's `tpPos`.
+    fn tp_pos(&self, ord: usize) -> i32 {
+        self.slop_pos[ord] + self.postings[ord].1
+    }
+
+    /// Lucene's `nextMatch`: advance the least-positioned term while minimizing the match
+    /// length (`end - position`); a match is any state with length <= slop.
+    fn next_match(&mut self) -> bool {
+        if !self.positioned {
+            return false;
+        }
+        let mut pp = self.heap_pop();
+        self.match_length = self.slop_end - self.slop_pos[pp];
+        let mut next = self.heap_top_pos();
+        loop {
+            if !self.advance_pp(pp) {
+                self.positioned = false;
+                return self.match_length <= i32::try_from(self.slop).unwrap_or(i32::MAX);
+            }
+            if self.has_rpts && !self.advance_rpts(pp) {
+                self.positioned = false;
+                return self.match_length <= i32::try_from(self.slop).unwrap_or(i32::MAX);
+            }
+            if self.slop_pos[pp] > next {
+                // done minimizing the current match length
+                self.heap_add(pp);
+                if self.match_length <= i32::try_from(self.slop).unwrap_or(i32::MAX) {
+                    return true;
+                }
+                pp = self.heap_pop();
+                next = self.heap_top_pos();
+                self.match_length = self.slop_end - self.slop_pos[pp];
+            } else {
+                let ml2 = self.slop_end - self.slop_pos[pp];
+                if ml2 < self.match_length {
+                    self.match_length = ml2;
+                }
+            }
+        }
+    }
+
+    /// Lucene's `advanceRpts`: after `pp` moved, resolve collisions inside its repeat
+    /// group by advancing the lesser of the two, re-queuing displaced members.
+    fn advance_rpts(&mut self, pp: usize) -> bool {
+        if self.rpt_group[pp] < 0 {
+            return true;
+        }
+        let group = self.rpt_group[pp] as usize;
+        let mut bits: Vec<bool> = vec![false; self.rpt_groups[group].len()];
+        let k0 = self.rpt_ind[pp];
+        let mut cur = pp;
+        while let Some(k) = self.collide(cur) {
+            cur = self.lesser(cur, self.rpt_groups[group][k]);
+            if !self.advance_pp(cur) {
+                return false;
+            }
+            if k != k0 {
+                bits[k] = true;
+            }
+        }
+        // re-queue the displaced members after all collisions are resolved
+        let mut stack: Vec<usize> = Vec::new();
+        while bits.iter().any(|b| *b) {
+            let pp2 = self.heap_pop();
+            stack.push(pp2);
+            let g = self.rpt_group[pp2];
+            if g >= 0 {
+                let ind = self.rpt_ind[pp2];
+                if ind < bits.len() && bits[ind] {
+                    bits[ind] = false;
+                }
+            }
+        }
+        for &pp2 in stack.iter().rev() {
+            self.heap_add(pp2);
+        }
+        true
+    }
+
+    fn lesser(&self, a: usize, b: usize) -> usize {
+        if self.slop_pos[a] < self.slop_pos[b]
+            || (self.slop_pos[a] == self.slop_pos[b] && self.postings[a].1 < self.postings[b].1)
+        {
+            a
+        } else {
+            b
+        }
+    }
+
+    /// Index within `pp`'s repeat group of a member at the same `tpPos`, or `None`.
+    fn collide(&self, pp: usize) -> Option<usize> {
+        let tp = self.tp_pos(pp);
+        let group = &self.rpt_groups[self.rpt_group[pp] as usize];
+        for (ind, &other) in group.iter().enumerate() {
+            if other != pp && self.tp_pos(other) == tp {
+                return Some(ind);
+            }
+        }
+        None
+    }
+
+    /// Lucene's `initFirstTime`: detect repeat groups from term bytes, then place and
+    /// disambiguate them.
+    fn init_first_time(&mut self) -> bool {
+        self.checked_rpts = true;
+        // Lucene's `placeFirstPositions`: the repeat detection reads actual positions
+        for ord in 0..self.postings.len() {
+            self.step_position(ord);
+        }
+        // repeating terms (>= 2 query positions sharing bytes)
+        let mut counts: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+        for t in &self.terms {
+            *counts.entry(t.as_slice()).or_insert(0) += 1;
+        }
+        let repeating: Vec<bool> = self
+            .terms
+            .iter()
+            .map(|t| counts[t.as_slice()] >= 2)
+            .collect();
+        self.has_rpts = repeating.iter().any(|x| *x);
+        if self.has_rpts {
+            // group repeating ords by their actual position in the first doc (Lucene's
+            // `gatherRptGroups` without multi-term postings)
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for i in 0..self.postings.len() {
+                if !repeating[i] || self.rpt_group[i] >= 0 {
+                    continue;
+                }
+                let tp = self.tp_pos(i);
+                for j in repeating[i + 1..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| **r)
+                    .map(|(k, _)| k + i + 1)
+                {
+                    if self.rpt_group[j] >= 0
+                        || self.postings[j].1 == self.postings[i].1
+                        || self.tp_pos(j) != tp
+                    {
+                        continue;
+                    }
+                    let g = if self.rpt_group[i] < 0 {
+                        let g = groups.len() as i32;
+                        self.rpt_group[i] = g;
+                        groups.push(vec![i]);
+                        g
+                    } else {
+                        self.rpt_group[i]
+                    };
+                    self.rpt_group[j] = g;
+                    groups[g as usize].push(j);
+                }
+            }
+            // sort each group by query offset and record indexes (Lucene's `sortRptGroups`)
+            for g in &mut groups {
+                g.sort_by_key(|&ord| self.postings[ord].1);
+                for (ind, &ord) in g.iter().enumerate() {
+                    self.rpt_ind[ord] = ind;
+                }
+            }
+            self.rpt_groups = groups;
+            if !self.advance_repeat_groups() {
+                return false;
+            }
+        }
+        self.fill_queue();
+        true
+    }
+
+    /// Lucene's `advanceRepeatGroups` (single-term postings): the j-th member of a group
+    /// advances j times so group members start on distinct positions.
+    fn advance_repeat_groups(&mut self) -> bool {
+        for rg in self.rpt_groups.clone() {
+            for member in rg.iter().skip(1) {
+                for _ in 0..self.rpt_ind[*member] {
+                    if !self.step_position(*member) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -569,7 +951,12 @@ impl Scorer for PhraseScorer<'_> {
         self.confirm(d)
     }
     fn score(&mut self) -> f32 {
-        self.sim.score(self.freq as f32, self.norm(self.doc))
+        let freq = if self.slop == 0 {
+            self.freq as f32
+        } else {
+            self.sloppy_freq
+        };
+        self.sim.score(freq, self.norm(self.doc))
     }
     fn cost(&self) -> i64 {
         self.postings[0].0.cost()

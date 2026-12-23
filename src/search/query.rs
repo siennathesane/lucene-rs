@@ -423,6 +423,8 @@ impl BooleanQuery {
 pub struct PhraseQuery {
     pub field: String,
     pub terms: Vec<(Vec<u8>, u32)>,
+    /// Total edit distance the terms may move (Lucene's `PhraseQuery` slop; 0 = exact).
+    pub slop: u32,
 }
 
 impl PhraseQuery {
@@ -431,7 +433,14 @@ impl PhraseQuery {
         Self {
             field: field.into(),
             terms: Vec::new(),
+            slop: 0,
         }
+    }
+    /// Sets the slop (total number of positions the terms may move).
+    #[must_use]
+    pub const fn slop(mut self, slop: u32) -> Self {
+        self.slop = slop;
+        self
     }
     /// Appends a term at the next position.
     #[must_use]
