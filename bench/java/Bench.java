@@ -12,7 +12,10 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.PhraseQuery;
+import org.apache.lucene.search.PrefixQuery;
+import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.MatchAllDocsQuery;
@@ -25,6 +28,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.store.MMapDirectory;
 
 /** Same protocol as lucene-rs/src/bin/bench.rs. */
@@ -111,6 +115,10 @@ public class Bench {
       runRange(searcher, args[1], args[2]);
       return;
     }
+    if (args[1].equals("fuzzdump") || args[1].equals("fuzzbench")) {
+      runFuzz(searcher, args[1], args[2], null);
+      return;
+    }
     if (args[1].equals("sortdump") || args[1].equals("sortbench")) {
       runSort(searcher, args[1], args[2]);
       return;
@@ -171,6 +179,95 @@ public class Bench {
     sb.append(",\"per_query_us\":[");
     for (int i = 0; i < medians.length; i++) sb.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", medians[i]));
     sb.append("],\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  // The multi-term-query gate: same deterministic derivation as fuzzbench.rs.
+  record FQ(String name, Query query) {}
+
+  static List<FQ> fuzzQueries(String queriesPath) throws Exception {
+    List<FQ> out = new ArrayList<>();
+    for (String line : Files.readAllLines(Paths.get(queriesPath))) {
+      String[] kt = line.split("\t");
+      if (kt.length < 2) continue;
+      for (String term : kt[1].split(" ")) {
+        if (term.length() < 2) continue;
+        out.add(new FQ("PREFIX_" + term,
+            new PrefixQuery(new Term("body", term.substring(0, 2)))));
+        out.add(new FQ("WILD_" + term,
+            new WildcardQuery(new Term("body", term.substring(0, 1) + "*"))));
+        // Lucene's default FuzzyQuery rewrite (TopTermsBlendedFreqScoringRewrite) expands
+        // only the top maxExpansions terms per segment; the gate wants the exact match set,
+        // so use the uncapped blended rewrite (same automaton semantics).
+        out.add(new FQ("FUZZY_" + term,
+            new FuzzyQuery(new Term("body", term), 1, FuzzyQuery.defaultPrefixLength,
+                FuzzyQuery.defaultMaxExpansions, true,
+                org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE)));
+      }
+      if (out.size() >= 60) break;
+    }
+    return out;
+  }
+
+  static void runFuzz(IndexSearcher searcher, String mode, String queriesPath, String outPath)
+      throws Exception {
+    List<FQ> queries = fuzzQueries(queriesPath);
+    if (mode.equals("fuzzdump")) {
+      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+        if (System.getenv("FUZZY_TERMS") != null) {
+          String want = System.getenv("FUZZY_TERMS");
+          for (var leaf : searcher.getIndexReader().leaves()) {
+            org.apache.lucene.index.Terms termsIdx = leaf.reader().terms("body");
+            if (termsIdx == null) continue;
+            for (FQ q : queries) {
+              if (!q.name.equals(want)) continue;
+              if (!(q.query instanceof org.apache.lucene.search.FuzzyQuery fq)) continue;
+              org.apache.lucene.util.automaton.LevenshteinAutomata lev =
+                  new org.apache.lucene.util.automaton.LevenshteinAutomata(
+                      fq.getTerm().text(), fq.getTranspositions());
+              org.apache.lucene.util.automaton.Automaton aut = lev.toAutomaton(fq.getMaxEdits());
+              org.apache.lucene.util.automaton.CompiledAutomaton ca =
+                  new org.apache.lucene.util.automaton.CompiledAutomaton(aut, false, false, true);
+              org.apache.lucene.index.TermsEnum te = termsIdx.intersect(ca, null);
+              while (te.next() != null) {
+                System.out.println("DBG term " + te.term().utf8ToString());
+              }
+            }
+          }
+        }
+        for (FQ q : queries) {
+          // exact match-set comparison: Lucene's fuzzy count() is approximate
+          TopDocs td = searcher.search(q.query, 3_000_000);
+          List<Integer> ids = new ArrayList<>();
+          for (ScoreDoc sd : td.scoreDocs) ids.add(sd.doc);
+          java.util.Collections.sort(ids);
+          StringBuilder sb = new StringBuilder();
+          for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(ids.get(i));
+          }
+          out.println(q.name + "\t" + sb);
+        }
+      }
+      return;
+    }
+    int warmup = 3;
+    int timed = 20;
+    for (FQ q : queries) sink += searcher.count(q.query);
+    for (int w = 0; w < warmup; w++)
+      for (FQ q : queries) sink += searcher.count(q.query);
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    for (FQ q : queries) {
+      double total = 0;
+      for (int it = 0; it < timed; it++) {
+        long s = System.nanoTime();
+        sink += searcher.count(q.query);
+        total += (System.nanoTime() - s) / 1e3;
+      }
+      sb.append(String.format(Locale.ROOT, "\"%s\":%.2f,", q.name, total / timed));
+    }
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
     System.out.println(sb);
   }
 
