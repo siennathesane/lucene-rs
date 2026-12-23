@@ -57,7 +57,8 @@ fn concurrent_writers_and_nrt_visibility() {
             "DBG seg {i} {} max_doc {} live {:?}",
             seg.name(),
             seg.max_doc(),
-            seg.live_docs().map(lucene_rs::index::live_docs::LiveDocs::num_live)
+            seg.live_docs()
+                .map(lucene_rs::index::live_docs::LiveDocs::num_live)
         );
     }
     #[allow(
