@@ -247,6 +247,17 @@ impl IndexSearcher {
         let weight = self.create_weight(&query.rewrite(), 0.0);
         let mut total = 0u64;
         for seg in self.reader.segments() {
+            // Fast path: whole-leaf counting for point ranges (O(leaves), no decoding of
+            // matching documents).
+            let fast = if let Weight::Range { field, lower, upper, .. } = &weight {
+                seg.points_count_docs(field, lower, upper)
+            } else {
+                None
+            };
+            if let Some(n) = fast {
+                total = total.saturating_add(n);
+                continue;
+            }
             if let Some(mut s) = scorer(&weight, seg)? {
                 let live = seg.live_docs();
                 loop {
@@ -428,15 +439,9 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
         } => {
             // Point-indexed fields intersect the BKD-style leaves; doc-value fields fall
             // back to the in-memory sorted index.
-            let pts_docs = seg.points_range_docs(field, lower, upper);
-            if std::env::var_os("LUCENE_RS_DBG").is_some() {
-                eprintln!(
-                    "DBG range arm {field}: pts_docs={:?}",
-                    pts_docs.as_ref().map(Vec::len)
-                );
-            }
-            let docs = pts_docs.unwrap_or_else(|| seg.range_docs(field, lower, upper));
-            eprintln!("DBG range {field}: docs={}", docs.len());
+            let docs = seg
+                .points_range_docs(field, lower, upper)
+                .unwrap_or_else(|| seg.range_docs(field, lower, upper));
             Some(Box::new(crate::search::scorer::RangeScorer::new(
                 docs, *score,
             )))

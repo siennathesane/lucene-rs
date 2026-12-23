@@ -432,6 +432,40 @@ impl SegmentReader {
         Some(view.range_docs(&lower, &upper))
     }
 
+    /// Distinct document count with a point of `field` inside the bounds (sortable bits),
+    /// via whole-leaf counting; `None` when the segment carries no points for the field.
+    pub(crate) fn points_count_docs(
+        &self,
+        field: &str,
+        lower: &std::ops::Bound<SortValue>,
+        upper: &std::ops::Bound<SortValue>,
+    ) -> Option<u64> {
+        let (data, layouts) = self.pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        let view = crate::index::points::PointsView::new(layout, data);
+        let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
+            match b {
+                std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
+                std::ops::Bound::Included(SortValue::I64(v)) => {
+                    Some(std::ops::Bound::Included(crate::index::doc_values::sortable_i64(*v)))
+                }
+                std::ops::Bound::Excluded(SortValue::I64(v)) => {
+                    Some(std::ops::Bound::Excluded(crate::index::doc_values::sortable_i64(*v)))
+                }
+                std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                std::ops::Bound::Excluded(SortValue::F64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                _ => None,
+            }
+        };
+        let lower = bound_u64(lower)?;
+        let upper = bound_u64(upper)?;
+        Some(view.count_range(&lower, &upper))
+    }
+
     /// Per-document point values of `field` (ascending), for merges.
     pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
         let (data, layouts) = self.pts.as_ref()?;

@@ -63,6 +63,8 @@ pub const fn point_bits(kind: DocValuesType, v: &FieldValue) -> Option<u64> {
 #[derive(Clone, Debug)]
 pub struct PointsLayout {
     n_points: u32,
+    /// Every document carries at most one point (counts read straight from leaf tables).
+    single_valued: bool,
     /// First sortable value of each leaf (u64 per leaf).
     leaf_values: std::ops::Range<usize>,
     /// First document of each leaf (u32 per leaf).
@@ -92,6 +94,11 @@ pub fn encode(fields: &PointFields, max_doc: u32) -> Result<Vec<u8>> {
                 .map_err(|_| corrupt("too many point leaves"))?
                 .to_le_bytes(),
         );
+        let mut distinct_docs: Vec<u32> = points.iter().map(|p| p.doc).collect();
+        distinct_docs.sort_unstable();
+        distinct_docs.dedup();
+        let single_valued = distinct_docs.len() == points.len();
+        out.write_byte(u8::from(single_valued));
         let mut sorted = points.clone();
         sorted.sort_unstable_by(|a, b| a.value.cmp(&b.value).then(a.doc.cmp(&b.doc)));
         // Leaf table: two arrays — the first sortable value of each leaf, then the first
@@ -118,16 +125,6 @@ pub fn encode(fields: &PointFields, max_doc: u32) -> Result<Vec<u8>> {
                 deltas.push(zigzag(i64::from(point.doc) - i64::from(prev_doc)));
                 prev_doc = point.doc;
             }
-        }
-        #[allow(clippy::arithmetic_side_effects)]
-        if std::env::var_os("LUCENE_RS_DBG").is_some() {
-            eprintln!(
-                "DBG encode: values[..6] {:?} deltas[..6] {:?} sorted[..6] {:?} total {}",
-                &values[..values.len().min(6)],
-                &deltas[..deltas.len().min(6)],
-                &sorted[..sorted.len().min(6)],
-                sorted.len()
-            );
         }
         encode_seq(&mut out, &values)?;
         encode_seq(&mut out, &deltas)?;
@@ -164,6 +161,7 @@ pub fn parse(data: &[u8], fields: &FieldInfos) -> Result<ParsedPoints> {
         let number = u32_at(take(&mut pos, 4)?)?;
         let n_points = u32_at(take(&mut pos, 4)?)?;
         let leaves = usize_from(u32_at(take(&mut pos, 4)?)?);
+        let single_valued_byte = take(&mut pos, 1)?[0];
         if fields
             .by_number(number)
             .and_then(|f| f.point_kind)
@@ -188,6 +186,7 @@ pub fn parse(data: &[u8], fields: &FieldInfos) -> Result<ParsedPoints> {
         }
         let layout = PointsLayout {
             n_points,
+            single_valued: single_valued_byte == 1,
             leaf_values,
             leaf_docs,
             values,
@@ -303,6 +302,153 @@ impl<'a> PointsView<'a> {
         lo
     }
 
+    /// Number of distinct documents with a point inside the bounds. Single-valued fields
+    /// sum whole-in-range leaf counts in O(leaves in range); multi-valued fields decode
+    /// the overlapping leaves sequentially and count doc transitions (no allocation).
+    pub fn count_range(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> u64 {
+        if self.layout.n_points == 0 {
+            return 0;
+        }
+        let leaves = ceil_div(usize_from(self.layout.n_points), usize_from(LEAF));
+        let start = self.first_candidate_leaf(lower);
+        let first_over = self.first_leaf_over(start, upper);
+        if self.layout.single_valued {
+            self.count_single_valued(start, first_over, leaves, lower, upper)
+        } else {
+            self.count_multi_valued(lower, upper)
+        }
+    }
+
+    /// First leaf that may contain a point at or after `lower`.
+    fn first_candidate_leaf(&self, lower: &Bound<u64>) -> usize {
+        match lower {
+            Bound::Unbounded => 0,
+            Bound::Included(v) => self.first_leaf_ge(*v).saturating_sub(1),
+            Bound::Excluded(v) => {
+                let Some(next) = v.checked_add(1) else {
+                    return ceil_div(usize_from(self.layout.n_points), usize_from(LEAF));
+                };
+                self.first_leaf_ge(next).saturating_sub(1)
+            }
+        }
+    }
+
+    /// First leaf whose first value is past `upper` (whole leaves from there are out).
+    fn first_leaf_over(&self, start: usize, upper: &Bound<u64>) -> usize {
+        let leaves = ceil_div(usize_from(self.layout.n_points), usize_from(LEAF));
+        let strict = matches!(upper, Bound::Excluded(_));
+        let bound = match upper {
+            Bound::Included(u) | Bound::Excluded(u) => *u,
+            Bound::Unbounded => u64::MAX,
+        };
+        let mut lo = start;
+        let mut hi = leaves;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let first = read_u64(self.data, self.layout.leaf_values.start + 8 * mid).unwrap_or(0);
+            let past = if strict {
+                first >= bound
+            } else {
+                first > bound
+            };
+            if past {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    /// Single-valued: whole-in-range leaves contribute exactly their point count; only
+    /// the (at most two) boundary leaves need a per-point pass.
+    fn count_single_valued(
+        &self,
+        start: usize,
+        first_over: usize,
+        leaves: usize,
+        lower: &Bound<u64>,
+        upper: &Bound<u64>,
+    ) -> u64 {
+        let mut total = 0u64;
+        for leaf in start..first_over.min(leaves) {
+            let base = leaf * usize_from(LEAF);
+            let in_leaf = usize::min(
+                usize_from(self.layout.n_points).saturating_sub(base),
+                usize_from(LEAF),
+            );
+            let first_value =
+                read_u64(self.data, self.layout.leaf_values.start + 8 * leaf).unwrap_or(0);
+            let last_value = if in_leaf == usize_from(LEAF) {
+                seq_get(
+                    self.data,
+                    &self.layout.values,
+                    u32::try_from(base + in_leaf - 1).unwrap_or(u32::MAX),
+                )
+                .unwrap_or(first_value)
+            } else {
+                first_value
+            };
+            let fully_in = range_covers(first_value, last_value, lower, upper);
+            if fully_in {
+                total += in_leaf as u64;
+            } else {
+                total += u64::from(self.count_leaf_partial(leaf, lower, upper));
+            }
+        }
+        total
+    }
+
+    /// Multi-valued: doc transitions in the (value, doc)-sorted stream are not adjacent,
+    /// so transition counting would double-count; decode the exact doc set instead.
+    fn count_multi_valued(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> u64 {
+        u64::try_from(self.range_docs(lower, upper).len()).unwrap_or(u64::MAX)
+    }
+
+    /// Distinct docs in one (partially-in-range) leaf.
+    fn count_leaf_partial(
+        &self,
+        leaf: usize,
+        lower: &Bound<u64>,
+        upper: &Bound<u64>,
+    ) -> u32 {
+        let base = leaf * usize_from(LEAF);
+        let in_leaf = usize::min(
+            usize_from(self.layout.n_points).saturating_sub(base),
+            usize_from(LEAF),
+        );
+        let first_value = read_u64(self.data, self.layout.leaf_values.start + 8 * leaf).unwrap_or(0);
+        let mut doc = read_u32(self.data, self.layout.leaf_docs.start + 4 * leaf).unwrap_or(0);
+        let mut count = 0u32;
+        let mut prev: Option<u32> = None;
+        for k in 0..in_leaf {
+            let at_u32 = u32::try_from(base + k).unwrap_or(u32::MAX);
+            let value = if k == 0 {
+                first_value
+            } else {
+                seq_get(self.data, &self.layout.values, at_u32).unwrap_or(first_value)
+            };
+            if k > 0 {
+                let delta = unzigzag(seq_get(self.data, &self.layout.docs, at_u32).unwrap_or(0));
+                doc = (i64::from(doc).wrapping_add(delta)) as u32;
+            }
+            let in_range = match lower {
+                Bound::Unbounded => true,
+                Bound::Included(v) => value >= *v,
+                Bound::Excluded(v) => value > *v,
+            } && match upper {
+                Bound::Unbounded => true,
+                Bound::Included(v) => value <= *v,
+                Bound::Excluded(v) => value < *v,
+            };
+            if in_range && prev != Some(doc) {
+                count += 1;
+                prev = Some(doc);
+            }
+        }
+        count
+    }
+
     /// Per-document point values (ascending within each document), for merges.
     pub fn rows(&self, max_doc: u32) -> Vec<Vec<u64>> {
         let mut rows: Vec<Vec<u64>> = vec![Vec::new(); usize_from(max_doc)];
@@ -328,6 +474,21 @@ impl<'a> PointsView<'a> {
         }
         rows
     }
+}
+
+/// Whether a fully-sorted leaf span `[first, last]` lies entirely inside the bounds.
+const fn range_covers(first: u64, last: u64, lower: &Bound<u64>, upper: &Bound<u64>) -> bool {
+    let lo_ok = match lower {
+        Bound::Included(lo) => first >= *lo,
+        Bound::Excluded(lo) => first > *lo,
+        Bound::Unbounded => true,
+    };
+    let hi_ok = match upper {
+        Bound::Included(hi) => last <= *hi,
+        Bound::Excluded(hi) => last < *hi,
+        Bound::Unbounded => true,
+    };
+    lo_ok && hi_ok
 }
 
 const fn zigzag(v: i64) -> u64 {

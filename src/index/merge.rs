@@ -280,13 +280,6 @@ fn merge_points(
     maps: &[Vec<Option<u32>>],
 ) -> crate::index::points::PointFields {
     let mut points = crate::index::points::PointFields::new();
-    eprintln!(
-        "DBG merge_points: fields {:?}",
-        infos
-            .iter()
-            .map(|f| (f.number, f.name.clone(), f.point_kind))
-            .collect::<Vec<_>>()
-    );
     for info in infos.iter().filter(|f| f.point_kind.is_some()) {
         let source_rows: Vec<Vec<Vec<u64>>> = readers
             .iter()
@@ -315,13 +308,6 @@ fn merge_points(
             }
         }
     }
-    eprintln!(
-        "DBG merge_points result: {:?}",
-        points
-            .iter()
-            .map(|(k, v)| (*k, v.len()))
-            .collect::<Vec<_>>()
-    );
     points
 }
 

@@ -1,0 +1,1 @@
+{"engine":"rust","per_query_us":{"ALL_WIDE":7.13,"ALL_MID":9.26,"ALL_NARROW":4.00,"TERM_NARROW":1350.24,"TERM_TINY":19.55},"sink":19991040}
