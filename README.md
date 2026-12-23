@@ -110,28 +110,30 @@ lucene-rs check  ./idx                                          # verify every c
 | `search::scorer` | `ConjunctionScorer`, `DisjunctionSumScorer`, `ReqExclScorer`, `ReqOptSumScorer`, exact `PhraseScorer` |
 | `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery`, `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
 | `index` | `IndexWriter`, `DirectoryReader`, `SegmentInfos`, `LogDocMergePolicy`, live docs, `CodecUtil` checksums |
+| `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: per-document multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
 
 ### Not yet
 
-BKD numeric points, compressed/multi-valued doc values, vectors, highlighting,
-wildcard/fuzzy/regex queries, sloppy phrases, stored-field compression, concurrent indexing
-and search threads, and other similarities than BM25. The file format follows Lucene104's
+BKD numeric points, vectors, highlighting, wildcard/fuzzy/regex queries, sloppy phrases,
+stored-field compression, concurrent indexing and search threads, and other similarities
+than BM25. The file format follows Lucene104's
 postings layout but is not file-compatible with Lucene; the term dictionary is a simpler
 block index instead of BlockTree/FST.
 
-The numeric columns and field-sort collector are native additions, not ports
-of Lucene's BKD or doc-values codecs. Single-value columns are loaded into RAM and numeric
-lookup builds a sorted in-memory index. `search_after` collects hits after a score/sort-value
-and document-ID boundary, without cursor state or a total count. Call `count` separately
-when needed. The current collector still scans all matches; its heap is bounded by the
-requested size, but range matching materializes document IDs. Existing `search` retains
-block pruning. Callers must keep the reader snapshot, query and sort consistent; token
-encoding, expiry, pagination limits and session validation belong to applications.
+Doc values are native (not byte-compatible with Lucene's codecs): multi-valued numeric,
+keyword and binary columns with a shared dictionary and packed table/blocked encoding, read
+from the mapped segment without loading into RAM; numeric range lookup keeps a sorted
+in-memory index. `search_after` collects hits after a score/sort-value and document-ID
+boundary, without cursor state or a total count. Call `count` separately when needed. The
+current collector still scans all matches; its heap is bounded by the requested size, but
+range matching materializes document IDs. Existing `search` retains block pruning. Callers
+must keep the reader snapshot, query and sort consistent; token encoding, expiry, pagination
+limits and session validation belong to applications.
 
-0.2 reads 0.1 indexes, but newly written 0.2 segments cannot be read by 0.1. Back up before
-upgrading; downgrade requires restoring the backup.
+New segments (format version 3) cannot be read by 0.2 or 0.1; 0.3 reads 0.1 and 0.2
+indexes. Back up before upgrading; downgrade requires restoring the backup.
 
 ## Correctness
 

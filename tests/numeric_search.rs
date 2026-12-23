@@ -7,11 +7,7 @@ use lucene_rs::{
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 fn sort(field: &str, order: SortOrder, missing: MissingValue) -> Sort {
-    Sort::Fields(vec![SortField {
-        field: field.into(),
-        order,
-        missing,
-    }])
+    Sort::Fields(vec![SortField::new(field, order, missing)])
 }
 fn ids(searcher: &IndexSearcher, query: &Query, sort: &Sort) -> Vec<String> {
     let mut cursor = None;
@@ -166,25 +162,20 @@ fn doubles_keywords_and_rejected_update() {
         w.add_document(&doc("bad", None).with(Field::numeric_i64("price", 1, Store::No)))
             .is_err()
     );
+    // Repeating a numeric doc value is now legal (sorted-numeric semantics); the wrong
+    // type inside the same field still is not.
     assert!(
-        w.add_document(&doc("bad", Some(1)).with(Field::numeric_i64("n", 2, Store::No)))
-            .is_err()
+        w.add_document(&doc("bad", Some(1)).with(Field::numeric_f64("price", 2.0, Store::No)))
+            .is_ok()
     );
     w.close().unwrap();
     let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
     let sort = Sort::Fields(vec![
-        SortField {
-            field: "price".into(),
-            order: SortOrder::Asc,
-            missing: MissingValue::Last,
-        },
-        SortField {
-            field: "tag".into(),
-            order: SortOrder::Asc,
-            missing: MissingValue::Last,
-        },
+        SortField::new("price", SortOrder::Asc, MissingValue::Last),
+        SortField::new("tag", SortOrder::Asc, MissingValue::Last),
     ]);
-    assert_eq!(ids(&s, &Query::MatchAll, &sort), ["b", "c", "a"]);
+    // "bad" is legal now (its second price sorts last, tag missing-last).
+    assert_eq!(ids(&s, &Query::MatchAll, &sort), ["b", "c", "a", "bad"]);
     let q = Query::F64Range {
         field: "price".into(),
         lower: Excluded(-2.5),

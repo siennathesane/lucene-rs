@@ -37,11 +37,13 @@
 //!
 //! # Map
 //!
-//! - [`document`]: [`Document`], [`Field`], [`FieldType`] (text, keyword, stored fields).
+//! - [`document`]: [`Document`], [`Field`], [`FieldType`] (text, keyword, stored fields,
+//!   multi-valued doc values).
 //! - [`analysis`]: [`Analyzer`] and the standard, whitespace, simple and keyword analyzers.
 //! - [`index`]: [`IndexWriter`] (add, update, delete, flush, merge, commit) and
 //!   [`DirectoryReader`] (a point-in-time view of a commit).
-//! - [`search`]: [`Query`], [`BooleanQuery`], [`PhraseQuery`] and [`IndexSearcher`].
+//! - [`search`]: [`Query`], [`BooleanQuery`], [`PhraseQuery`], [`IndexSearcher`] and sorted
+//!   pagination with sort selectors.
 //! - [`queryparser`]: Lucene's classic query syntax.
 //! - [`sim`]: BM25 and Lucene's one-byte norm encoding.
 //!
@@ -67,4 +69,4 @@ pub use index::doc_values::SortValue;
 pub use index::{DirectoryReader, IndexWriter, IndexWriterConfig, OpenMode, Term};
 pub use queryparser::QueryParser;
 pub use search::{BooleanQuery, IndexSearcher, Occur, PhraseQuery, Query, ScoreDoc, TopDocs};
-pub use search::{FieldDoc, MissingValue, Sort, SortField, SortOrder};
+pub use search::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};

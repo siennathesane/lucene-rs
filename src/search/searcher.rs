@@ -55,6 +55,11 @@ pub(super) enum Weight {
         upper: Bound<SortValue>,
         score: f32,
     },
+    /// Documents with at least one doc value for the field.
+    Exists {
+        field: String,
+        score: f32,
+    },
     /// `sim` is `None` when the term occurs nowhere in the index.
     Term {
         term: Term,
@@ -102,6 +107,16 @@ impl IndexSearcher {
         self.reader.document(doc)
     }
 
+    /// All doc values of `field` for a document, ascending — empty when the document has
+    /// none for the field (Lucene's `SortedSetDocValues`/`SortedNumericDocValues` view).
+    #[must_use]
+    pub fn doc_values(&self, doc: u32, field: &str) -> Vec<SortValue> {
+        self.reader
+            .locate(doc)
+            .map(|(seg, local)| seg.all_values(field, local))
+            .unwrap_or_default()
+    }
+
     pub(super) fn create_weight(&self, q: &Query, boost: f32) -> Weight {
         match q {
             Query::I64Range {
@@ -122,6 +137,10 @@ impl IndexSearcher {
                 field: field.clone(),
                 lower: lower.map(SortValue::F64),
                 upper: upper.map(SortValue::F64),
+                score: boost,
+            },
+            Query::FieldExists { field } => Weight::Exists {
+                field: field.clone(),
                 score: boost,
             },
             Query::Term(term) => {
@@ -410,6 +429,16 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             seg.range_docs(field, lower, upper),
             *score,
         ))),
+        Weight::Exists { field, score } => {
+            let docs = seg.docs_with_value(field);
+            if docs.is_empty() {
+                None
+            } else {
+                Some(Box::new(crate::search::scorer::RangeScorer::new(
+                    docs, *score,
+                )))
+            }
+        }
         Weight::MatchNone => None,
         Weight::Term { term, sim } => sim
             .as_ref()

@@ -260,7 +260,7 @@ pub(crate) fn merge_segments(
         for (reader, map) in readers.iter().zip(&maps) {
             for (doc, new) in (0..reader.max_doc()).zip(map) {
                 if new.is_some() {
-                    values.push(reader.doc_value(&info.name, doc).cloned());
+                    values.push(reader.all_values(&info.name, doc));
                 }
             }
         }

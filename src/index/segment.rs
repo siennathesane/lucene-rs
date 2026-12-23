@@ -9,14 +9,14 @@ use crate::error::{Result, corrupt};
 use crate::index::codec_util::{
     check_header, read_string, verify_checksum, write_footer, write_header, write_string,
 };
-use crate::index::doc_values::{self, Columns, NumericIndex, SortValue};
+use crate::index::doc_values::{self, ColumnKeys, ColumnLayout, Columns, NumericIndex, SortValue};
 use crate::index::field_infos::{FieldInfo, FieldInfos};
 use crate::index::live_docs::LiveDocs;
 use crate::index::stored::StoredFieldsReader;
 use crate::index::terms::{FieldTerms, TermsIter};
 use crate::num::{u32_from, usize_from};
 use memmap2::Mmap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -88,12 +88,7 @@ impl SegmentInfo {
             out.write_byte(f.index_options.to_byte());
             out.write_byte(u8::from(f.has_norms));
             if self.format_version >= 2 {
-                out.write_byte(match f.doc_values {
-                    None => 0,
-                    Some(DocValuesType::I64) => 1,
-                    Some(DocValuesType::F64) => 2,
-                    Some(DocValuesType::Keyword) => 3,
-                });
+                out.write_byte(f.doc_values.map_or(0, DocValuesType::to_byte));
             }
             if let Some(s) = self.field_stats(f.number) {
                 out.write_byte(1);
@@ -113,9 +108,12 @@ impl SegmentInfo {
 
     fn decode(data: &[u8], file: &str) -> Result<Self> {
         verify_checksum(data, file)?;
-        let (start, format_version) = match check_header(data, SI_CODEC, 2, file) {
-            Ok(start) => (start, 2),
-            Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+        let (start, format_version) = match check_header(data, SI_CODEC, 3, file) {
+            Ok(start) => (start, 3),
+            Err(_) => match check_header(data, SI_CODEC, 2, file) {
+                Ok(start) => (start, 2),
+                Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+            },
         };
         let mut i = In::new(data, start);
         let name = read_string(&mut i, file)?;
@@ -137,10 +135,10 @@ impl SegmentInfo {
             let doc_values = if format_version >= 2 {
                 match i.read_byte() {
                     0 => None,
-                    1 => Some(DocValuesType::I64),
-                    2 => Some(DocValuesType::F64),
-                    3 => Some(DocValuesType::Keyword),
-                    _ => return Err(corrupt("invalid doc values metadata")),
+                    b => Some(
+                        DocValuesType::from_byte(b)
+                            .ok_or_else(|| corrupt("invalid doc values metadata"))?,
+                    ),
                 }
             } else {
                 None
@@ -181,10 +179,18 @@ fn map(dir: &Path, file: &str) -> Result<Mmap> {
     Ok(unsafe { Mmap::map(&f)? })
 }
 
+/// Doc values of one segment, in the layout of its format version.
+enum DvStore {
+    /// v1/v2: columns decoded to RAM at open (at most one value per document).
+    Ram(Columns),
+    /// v3: parsed layouts sliced out of the mapped `.dvm`.
+    Mmap(BTreeMap<u32, ColumnLayout>),
+}
+
 /// An open, immutable segment plus its current deletions.
 pub struct SegmentReader {
     dvm: Option<Mmap>,
-    pub(crate) columns: Columns,
+    dv: DvStore,
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -217,20 +223,18 @@ impl SegmentReader {
         } else {
             None
         };
-        let columns = dvm
-            .as_ref()
-            .map(|data| doc_values::decode(data, info.max_doc, &info.fields))
-            .transpose()?
-            .unwrap_or_default();
-        let numeric = columns
-            .iter()
-            .filter(|(n, _)| {
-                info.fields.by_number(**n).is_some_and(|f| {
-                    matches!(f.doc_values, Some(DocValuesType::I64 | DocValuesType::F64))
-                })
-            })
-            .map(|(&n, values)| (n, NumericIndex::new(values)))
-            .collect();
+        let dv = match dvm.as_ref() {
+            Some(data) if info.format_version >= 3 => DvStore::Mmap(
+                doc_values::parse_columns(data, info.max_doc, &info.fields)?.columns,
+            ),
+            Some(data) => DvStore::Ram(doc_values::decode_legacy(
+                data,
+                info.max_doc,
+                &info.fields,
+            )?),
+            None => DvStore::Ram(Columns::new()),
+        };
+        let numeric = Self::numeric_indexes(&dv, dvm.as_deref(), &info);
         check_header(&doc, DOC_CODEC, VERSION, ".doc")?;
         check_header(&pos, POS_CODEC, VERSION, ".pos")?;
         check_header(&tim, TIM_CODEC, VERSION, ".tim")?;
@@ -268,7 +272,7 @@ impl SegmentReader {
         };
         Ok(Self {
             dvm,
-            columns,
+            dv,
             numeric,
             info,
             del_gen,
@@ -312,13 +316,106 @@ impl SegmentReader {
             .and_then(|f| self.info.field_stats(f.number))
     }
 
-    /// Single-valued column value for a segment-local document.
+    /// Builds the in-memory numeric range indexes for one segment's doc values.
+    fn numeric_indexes(
+        dv: &DvStore,
+        data: Option<&[u8]>,
+        info: &SegmentInfo,
+    ) -> HashMap<u32, NumericIndex> {
+        let mut numeric = HashMap::new();
+        let is_numeric = |fields: &FieldInfos, number: u32| {
+            fields
+                .by_number(number)
+                .and_then(|f| f.doc_values)
+                .is_some_and(DocValuesType::is_numeric)
+        };
+        match dv {
+            DvStore::Ram(columns) => {
+                for (&number, values) in columns {
+                    if !is_numeric(&info.fields, number) {
+                        continue;
+                    }
+                    let mut pairs = Vec::new();
+                    for (doc, docs_values) in values.iter().enumerate() {
+                        let Ok(doc) = u32::try_from(doc) else {
+                            continue;
+                        };
+                        for v in docs_values {
+                            pairs.push((v.clone(), doc));
+                        }
+                    }
+                    numeric.insert(number, NumericIndex::new(pairs));
+                }
+            }
+            DvStore::Mmap(layouts) => {
+                let Some(data) = data else {
+                    return numeric;
+                };
+                for (&number, layout) in layouts {
+                    if !layout.kind().is_numeric() {
+                        continue;
+                    }
+                    let pairs = doc_values::ColumnView::new(layout, data).numeric_pairs();
+                    numeric.insert(number, NumericIndex::new(pairs));
+                }
+            }
+        }
+        numeric
+    }
+
+    /// Key access over a field's column, in either storage generation.
+    pub(crate) fn column_keys(&self, field: &str) -> Option<ColumnKeys<'_>> {
+        let number = self.info.fields.get(field)?.number;
+        match &self.dv {
+            DvStore::Ram(columns) => Some(ColumnKeys::Ram(columns.get(&number)?)),
+            DvStore::Mmap(layouts) => Some(ColumnKeys::View(doc_values::ColumnView::new(
+                layouts.get(&number)?,
+                self.dvm.as_deref()?,
+            ))),
+        }
+    }
+
+    /// Smallest doc value of a segment-local document (all values are stored ascending).
     #[must_use]
-    pub fn doc_value(&self, field: &str, doc: u32) -> Option<&SortValue> {
-        self.columns
-            .get(&self.info.fields.get(field)?.number)?
-            .get(usize_from(doc))?
-            .as_ref()
+    pub fn doc_value(&self, field: &str, doc: u32) -> Option<SortValue> {
+        self.column_keys(field)?.selector_value(doc, false)
+    }
+
+    /// All doc values of a segment-local document, ascending.
+    pub(crate) fn all_values(&self, field: &str, doc: u32) -> Vec<SortValue> {
+        match self.column_keys(field) {
+            Some(ColumnKeys::View(view)) => view.all_values(doc),
+            Some(ColumnKeys::Ram(column)) => {
+                column.get(usize_from(doc)).cloned().unwrap_or_default()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Segment-local IDs of documents carrying at least one value for `field`.
+    pub(crate) fn docs_with_value(&self, field: &str) -> Vec<u32> {
+        let Some(number) = self.info.fields.get(field).map(|f| f.number) else {
+            return Vec::new();
+        };
+        match (&self.dv, self.dvm.as_deref()) {
+            (DvStore::Mmap(layouts), Some(data)) => layouts
+                .get(&number)
+                .map(|layout| doc_values::ColumnView::new(layout, data).docs_with_values())
+                .unwrap_or_default(),
+            (DvStore::Ram(columns), _) => columns
+                .get(&number)
+                .map(|column| {
+                    (0..self.info.max_doc)
+                        .filter(|&d| {
+                            column
+                                .get(usize_from(d))
+                                .is_some_and(|v| !v.is_empty())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     pub(crate) fn range_docs(

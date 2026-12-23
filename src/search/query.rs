@@ -29,6 +29,11 @@ pub enum Query {
         lower: std::ops::Bound<f64>,
         upper: std::ops::Bound<f64>,
     },
+    /// Documents carrying at least one doc value for the field
+    /// (Lucene's `FieldExistsQuery`).
+    FieldExists {
+        field: String,
+    },
     /// Documents containing a term, scored with BM25.
     Term(Term),
     Boolean(BooleanQuery),
@@ -73,6 +78,7 @@ impl PartialEq for Query {
                     upper: bu,
                 },
             ) => a == b && al == bl && au == bu,
+            (Self::FieldExists { field: a }, Self::FieldExists { field: b }) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
@@ -87,6 +93,12 @@ impl PartialEq for Query {
 impl Query {
     pub fn term(field: impl Into<String>, text: impl AsRef<str>) -> Self {
         Self::Term(Term::new(field, text))
+    }
+    /// Documents with at least one doc value for `field`.
+    pub fn field_exists(field: impl Into<String>) -> Self {
+        Self::FieldExists {
+            field: field.into(),
+        }
     }
     #[must_use]
     pub fn boost(self, boost: f32) -> Self {

@@ -71,18 +71,13 @@ fn push_vint(buf: &mut Vec<u8>, mut v: u32) {
 
 /// Checks every field and returns its number, so a bad document leaves no partial state.
 pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
-    let mut seen = std::collections::HashSet::new();
     doc.fields()
         .iter()
         .map(|f| {
             if let Some(kind) = f.field_type.doc_values {
+                // Multi-valued doc values are fine: repeated fields of one document append
+                // to the same column; types must agree (enforced by `get_or_add` too).
                 SortValue::from_field(&f.value, kind)?;
-                if !seen.insert(&f.name) {
-                    return Err(Error::IllegalArgument(format!(
-                        "duplicate doc value: {}",
-                        f.name
-                    )));
-                }
             }
             if f.field_type.is_indexed() && f.value.as_str().is_none() {
                 return Err(Error::IllegalArgument(format!(
@@ -138,12 +133,21 @@ impl DocumentsBuffer {
             if let Some(kind) = field.field_type.doc_values {
                 let value = SortValue::from_field(&field.value, kind)?;
                 let column = self.columns.entry(number).or_default();
-                column.resize(doc_id as usize, None);
                 self.bytes_used += match &value {
                     SortValue::Keyword(s) => s.len() + 32,
                     _ => 24,
                 };
-                column.push(Some(value));
+                // Grow the column to this doc's row (filling any gap of documents without
+                // the field). A column may hold at most one extra row: the current doc's,
+                // from an earlier value of the same field — extend it in that case.
+                if column.len() < doc_id as usize {
+                    column.resize(doc_id as usize, Vec::new());
+                }
+                if column.len() == doc_id as usize {
+                    column.push(vec![value]);
+                } else if let Some(row) = column.last_mut() {
+                    row.push(value);
+                }
             }
         }
         let mut accs = std::mem::take(&mut self.accs);

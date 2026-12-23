@@ -239,7 +239,7 @@ impl SegmentWriter {
         };
         let (fdt, fdx) = stored.finish()?;
         let info = SegmentInfo {
-            format_version: 2,
+            format_version: 3,
             name,
             max_doc,
             fields,

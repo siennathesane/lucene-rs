@@ -23,6 +23,7 @@ use lucene_rs::index::{LogMergePolicy, Term};
 use lucene_rs::search::TotalHitsRelation;
 use lucene_rs::sim::{Bm25, int_to_byte4};
 use lucene_rs::*;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 struct Rng(u64);
@@ -47,10 +48,34 @@ impl Rng {
 struct RefDoc {
     body: Vec<String>,
     tags: Vec<String>,
+    /// Multi-valued numeric doc values (stored ascending, as the engine keeps them).
+    dv_n: Vec<i64>,
+    /// Multi-valued keyword doc values.
+    dv_kw: Vec<String>,
+    /// Single optional binary doc value.
+    dv_bin: Option<Vec<u8>>,
 }
 
 fn field_tokens<'a>(d: &'a RefDoc, field: &str) -> &'a [String] {
     if field == "body" { &d.body } else { &d.tags }
+}
+
+/// The sort key the engine should read for `field` under `selector`.
+fn selector_value(field: &str, d: &RefDoc, selector: Selector) -> Option<SortValue> {
+    let mut values: Vec<SortValue> = match field {
+        "n" => d.dv_n.iter().map(|v| SortValue::I64(*v)).collect(),
+        _ => d
+            .dv_kw
+            .iter()
+            .map(|s| SortValue::Keyword(s.clone()))
+            .collect(),
+    };
+    values.sort_unstable_by(SortValue::compare);
+    match (values.is_empty(), selector) {
+        (true, _) => None,
+        (_, Selector::Max) => values.last().cloned(),
+        (_, Selector::Min) => values.first().cloned(),
+    }
 }
 
 /// What the reference knows about the index (no deletions: stats are exact).
@@ -103,9 +128,18 @@ impl Reference {
     /// Score of one query on one doc, `None` if it does not match.
     fn score(&self, q: &Query, d: &RefDoc, boost: f32) -> Option<f64> {
         match q {
-            // This reference corpus contains only text fields. Numeric fixtures live in
-            // numeric_search.rs and compare ranges against their original typed values.
+            // This reference corpus contains text fields plus doc-value columns; range
+            // queries are exercised in numeric_search.rs against typed values.
             Query::I64Range { .. } | Query::F64Range { .. } | Query::MatchNone => None,
+            Query::FieldExists { field } => {
+                let has = match field.as_str() {
+                    "n" => !d.dv_n.is_empty(),
+                    "kw" => !d.dv_kw.is_empty(),
+                    "bin" => d.dv_bin.is_some(),
+                    _ => false,
+                };
+                has.then(|| f64::from(boost))
+            }
             Query::Term(term) => {
                 let field = term.field.as_str();
                 let text = term.text().unwrap();
@@ -154,50 +188,54 @@ impl Reference {
                     sim.score(freq as f32, int_to_byte4(toks.len() as u32)),
                 ))
             }
-            Query::Boolean(b) => {
-                let mut score = 0f64;
-                let mut should_matches = 0;
-                let mut has_required = false;
-                for (cq, occur) in &b.clauses {
-                    let s = self.score(
-                        cq,
-                        d,
-                        if matches!(occur, Occur::Must | Occur::Should) {
-                            boost
-                        } else {
-                            0.0
-                        },
-                    );
-                    match occur {
-                        Occur::Must => {
-                            has_required = true;
-                            score += s?;
-                        }
-                        Occur::Filter => {
-                            has_required = true;
-                            s?;
-                        }
-                        Occur::MustNot => {
-                            if s.is_some() {
-                                return None;
-                            }
-                        }
-                        Occur::Should => {
-                            if let Some(s) = s {
-                                score += s;
-                                should_matches += 1;
-                            }
-                        }
+            Query::Boolean(b) => self.boolean_score(b, d, boost),
+        }
+    }
+
+    /// Boolean combination: required clauses must match, should clauses sum, must-not
+    /// clauses veto.
+    fn boolean_score(&self, b: &lucene_rs::search::BooleanQuery, d: &RefDoc, boost: f32) -> Option<f64> {
+        let mut score = 0f64;
+        let mut should_matches = 0;
+        let mut has_required = false;
+        for (cq, occur) in &b.clauses {
+            let s = self.score(
+                cq,
+                d,
+                if matches!(occur, Occur::Must | Occur::Should) {
+                    boost
+                } else {
+                    0.0
+                },
+            );
+            match occur {
+                Occur::Must => {
+                    has_required = true;
+                    score += s?;
+                }
+                Occur::Filter => {
+                    has_required = true;
+                    s?;
+                }
+                Occur::MustNot => {
+                    if s.is_some() {
+                        return None;
                     }
                 }
-                let need = if has_required {
-                    b.minimum_should_match
-                } else {
-                    b.minimum_should_match.max(1)
-                };
-                (should_matches >= need).then_some(score)
+                Occur::Should => {
+                    if let Some(s) = s {
+                        score += s;
+                        should_matches += 1;
+                    }
+                }
             }
         }
+        let need = if has_required {
+            b.minimum_should_match
+        } else {
+            b.minimum_should_match.max(1)
+        };
+        (should_matches >= need).then_some(score)
     }
 }
 
@@ -209,7 +247,7 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
             Query::term("body", rng.word())
         }
     };
-    match rng.below(if depth > 1 { 6 } else { 9 }) {
+    match rng.below(if depth > 1 { 7 } else { 10 }) {
         0 | 1 => term(rng),
         2 => {
             let n = 2 + rng.below(3);
@@ -231,6 +269,7 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
             p.build()
         }
         5 => term(rng).boost(0.5 + rng.below(4) as f32),
+        6 => Query::field_exists(["n", "kw", "bin"][rng.below(3)]),
         _ => {
             let mut b = BooleanQuery::new();
             for _ in 0..=rng.below(4) {
@@ -273,6 +312,15 @@ fn build_index(dir: &std::path::Path, docs: &[RefDoc], rng: &mut Rng) {
             .with(Field::stored("id", i as i64));
         for t in &d.tags {
             doc.add(Field::string("tags", t.clone(), Store::No));
+        }
+        for v in &d.dv_n {
+            doc.add(Field::numeric_i64("n", *v, Store::No));
+        }
+        for k in &d.dv_kw {
+            doc.add(Field::sorted_keyword("kw", k.clone(), Store::No));
+        }
+        if let Some(b) = &d.dv_bin {
+            doc.add(Field::sorted_binary("bin", b.clone(), Store::No));
         }
         w.add_document(&doc).unwrap();
         if rng.below(500) == 0 {
@@ -336,6 +384,79 @@ fn check_query(searcher: &IndexSearcher, reference: &Reference, q: &Query, k: us
     );
 }
 
+/// Checks sorted `search_after` walks against the reference ordering, covering selectors,
+/// missing-value placement, multi-valued keys, and the merged single-segment index.
+fn check_sorted_pagination(searcher: &IndexSearcher, reference: &Reference, rng: &mut Rng) {
+    for _ in 0..60 {
+        let field = ["n", "kw"][rng.below(2)];
+        let order = [SortOrder::Asc, SortOrder::Desc][rng.below(2)];
+        let missing = [MissingValue::First, MissingValue::Last][rng.below(2)];
+        let selector = [Selector::Min, Selector::Max][rng.below(2)];
+        let sort = Sort::Fields(vec![SortField::new(field, order, missing).selector(selector)]);
+        // Per-document keys (indexed by doc ID) and the expected ordering, separately.
+        let want_key: Vec<Option<SortValue>> = reference
+            .docs
+            .iter()
+            .map(|d| selector_value(field, d, selector))
+            .collect();
+        let mut expected: Vec<(u32, Option<SortValue>)> =
+            want_key.iter().enumerate().map(|(i, k)| (i as u32, k.clone())).collect();
+        expected.sort_by(|a, b| {
+            let key = match (&a.1, &b.1) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => {
+                    if missing == MissingValue::First {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    if missing == MissingValue::First {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    let c = x.compare(y);
+                    if order == SortOrder::Asc {
+                        c
+                    } else {
+                        c.reverse()
+                    }
+                }
+            };
+            key.then(a.0.cmp(&b.0))
+        });
+        let mut cursor = None;
+        let mut got = Vec::new();
+        loop {
+            let hits = searcher
+                .search_after(&Query::MatchAll, &sort, 7, cursor.as_ref())
+                .unwrap();
+            cursor = hits.last().cloned();
+            for h in hits {
+                assert_eq!(
+                    h.sort_values,
+                    vec![want_key[h.doc as usize].clone()],
+                    "doc {} key (field {field}, {order:?}, missing {missing:?}, selector {selector:?})",
+                    h.doc
+                );
+                got.push(h.doc);
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let want: Vec<u32> = expected.iter().map(|e| e.0).collect();
+        assert_eq!(
+            got, want,
+            "order (field {field}, {order:?}, missing {missing:?}, selector {selector:?})"
+        );
+    }
+}
+
 #[test]
 fn random_queries_match_brute_force_reference() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
@@ -345,6 +466,17 @@ fn random_queries_match_brute_force_reference() {
             tags: (0..rng.below(3))
                 .map(|_| format!("t{}", rng.below(8)))
                 .collect(),
+            dv_n: (0..rng.below(3))
+                .map(|_| i64::try_from(rng.below(41)).unwrap() - 20)
+                .collect(),
+            dv_kw: (0..rng.below(3))
+                .map(|_| format!("k{}", rng.below(5)))
+                .collect(),
+            dv_bin: if rng.below(5) < 3 {
+                Some(vec![rng.below(256) as u8, rng.below(256) as u8])
+            } else {
+                None
+            },
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();
@@ -363,6 +495,31 @@ fn random_queries_match_brute_force_reference() {
         let k = 1 + rng.below(20);
         check_query(&searcher, &reference, &q, k);
     }
+    check_sorted_pagination(&searcher, &reference, &mut Rng(0x5EED_DD1D_4F6C_BA5E));
+    // Diagnostic: pinpoint doc-value mismatches doc by doc.
+    for (i, d) in reference.docs.iter().enumerate() {
+        let got_kw = searcher.doc_values(i as u32, "kw");
+        let want_kw: Vec<SortValue> = {
+            let mut vs: Vec<SortValue> = d
+                .dv_kw
+                .iter()
+                .map(|s| SortValue::Keyword(s.clone()))
+                .collect();
+            vs.sort_by(SortValue::compare);
+            vs.dedup();
+            vs
+        };
+        if got_kw != want_kw {
+            println!("doc {i}: kw got {got_kw:?} want {want_kw:?}");
+        }
+    }
+    let via_api = (0..3000u32)
+        .filter(|d| !searcher.doc_values(*d, "kw").is_empty())
+        .count();
+    println!(
+        "exists: reference 1998-ish, via doc_values api {via_api}, via count() {}",
+        searcher.count(&Query::field_exists("kw")).unwrap()
+    );
 
     // force-merging to one segment must not change results (stats are index-wide)
     let before: Vec<_> = (0..200).map(|_| random_query(&mut rng, 0)).collect();
@@ -387,6 +544,8 @@ fn random_queries_match_brute_force_reference() {
             );
         }
     }
+    // the merged segment must preserve multi-valued doc values too
+    check_sorted_pagination(&merged, &reference, &mut Rng(0x5EED_DD1D_4F6C_BA5E));
     let id = merged.doc(1234).unwrap();
     assert_eq!(
         id.get("id").and_then(lucene_rs::FieldValue::as_i64),

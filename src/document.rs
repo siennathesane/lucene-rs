@@ -50,9 +50,39 @@ impl IndexOptions {
 /// How a field is indexed and stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocValuesType {
+    /// Per-document 64-bit integers (Lucene `NumericDocValues`/`SortedNumericDocValues`).
     I64,
+    /// Per-document finite doubles (Lucene `NumericDocValues`/`SortedNumericDocValues`).
     F64,
+    /// Per-document UTF-8 terms with a shared dictionary
+    /// (Lucene `SortedDocValues`/`SortedSetDocValues`).
     Keyword,
+    /// Per-document raw bytes with a shared dictionary (Lucene `BinaryDocValues`).
+    Binary,
+}
+
+impl DocValuesType {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::I64 => 1,
+            Self::F64 => 2,
+            Self::Keyword => 3,
+            Self::Binary => 4,
+        }
+    }
+    pub(crate) const fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            1 => Self::I64,
+            2 => Self::F64,
+            3 => Self::Keyword,
+            4 => Self::Binary,
+            _ => return None,
+        })
+    }
+    /// Numeric kinds compare by value; the others by their dictionary bytes.
+    pub(crate) const fn is_numeric(self) -> bool {
+        matches!(self, Self::I64 | Self::F64)
+    }
 }
 
 /// Postings, storage and single-valued column configuration.
@@ -196,22 +226,37 @@ pub struct Field {
 }
 
 impl Field {
+    /// Numeric doc value (Lucene `NumericDocValuesField`). A document may carry several
+    /// `numeric_i64`/`numeric_f64` fields of the same name; they are kept sorted per document
+    /// and sorts read the smallest or largest one (Lucene `SortedNumericDocValues`).
     pub fn numeric_i64(name: impl Into<String>, value: i64, store: Store) -> Self {
         let mut ft = FieldType::STORED_ONLY.stored(store == Store::Yes);
         ft.doc_values = Some(DocValuesType::I64);
         Self::new(name, value, ft)
     }
 
+    /// Numeric doc value; see [`Field::numeric_i64`] for multi-valued documents.
     pub fn numeric_f64(name: impl Into<String>, value: f64, store: Store) -> Self {
         let mut ft = FieldType::STORED_ONLY.stored(store == Store::Yes);
         ft.doc_values = Some(DocValuesType::F64);
         Self::new(name, value, ft)
     }
 
+    /// Keyword doc value (Lucene `SortedDocValuesField`). Repeating the field makes it
+    /// multi-valued (Lucene `SortedSetDocValues`).
     pub fn sorted_keyword(name: impl Into<String>, value: impl Into<String>, store: Store) -> Self {
         let mut ft = FieldType::STRING.stored(store == Store::Yes);
         ft.doc_values = Some(DocValuesType::Keyword);
         Self::new(name, value.into(), ft)
+    }
+
+    /// Binary doc value (Lucene `BinaryDocValuesField`). Repeating the field makes it
+    /// multi-valued, like [`Field::sorted_keyword`].
+    pub fn sorted_binary(name: impl Into<String>, value: impl Into<Vec<u8>>, store: Store) -> Self {
+        let mut ft = FieldType::STORED_ONLY.stored(store == Store::Yes);
+        ft.doc_values = Some(DocValuesType::Binary);
+        let bytes: Vec<u8> = value.into();
+        Self::new(name, bytes, ft)
     }
 
     pub fn new(
