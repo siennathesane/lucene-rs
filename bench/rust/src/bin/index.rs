@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let positions = args.iter().any(|a| a == "--positions");
     let doc_values = args.iter().any(|a| a == "--doc-values");
+    let points = args.iter().any(|a| a == "--points");
     let options = if positions {
         IndexOptions::DocsAndFreqsAndPositions
     } else {
@@ -38,6 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("t{:03}", docs % 1000),
                 Store::No,
             ));
+        }
+        if points {
+            doc.add(Field::point_i64("n", i64::try_from(docs)?));
         }
         w.add_document(&doc)?;
         docs = docs.saturating_add(1);

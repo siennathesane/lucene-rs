@@ -10,6 +10,7 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.index.IndexWriter;
@@ -32,9 +33,11 @@ public class Indexer {
     ft.setTokenized(true);
     boolean positions = false;
     boolean docValues = false;
+    boolean points = false;
     for (String a : args) {
       if (a.equals("--positions")) positions = true;
       if (a.equals("--doc-values")) docValues = true;
+      if (a.equals("--points")) points = true;
     }
     ft.setIndexOptions(positions ? IndexOptions.DOCS_AND_FREQS_AND_POSITIONS : IndexOptions.DOCS_AND_FREQS);
     ft.freeze();
@@ -56,15 +59,19 @@ public class Indexer {
       NumericDocValuesField dvN = docValues ? new NumericDocValuesField("n", 0) : null;
       SortedDocValuesField dvTag =
           docValues ? new SortedDocValuesField("tag", new BytesRef("")) : null;
+      LongPoint ptN = points ? null : null;
+      if (points) ptN = new LongPoint("n", 0);
       doc.add(body);
       doc.add(id);
       if (dvN != null) doc.add(dvN);
       if (dvTag != null) doc.add(dvTag);
+      if (ptN != null) doc.add(ptN);
       for (String line; (line = r.readLine()) != null; ) {
         body.setStringValue(line);
         id.setLongValue(n);
         if (dvN != null) dvN.setLongValue(n);
         if (dvTag != null) dvTag.setBytesValue(new BytesRef(String.format("t%03d", n % 1000)));
+        if (ptN != null) ptN.setLongValue(n);
         n++;
         w.addDocument(doc);
       }

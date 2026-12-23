@@ -24,6 +24,7 @@ import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.store.MMapDirectory;
 
 /** Same protocol as lucene-rs/src/bin/bench.rs. */
@@ -59,6 +60,30 @@ public class Bench {
     return sorted[(int) Math.round((sorted.length - 1) * p)];
   }
 
+  // The point-range gate: same five fixed queries as bench/rust/src/bin/rangebench.rs.
+  record RQ(String name, Query query, long lo, long hi) {}
+
+  static Query range(long lo, long hi) {
+    return LongPoint.newRangeQuery("n", lo, hi);
+  }
+
+  static Query termAndRange(String term, long lo, long hi) {
+    return new BooleanQuery.Builder()
+        .add(new TermQuery(new Term("body", term)), BooleanClause.Occur.FILTER)
+        .add(range(lo, hi), BooleanClause.Occur.FILTER)
+        .build();
+  }
+
+  static RQ[] rangeQueries() {
+    return new RQ[] {
+      new RQ("ALL_WIDE", range(0, 468_866), 0, 468_866),
+      new RQ("ALL_MID", range(100_000, 200_000), 100_000, 200_000),
+      new RQ("ALL_NARROW", range(5_000, 5_100), 5_000, 5_100),
+      new RQ("TERM_NARROW", termAndRange("the", 0, 100_000), 0, 100_000),
+      new RQ("TERM_TINY", termAndRange("wikipedia", 250_000, 250_010), 250_000, 250_010),
+    };
+  }
+
   // The sorted-query gate: same six fixed queries as bench/rust/src/bin/sortbench.rs.
   record SQ(String name, Query filter, String field, boolean reverse, Sort sort) {}
 
@@ -82,6 +107,10 @@ public class Bench {
     searcher.setQueryCache(null);
     double openMs = (System.nanoTime() - tOpen) / 1e6;
     if (reader.leaves().size() != 1) throw new IllegalStateException("expected 1 segment");
+    if (args[1].equals("rangedump") || args[1].equals("rangebench")) {
+      runRange(searcher, args[1], args[2]);
+      return;
+    }
     if (args[1].equals("sortdump") || args[1].equals("sortbench")) {
       runSort(searcher, args[1], args[2]);
       return;
@@ -142,6 +171,44 @@ public class Bench {
     sb.append(",\"per_query_us\":[");
     for (int i = 0; i < medians.length; i++) sb.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", medians[i]));
     sb.append("],\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  static void runRange(IndexSearcher searcher, String mode, String outPath) throws Exception {
+    RQ[] queries = rangeQueries();
+    if (mode.equals("rangedump")) {
+      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+        for (RQ q : queries) {
+          // dump: total hits + top-10 doc ids in doc order (constant-score queries)
+          TopDocs td = searcher.search(q.query, 10);
+          StringBuilder sb = new StringBuilder();
+          for (ScoreDoc sd : td.scoreDocs) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(sd.doc);
+          }
+          String relation = td.totalHits.relation() == TotalHits.Relation.EQUAL_TO ? "eq" : "gte";
+          out.println(q.name + "\t" + q.lo + "\t" + q.hi + "\t" + relation + "\t" + td.totalHits.value() + "\t" + sb);
+        }
+      }
+      return;
+    }
+    int warmup = 5;
+    int timed = 30;
+    for (RQ q : queries) sink += searcher.count(q.query);
+    for (int w = 0; w < warmup; w++)
+      for (RQ q : queries) sink += searcher.count(q.query);
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    for (RQ q : queries) {
+      double total = 0;
+      for (int it = 0; it < timed; it++) {
+        long s = System.nanoTime();
+        sink += searcher.count(q.query);
+        total += (System.nanoTime() - s) / 1e3;
+      }
+      sb.append(String.format(Locale.ROOT, "\"%s\":%.2f,", q.name, total / timed));
+    }
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
     System.out.println(sb);
   }
 
