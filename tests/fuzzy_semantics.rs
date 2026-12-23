@@ -8,7 +8,9 @@
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::as_conversions
+    clippy::as_conversions,
+    clippy::needless_range_loop,
+    clippy::byte_char_slices
 )]
 
 use lucene_rs::automaton::{Automaton, Nfa};

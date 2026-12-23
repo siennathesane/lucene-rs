@@ -1,7 +1,16 @@
-//! `index <corpus.txt> <index-dir> [--positions] [--doc-values]`: one document per line in
-//! field `body`, whitespace-tokenized, single segment. With `--doc-values` each document
-//! also carries a numeric doc value `n` (its index) and a keyword doc value `tag`
-//! (`t000`..`t999`), matching `bench/java/Indexer.java`.
+//! `index <corpus.txt> <index-dir> [--positions] [--doc-values] [--points] [--vectors dim]`:
+//! one document per line in field `body`, whitespace-tokenized, single segment. With
+//! `--doc-values` each document also carries a numeric doc value `n` (its index) and a
+//! keyword doc value `tag` (`t000`..`t999`); `--vectors dim` adds a knn vector field `vec`,
+//! matching `bench/java/Indexer.java`.
+
+// A measurement tool: casts and unchecked arithmetic on the hot indexing loop are fine here.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 
 use lucene_rs::analysis::WhitespaceAnalyzer;
 use lucene_rs::index::OpenMode;
@@ -18,6 +27,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let positions = args.iter().any(|a| a == "--positions");
     let doc_values = args.iter().any(|a| a == "--doc-values");
     let points = args.iter().any(|a| a == "--points");
+    let vectors_dim: Option<usize> = args
+        .iter()
+        .position(|a| a == "--vectors")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|v| v.parse().ok());
     let options = if positions {
         IndexOptions::DocsAndFreqsAndPositions
     } else {
@@ -42,6 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if points {
             doc.add(Field::point_i64("n", i64::try_from(docs)?));
+        }
+        if let Some(dim) = vectors_dim {
+            doc.add(Field::knn_vector(
+                "vec",
+                &lucene_rs_bench::doc_vector(docs, dim),
+                lucene_rs::VectorSim::Euclidean,
+            ));
         }
         w.add_document(&doc)?;
         docs = docs.saturating_add(1);

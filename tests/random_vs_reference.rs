@@ -183,6 +183,11 @@ impl Reference {
                 // Lucene-diffed benchmark harness instead
                 None
             }
+            Query::Knn { .. } => {
+                // approximate nearest neighbors have no brute-force model here either;
+                // covered by tests/vector_recall.rs and the knn gate
+                None
+            }
             Query::Term(term) => {
                 let field = term.field.as_str();
                 let text = term.text().unwrap();

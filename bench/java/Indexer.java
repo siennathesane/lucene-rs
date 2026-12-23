@@ -11,7 +11,9 @@ import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -20,6 +22,20 @@ import org.apache.lucene.store.FSDirectory;
 
 /** Indexes the normalized corpus (one doc per line) into a single-segment Lucene index. */
 public class Indexer {
+  /** Deterministic per-document vector; mirrored by bench/rust/src/lib.rs doc_vector. */
+  static float[] docVector(long doc, int dim) {
+    float[] v = new float[dim];
+    for (int j = 0; j < dim; j++) {
+      int hash = 0x811C9DC5;
+      for (byte b : ("v:" + doc + ":" + j).getBytes(StandardCharsets.UTF_8)) {
+        hash ^= (b & 0xff);
+        hash *= 16777619;
+      }
+      v[j] = ((hash & 0xFFFFF) / (float) (1 << 20)) - 0.5f;
+    }
+    return v;
+  }
+
   public static void main(String[] args) throws Exception {
     Analyzer analyzer =
         new Analyzer() {
@@ -34,10 +50,12 @@ public class Indexer {
     boolean positions = false;
     boolean docValues = false;
     boolean points = false;
-    for (String a : args) {
-      if (a.equals("--positions")) positions = true;
-      if (a.equals("--doc-values")) docValues = true;
-      if (a.equals("--points")) points = true;
+    int vectorsDim = 0;
+    for (int i = 0; i < args.length; i++) {
+      if (args[i].equals("--positions")) positions = true;
+      if (args[i].equals("--doc-values")) docValues = true;
+      if (args[i].equals("--points")) points = true;
+      if (args[i].equals("--vectors") && i + 1 < args.length) vectorsDim = Integer.parseInt(args[i + 1]);
     }
     ft.setIndexOptions(positions ? IndexOptions.DOCS_AND_FREQS_AND_POSITIONS : IndexOptions.DOCS_AND_FREQS);
     ft.freeze();
@@ -61,17 +79,20 @@ public class Indexer {
           docValues ? new SortedDocValuesField("tag", new BytesRef("")) : null;
       LongPoint ptN = points ? null : null;
       if (points) ptN = new LongPoint("n", 0);
+      KnnFloatVectorField vec = vectorsDim > 0 ? new KnnFloatVectorField("vec", new float[vectorsDim], VectorSimilarityFunction.EUCLIDEAN) : null;
       doc.add(body);
       doc.add(id);
       if (dvN != null) doc.add(dvN);
       if (dvTag != null) doc.add(dvTag);
       if (ptN != null) doc.add(ptN);
+      if (vec != null) doc.add(vec);
       for (String line; (line = r.readLine()) != null; ) {
         body.setStringValue(line);
         id.setLongValue(n);
         if (dvN != null) dvN.setLongValue(n);
         if (dvTag != null) dvTag.setBytesValue(new BytesRef(String.format("t%03d", n % 1000)));
         if (ptN != null) ptN.setLongValue(n);
+        if (vec != null) vec.setVectorValue(docVector(n, vectorsDim));
         n++;
         w.addDocument(doc);
       }

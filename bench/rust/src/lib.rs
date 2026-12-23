@@ -81,3 +81,20 @@ pub fn summary(times_us: &mut [f64]) -> String {
         pct(0.99)
     )
 }
+
+/// The knn gate's deterministic per-document vector: `dim` floats derived from
+/// `fnv1a32("v:{doc}:{j}")`, each in [-0.5, 0.5). Mirrored exactly by
+/// `bench/java/Indexer.java` and `bench/java/Bench.java`.
+#[must_use]
+pub fn doc_vector(doc: u64, dim: usize) -> Vec<f32> {
+    (0..dim)
+        .map(|j| {
+            let mut hash: u32 = 2_166_136_261;
+            for b in format!("v:{doc}:{j}").bytes() {
+                hash ^= u32::from(b);
+                hash = hash.wrapping_mul(16_777_619);
+            }
+            (hash & 0xFFFFF) as f32 / 1_048_576.0 - 0.5
+        })
+        .collect()
+}

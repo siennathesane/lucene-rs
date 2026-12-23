@@ -28,7 +28,10 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.KnnFloatVectorQuery;
 import org.apache.lucene.store.MMapDirectory;
 
 /** Same protocol as lucene-rs/src/bin/bench.rs. */
@@ -117,6 +120,10 @@ public class Bench {
     }
     if (args[1].equals("fuzzdump") || args[1].equals("fuzzbench")) {
       runFuzz(searcher, args[1], args[2], null);
+      return;
+    }
+    if (args[1].equals("knndump") || args[1].equals("knnbench")) {
+      runKnn(searcher, args[1], null);
       return;
     }
     if (args[1].equals("sortdump") || args[1].equals("sortbench")) {
@@ -265,6 +272,79 @@ public class Bench {
         total += (System.nanoTime() - s) / 1e3;
       }
       sb.append(String.format(Locale.ROOT, "\"%s\":%.2f,", q.name, total / timed));
+    }
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  // The knn gate: 100 deterministic query vectors (see Indexer.docVector), k=10.
+  static final int KNN_DIM = 32;
+  static final int KNN_K = 10;
+  static final int KNN_QUERIES = 100;
+
+  static float[] knnQueryVector(int i, int nDocs) {
+    long doc = (long) i * 9973L % nDocs;
+    float[] v = new float[KNN_DIM];
+    for (int j = 0; j < KNN_DIM; j++) {
+      int hash = 0x811C9DC5;
+      for (byte b : ("v:" + doc + ":" + j).getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+        hash ^= (b & 0xff);
+        hash *= 16777619;
+      }
+      v[j] = ((hash & 0xFFFFF) / (float) (1 << 20)) - 0.5f;
+    }
+    return v;
+  }
+
+  static void runKnn(IndexSearcher searcher, String mode, String outPath) throws Exception {
+    var leaves = searcher.getIndexReader().leaves();
+    if (leaves.size() != 1) throw new IllegalStateException("expected 1 segment");
+    FloatVectorValues values = leaves.get(0).reader().getFloatVectorValues("vec");
+    int n = (int) values.size();
+    if (mode.equals("knndump")) {
+      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+        for (int i = 0; i < KNN_QUERIES; i++) {
+          float[] q = knnQueryVector(i, n);
+          // approximate (HNSW)
+          TopDocs td = searcher.search(new KnnFloatVectorQuery("vec", q, KNN_K), KNN_K);
+          List<Integer> approx = new ArrayList<>();
+          for (ScoreDoc sd : td.scoreDocs) approx.add(sd.doc);
+          // exact brute force over every stored vector
+          record SV(int doc, float score) {}
+          List<SV> exact = new ArrayList<>();
+          for (int d = 0; d < n; d++) {
+            float score = VectorSimilarityFunction.EUCLIDEAN.compare(q, values.vectorValue(d));
+            exact.add(new SV(d, score));
+          }
+          exact.sort((a, b) -> Float.compare(b.score(), a.score()));
+          StringBuilder sb = new StringBuilder();
+          for (int d : approx) sb.append(d).append(' ');
+          sb.append('\t');
+          for (int d = 0; d < KNN_K; d++) sb.append(exact.get(d).doc()).append(' ');
+          out.println("Q" + i + "\t" + sb);
+        }
+      }
+      return;
+    }
+    int warmup = 3;
+    int timed = 20;
+    KnnFloatVectorQuery[] queries = new KnnFloatVectorQuery[KNN_QUERIES];
+    for (int i = 0; i < KNN_QUERIES; i++) {
+      queries[i] = new KnnFloatVectorQuery("vec", knnQueryVector(i, n), KNN_K);
+    }
+    for (KnnFloatVectorQuery q : queries) sink += searcher.search(q, KNN_K).scoreDocs.length;
+    for (int w = 0; w < warmup; w++)
+      for (KnnFloatVectorQuery q : queries) sink += searcher.search(q, KNN_K).scoreDocs.length;
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    for (int i = 0; i < KNN_QUERIES; i++) {
+      double total = 0;
+      for (int it = 0; it < timed; it++) {
+        long s0 = System.nanoTime();
+        sink += searcher.search(queries[i], KNN_K).scoreDocs.length;
+        total += (System.nanoTime() - s0) / 1e3;
+      }
+      sb.append(String.format(Locale.ROOT, "\"Q%d\":%.2f,", i, total / timed));
     }
     sb.setLength(sb.length() - 1);
     sb.append("},\"sink\":").append(sink).append('}');
