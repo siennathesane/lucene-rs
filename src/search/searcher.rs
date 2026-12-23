@@ -139,9 +139,7 @@ impl IndexSearcher {
                 max_edits,
             } => Weight::MultiTerm {
                 field: field.clone(),
-                automaton: crate::automaton::Automaton::compile(
-                    &crate::automaton::Nfa::levenshtein(term.as_bytes(), usize::from(*max_edits)),
-                ),
+                automaton: fuzzy_automaton(term.as_bytes(), usize::from(*max_edits)),
                 score: boost,
             },
             Query::Regexp { field, pattern } => Weight::MultiTerm {
@@ -256,7 +254,10 @@ impl IndexSearcher {
         })
     }
 
-    /// Exact number of live documents matching `query`.
+    /// Number of live documents matching `query`. Exact except for multi-term queries
+    /// (wildcard/fuzzy/regexp/prefix), where — mirroring Lucene's `IndexSearcher::count`
+    /// over the rewritten boolean — the matching terms' document frequencies are summed,
+    /// overcounting documents that match several terms.
     ///
     /// # Errors
     /// As for [`IndexSearcher::search`].
@@ -280,6 +281,13 @@ impl IndexSearcher {
             };
             if let Some(n) = fast {
                 total = total.saturating_add(n);
+                continue;
+            }
+            if let Weight::MultiTerm {
+                field, automaton, ..
+            } = &weight
+            {
+                total = total.saturating_add(seg.multi_term_doc_freq_sum(field, automaton));
                 continue;
             }
             if let Some(mut s) = scorer(&weight, seg)? {
@@ -431,6 +439,12 @@ pub(super) fn is_live(live: Option<&LiveDocs>, doc: i32) -> bool {
     u32::try_from(doc).is_ok_and(|d| live.is_none_or(|l| l.get(d)))
 }
 
+/// Lucene's `FuzzyQuery` automaton (default settings): the full term within Damerau-
+/// Levenshtein distance `max_edits` with transpositions; no prefix anchoring.
+fn fuzzy_automaton(bytes: &[u8], max_edits: usize) -> crate::automaton::Automaton {
+    crate::automaton::Automaton::compile(&crate::automaton::Nfa::levenshtein(bytes, max_edits))
+}
+
 /// Expands a multi-term query against the segment's term dictionary (every term matching
 /// the automaton) and returns the union of its postings as a doc list at a constant score.
 fn multi_term_scorer<'a>(
@@ -443,7 +457,7 @@ fn multi_term_scorer<'a>(
     let info = seg.field_infos().get(field)?;
     let tim = seg.tim_bytes();
     let mut docs: Vec<u32> = Vec::new();
-    for meta in terms.matching_terms(automaton, tim) {
+    for (_, meta) in terms.intersect(automaton, tim) {
         let mut postings = seg.postings(info, &meta, false);
         loop {
             let d = postings.next_doc();

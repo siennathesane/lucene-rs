@@ -542,6 +542,23 @@ impl SegmentReader {
         self.field_terms(self.info.fields.get(field)?.number)
     }
 
+    /// Lucene-style count for multi-term queries: the sum of the matching terms' document
+    /// frequencies (approximate — overcounts documents matching several terms).
+    pub(crate) fn multi_term_doc_freq_sum(
+        &self,
+        field: &str,
+        aut: &crate::automaton::Automaton,
+    ) -> u64 {
+        let Some(terms) = self.field_terms_by_name(field) else {
+            return 0;
+        };
+        terms
+            .intersect(aut, &self.tim)
+            .iter()
+            .map(|(_, m)| u64::from(m.doc_freq))
+            .sum()
+    }
+
     /// The mapped `.tim` bytes (term dictionary payloads).
     pub(crate) fn tim_bytes(&self) -> &[u8] {
         &self.tim

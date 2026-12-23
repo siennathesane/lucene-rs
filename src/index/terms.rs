@@ -205,27 +205,108 @@ impl FieldTerms {
         None
     }
 
-    /// Collects the metadata of every term matching `automaton`, scanning every block.
-    /// (Correctness first: lexicographic block skipping via the automaton's language
-    /// intersection with `[first_term, next_first_term)` is the follow-up optimization.)
-    pub(crate) fn matching_terms(
+    /// Collects the metadata of every term matching `automaton`, seeking directly into the
+    /// language: after each scanned term the next candidate is derived from the longest
+    /// live prefix, so whole subtrees the language excludes are skipped by one seek
+    /// (Lucene's `AutomatonTermsEnum` floor seeks over the block index).
+    pub(crate) fn intersect(
         &self,
-        automaton: &crate::automaton::Automaton,
+        aut: &crate::automaton::Automaton,
         tim: &[u8],
-    ) -> Vec<TermMeta> {
+    ) -> Vec<(Vec<u8>, TermMeta)> {
         let mut out = Vec::new();
-        for entry in &self.index_entries {
-            let mut input = In::new(tim, entry.2 as usize);
-            let n = input.read_vint();
-            let mut buf = Vec::with_capacity(32);
-            for _ in 0..n {
-                let meta = self.read_entry(&mut input, &mut buf);
-                if automaton.run(&buf) {
-                    out.push(meta);
+        let mut key: Vec<u8> = Vec::new();
+        // `Some(b)`: resume from block `b` — the previous block lay entirely below `key`,
+        // but the successor of its last term can still compare below `key` (0xff carries,
+        // 0x39 + 1), so the block pointer itself must advance.
+        let mut next_block: Option<usize> = None;
+        loop {
+            let block = next_block.map_or_else(
+                || {
+                    // last block whose first term is <= key (block 0 before the first term)
+                    let mut lo = 0usize;
+                    let mut hi = self.index_entries.len();
+                    while lo < hi {
+                        let mid = usize::midpoint(lo, hi);
+                        if self.index_term(mid) <= key.as_slice() {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo.saturating_sub(1)
+                },
+                |b| b,
+            );
+            let Some(&(_, _, fp)) = self.index_entries.get(block) else {
+                return out;
+            };
+            // Pre-decode prune: derive the candidate key from the block's first term. If
+            // the first term itself does not match and the key already exits the block's
+            // range, the block holds no candidates and the decode is skipped (the
+            // re-search lands past the dead region). The first term must be checked
+            // explicitly: the candidate key follows it, never covers it.
+            let first = self.index_term(block);
+            let (dead_at, state) = walk_to_dead(aut, first);
+            let first_matches = dead_at.is_none() && aut.accepts(state);
+            let mut prune: Vec<u8> = Vec::new();
+            if !first_matches && candidate_key_after(aut, first, dead_at, state, &mut prune) {
+                let skippable = self
+                    .index_entries
+                    .get(block + 1)
+                    .is_some_and(|_| prune.as_slice() >= self.index_term(block + 1));
+                if skippable && prune.as_slice() > key.as_slice() {
+                    // the whole block holds no candidates: skip the decode entirely
+                    key = prune;
+                    next_block = None;
+                    continue;
+                }
+                // the first term does not match, so every match in this block is at least
+                // `prune`: scan from there even when the block cannot be skipped
+                if prune.as_slice() > key.as_slice() {
+                    key = prune;
                 }
             }
+            let mut input = In::new(tim, fp as usize);
+            let n = input.read_vint();
+            let mut buf = Vec::with_capacity(32);
+            let mut advanced = false;
+            for _ in 0..n {
+                let meta = self.read_entry(&mut input, &mut buf);
+                if buf.as_slice() < key.as_slice() {
+                    continue;
+                }
+                advanced = true;
+                // one fused DFA walk decides acceptance and the next candidate key
+                let (dead_at, state) = walk_to_dead(aut, &buf);
+                if dead_at.is_none() && aut.accepts(state) {
+                    out.push((buf.clone(), meta));
+                }
+                if !candidate_key_after(aut, &buf, dead_at, state, &mut key) {
+                    return out; // no successor: the language is exhausted
+                }
+            }
+            next_block = None;
+            if !advanced {
+                // every term of this block precedes `key`: resume with the next block
+                match block.checked_add(1) {
+                    Some(b) if b < self.index_entries.len() => next_block = Some(b),
+                    _ => return out,
+                }
+            } else if block.checked_add(1).is_some_and(|b| {
+                // sequential fast path: decode block b next only when it IS the binary
+                // search target (its first term is <= key and the block after it starts
+                // above key) — otherwise a prune jump needs the search
+                b < self.index_entries.len()
+                    && self.index_term(b) <= key.as_slice()
+                    && self
+                        .index_entries
+                        .get(b + 1)
+                        .is_none_or(|_| self.index_term(b + 1) > key.as_slice())
+            }) {
+                next_block = Some(block + 1);
+            }
         }
-        out
     }
 
     /// Iterates all terms in order.
@@ -238,6 +319,64 @@ impl FieldTerms {
             input: In::new(tim, 0),
             term: Vec::new(),
         }
+    }
+}
+
+/// Walks `bytes` through the DFA: `(dead byte index, last live state)` — `dead_at` is
+/// `None` when every byte was consumed live.
+fn walk_to_dead(aut: &crate::automaton::Automaton, bytes: &[u8]) -> (Option<usize>, usize) {
+    let mut state = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match aut.step(state, b) {
+            Some(s) => state = s,
+            None => return (Some(i), state),
+        }
+    }
+    (None, state)
+}
+
+/// Overwrites `key` with the smallest term that could still match after `bytes` was
+/// scanned: at the first byte that kills the automaton, everything from that byte's
+/// subtree on is excluded (the key is its successor); a fully live term continues at the
+/// smallest live continuation byte. `false` when no candidate exists.
+fn candidate_key_after(
+    aut: &crate::automaton::Automaton,
+    bytes: &[u8],
+    dead_at: Option<usize>,
+    state: usize,
+    key: &mut Vec<u8>,
+) -> bool {
+    key.clear();
+    let successor = |upto: usize, key: &mut Vec<u8>| -> bool {
+        // successor of `bytes[..=upto]`: increment the last byte, carrying past 0xff
+        let mut j = upto;
+        loop {
+            match bytes.get(j) {
+                Some(&b) if b != u8::MAX => {
+                    key.extend_from_slice(&bytes[..j]);
+                    key.push(b + 1);
+                    return true;
+                }
+                Some(_) => j -= 1, // 0xff: carry into the previous byte
+                None => return false,
+            }
+        }
+    };
+    match dead_at {
+        // `bytes[..=i]` subtree is dead
+        Some(i) => successor(i, key),
+        None => match aut.min_byte(state) {
+            Some(min) => {
+                key.extend_from_slice(bytes);
+                key.push(min);
+                true
+            }
+            // accept-only state (or nothing extends `bytes`): the next candidate is past it
+            None => bytes
+                .len()
+                .checked_sub(1)
+                .is_some_and(|last| successor(last, key)),
+        },
     }
 }
 
@@ -264,6 +403,174 @@ impl TermsIter<'_> {
         }
         self.left_in_block -= 1;
         let meta = self.terms.read_entry(&mut self.input, &mut self.term);
-        Some((&self.term, meta))
+        Some((self.term.as_slice(), meta))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_tim(terms: &[&[u8]]) -> (Vec<u8>, usize) {
+        let mut w = FieldTermsWriter::new(true, false);
+        let mut tim = Out::new();
+        for t in terms {
+            w.add(
+                t,
+                TermMeta {
+                    doc_freq: 1,
+                    total_term_freq: 1,
+                    doc_start_fp: 0,
+                    pos_start_fp: 0,
+                    last_pos_block_offset: -1,
+                    singleton_doc_id: 0,
+                },
+                &mut tim,
+            );
+        }
+        let fp = w.finish(&mut tim);
+        (tim.buf.clone(), fp as usize)
+    }
+
+    fn all_terms(ft: &FieldTerms, tim: &[u8]) -> Vec<Vec<u8>> {
+        let mut it = ft.cursor(tim);
+        let mut out = Vec::new();
+        while let Some((t, _)) = it.next() {
+            out.push(t.to_vec());
+        }
+        out
+    }
+
+    fn brute(terms: &[&[u8]], aut: &crate::automaton::Automaton) -> Vec<Vec<u8>> {
+        terms
+            .iter()
+            .filter(|t| aut.run(t))
+            .map(|t| t.to_vec())
+            .collect()
+    }
+
+    fn got_terms(ft: &FieldTerms, tim: &[u8], aut: &crate::automaton::Automaton) -> Vec<Vec<u8>> {
+        ft.intersect(aut, tim).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn intersect_matches_brute_force_multiblock() {
+        let terms: Vec<Vec<u8>> = (0..400).map(|i| format!("t{i:03}").into_bytes()).collect();
+        let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
+        let (tim, fp) = build_tim(&refs);
+        let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+        assert_eq!(all_terms(&ft, &tim).len(), 400);
+        for pat in [&b"t2*"[..], b"t12?", b"t[01]*", b"t?99", b"*07"] {
+            let aut = crate::automaton::wildcard_to_automaton(pat);
+            assert_eq!(
+                got_terms(&ft, &tim, &aut),
+                brute(&refs, &aut),
+                "pattern {}",
+                String::from_utf8_lossy(pat)
+            );
+        }
+        let aut =
+            crate::automaton::Automaton::compile(&crate::automaton::Nfa::levenshtein(b"t123", 1));
+        assert_eq!(got_terms(&ft, &tim, &aut), brute(&refs, &aut));
+    }
+
+    #[test]
+    fn intersect_language_at_dict_edges() {
+        // languages that end before, inside, and past the dictionary
+        let terms: Vec<Vec<u8>> = (0..97).map(|i| format!("zz{i:02}").into_bytes()).collect();
+        let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
+        let (tim, fp) = build_tim(&refs);
+        let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+        for pat in [&b"zz9?"[..], b"zz96*", b"a*", b"zzzz*", b"~"] {
+            let aut = crate::automaton::wildcard_to_automaton(pat);
+            assert_eq!(
+                got_terms(&ft, &tim, &aut),
+                brute(&refs, &aut),
+                "pattern {}",
+                String::from_utf8_lossy(pat)
+            );
+        }
+    }
+
+    // Deterministic LCG so failures reproduce.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+    }
+
+    fn random_dict(rng: &mut Rng) -> Vec<Vec<u8>> {
+        let n = 1 + (rng.next() % 300) as usize;
+        let mut set = std::collections::BTreeSet::<Vec<u8>>::new();
+        while set.len() < n {
+            let len = 1 + (rng.next() % 6) as usize;
+            let mut t = Vec::with_capacity(len);
+            for _ in 0..len {
+                // small alphabet (includes 0xff-adjacent bytes for successor carries)
+                t.push(b'a' + (rng.next() % 5) as u8);
+            }
+            set.insert(t);
+        }
+        set.into_iter().collect()
+    }
+
+    fn random_pattern(rng: &mut Rng) -> Vec<u8> {
+        let len = 1 + (rng.next() % 5) as usize;
+        let mut p = Vec::new();
+        for _ in 0..len {
+            match rng.next() % 6 {
+                0 => p.push(b'a' + (rng.next() % 5) as u8),
+                1 => p.push(b'?'),
+                2 => p.push(b'*'),
+                3 => {
+                    p.push(b'[');
+                    p.push(b'a' + (rng.next() % 5) as u8);
+                    p.push(b'-');
+                    p.push(b'a' + (rng.next() % 5) as u8);
+                    p.push(b']');
+                }
+                _ => p.push(b'a' + (rng.next() % 3) as u8),
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn intersect_fuzz_vs_brute_force() {
+        let mut rng = Rng(0x5EED_1234);
+        for case in 0..300 {
+            let terms = random_dict(&mut rng);
+            let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
+            let (tim, fp) = build_tim(&refs);
+            let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+            for _ in 0..6 {
+                let pat = random_pattern(&mut rng);
+                let Ok(aut) = crate::automaton::regexp_to_automaton(&String::from_utf8_lossy(&pat))
+                else {
+                    continue;
+                };
+                let got: Vec<Vec<u8>> = ft
+                    .intersect(&aut, &tim)
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect();
+                let want: Vec<Vec<u8>> = refs
+                    .iter()
+                    .filter(|t| aut.run(t))
+                    .map(|t| t.to_vec())
+                    .collect();
+                assert_eq!(
+                    got,
+                    want,
+                    "case {case} pattern {}",
+                    String::from_utf8_lossy(&pat)
+                );
+            }
+        }
     }
 }

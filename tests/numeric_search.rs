@@ -505,6 +505,7 @@ fn multi_term_queries_wildcard_fuzzy_regexp_prefix() {
         ("rest", "rest"),
         ("rack", "rack"),
         ("ruby", "ruby"),
+        ("crust", "crust"),
         ("unrelated", "unrelated"),
     ] {
         w.add_document(
@@ -537,7 +538,7 @@ fn multi_term_queries_wildcard_fuzzy_regexp_prefix() {
     assert_eq!(hits(&Query::prefix("word", "rust")), ["rust", "rustc"]);
     assert_eq!(
         hits(&Query::fuzzy("word", "rust", 1).unwrap()),
-        ["rest", "rust", "rustc"]
+        ["crust", "rest", "rust", "rustc"]
     );
     assert_eq!(hits(&Query::regexp("word", "r[ou]..")), ["ruby", "rust"]);
     assert_eq!(hits(&Query::wildcard("word", "zzz*")), Vec::<String>::new());

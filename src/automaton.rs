@@ -113,7 +113,7 @@ impl Automaton {
         self.trans.get(hi.checked_sub(1)?).map(|t| t.hi)
     }
 
-    fn step(&self, state: usize, b: u8) -> Option<usize> {
+    pub(crate) fn step(&self, state: usize, b: u8) -> Option<usize> {
         let lo = usize::try_from(self.starts.get(state).copied()?).ok()?;
         let hi = usize::try_from(self.starts.get(state + 1).copied()?).ok()?;
         let slice = self.trans.get(lo..hi)?;
@@ -125,6 +125,17 @@ impl Automaton {
         (t.lo <= b && b <= t.hi)
             .then_some(t.dest)
             .and_then(|d| usize::try_from(d).ok())
+    }
+
+    /// Whether `state` is accepting.
+    pub(crate) fn accepts(&self, state: usize) -> bool {
+        self.accept.get(state).copied().unwrap_or(false)
+    }
+
+    /// The smallest outgoing byte of `state` (the first transition's low bound).
+    pub(crate) fn min_byte(&self, state: usize) -> Option<u8> {
+        let lo = usize::try_from(self.starts.get(state).copied()?).ok()?;
+        self.trans.get(lo).map(|t| t.lo)
     }
 
     fn walk(&self, prefix: &[u8]) -> Option<usize> {
@@ -292,10 +303,10 @@ impl Nfa {
                     nfa.chars
                         .push((here, word[j], word[j], state(e, j + 1, false)));
                     // transposition: consume input == word[j+1] (entering the transposing
-                    // state), then input == word[j]
-                    if j + 1 < n {
+                    // state at e+1), then input == word[j]
+                    if j + 1 < n && e < max_edits {
                         nfa.chars
-                            .push((here, word[j + 1], word[j + 1], state(e, j + 1, true)));
+                            .push((here, word[j + 1], word[j + 1], state(e + 1, j + 1, true)));
                     }
                 }
                 if e < max_edits {
@@ -325,11 +336,16 @@ impl Nfa {
                         .push((state(e, j, false), state(e + 1, j + 1, false)));
                 }
             }
-            // transposing state: consume input == word[j-1] to complete the swap
+            // transposing state (at e+1): consume input == word[j-1] to complete the
+            // swap without further edits
             for j in 1..=n {
-                let tr = state(e, j, true);
-                let dest = state(e, (j + 1).min(n), false);
-                nfa.chars.push((tr, word[j - 1], word[j - 1], dest));
+                let tr = state(e + 1, j, true);
+                nfa.chars.push((
+                    tr,
+                    word[j - 1],
+                    word[j - 1],
+                    state(e + 1, (j + 1).min(n), false),
+                ));
             }
         }
         for e in 0..=max_edits {
@@ -518,18 +534,6 @@ fn minimize(a: Automaton) -> Automaton {
             e.insert(count);
             count += 1;
         }
-    }
-    #[cfg(test)]
-    {
-        // Reconstruct the input DFA's language signature per class for debugging.
-        eprintln!(
-            "DBG min: n {} classes {:?} remap {:?} pre-trans {:?}",
-            n, class, remap, a.trans
-        );
-        eprintln!(
-            "DBG min: pre-starts {:?} pre-accept {:?}",
-            a.starts, a.accept
-        );
     }
     let mut accept: Vec<bool> = vec![false; class_count];
     let mut first_seen = vec![false; class_count];
@@ -865,24 +869,6 @@ mod tests {
         assert!(star.run(b"rus"));
         assert!(star.run(b"rustss"));
         assert!(!star.run(b"rac"));
-    }
-
-    #[test]
-    fn dbg_pre() {
-        let mut fragments: Vec<Nfa> = Vec::new();
-        fragments.push(Nfa::word(b"r"));
-        fragments.push(Nfa::single(0, u8::MAX));
-        fragments.push(Nfa::star(&Nfa::word(b"s")));
-        let mut acc = fragments.remove(0);
-        for f in &fragments {
-            acc = Nfa::concat(&acc, f);
-        }
-        eprintln!(
-            "NFA n {} eps {:?} chars {:?} accept {}",
-            acc.n, acc.eps, acc.chars, acc.accept
-        );
-        let pre = determinize(&acc);
-        eprintln!("PRE accept {:?} trans {:?}", pre.accept, pre.trans);
     }
 
     #[test]
