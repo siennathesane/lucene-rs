@@ -419,18 +419,6 @@ fn phrase_scorer<'a>(
 
 /// A doc-at-a-time scorer for any weight, or `None` if nothing in the segment can match.
 pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<BoxScorer<'a>>> {
-    #[allow(clippy::todo)]
-    {
-        if std::env::var_os("LUCENE_RS_DBG").is_some() {
-            let kind = match w {
-                Weight::Range { .. } => "Range",
-                Weight::Exists { .. } => "Exists",
-                Weight::Term { .. } => "Term",
-                _ => "other",
-            };
-            eprintln!("DBG scorer {kind}");
-        }
-    }
     Ok(match w {
         Weight::Range {
             field,
