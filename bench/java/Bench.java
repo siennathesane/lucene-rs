@@ -203,13 +203,13 @@ public class Bench {
             new PrefixQuery(new Term("body", term.substring(0, 2)))));
         out.add(new FQ("WILD_" + term,
             new WildcardQuery(new Term("body", term.substring(0, 1) + "*"))));
-        // Lucene's default FuzzyQuery rewrite (TopTermsBlendedFreqScoringRewrite) expands
-        // only the top maxExpansions terms per segment; the gate wants the exact match set,
-        // so use the uncapped blended rewrite (same automaton semantics).
+        // The gate compares EXACT match sets: BLENDED rewrites are ranking-friendly and
+        // drop low-df terms (measured: FUZZY_works lost 787 docs vs its own term union),
+        // so use the boolean rewrite — exact expansion, no term cap.
         out.add(new FQ("FUZZY_" + term,
             new FuzzyQuery(new Term("body", term), 1, FuzzyQuery.defaultPrefixLength,
                 FuzzyQuery.defaultMaxExpansions, true,
-                org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE)));
+                org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_BOOLEAN_REWRITE)));
       }
       if (out.size() >= 60) break;
     }
@@ -220,7 +220,10 @@ public class Bench {
       throws Exception {
     List<FQ> queries = fuzzQueries(queriesPath);
     if (mode.equals("fuzzdump")) {
-      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+      java.io.Writer sink =
+          outPath != null ? Files.newBufferedWriter(Paths.get(outPath)) : new java.io.OutputStreamWriter(System.out);
+      PrintWriter out = new PrintWriter(sink);
+      try {
         if (System.getenv("FUZZY_TERMS") != null) {
           String want = System.getenv("FUZZY_TERMS");
           for (var leaf : searcher.getIndexReader().leaves()) {
@@ -255,6 +258,9 @@ public class Bench {
           }
           out.println(q.name + "\t" + sb);
         }
+      } finally {
+        out.flush(); // flush ALWAYS: the stdout path buffers, and exit would drop the tail
+        if (outPath != null) out.close();
       }
       return;
     }

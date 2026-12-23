@@ -24,7 +24,7 @@ use crate::index::doc_values::{self, Columns};
 use crate::index::field_infos::FieldInfos;
 use crate::index::points::{self, PointFields};
 use crate::index::segment::{
-    DOC_CODEC, FieldStats, NRM_CODEC, POS_CODEC, SegmentInfo, TIM_CODEC, VERSION,
+    DOC_CODEC, FieldStats, NRM_CODEC, POS_CODEC, SegmentInfo, TIM_CODEC, TIM_VERSION, VERSION,
 };
 use crate::index::stored::StoredFieldsWriter;
 use crate::index::terms::FieldTermsWriter;
@@ -62,7 +62,7 @@ impl SegmentWriter {
         write_header(&mut pw.doc_out, DOC_CODEC, VERSION);
         write_header(&mut pw.pos_out, POS_CODEC, 3);
         let mut tim = Out::new();
-        write_header(&mut tim, TIM_CODEC, VERSION);
+        write_header(&mut tim, TIM_CODEC, TIM_VERSION);
         let mut nrm = Out::new();
         write_header(&mut nrm, NRM_CODEC, VERSION);
         Self {

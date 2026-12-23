@@ -488,7 +488,7 @@ public class FormatWriter {
     final Out tim = new Out();
 
     TermsWriter() {
-      writeHeader(tim, "LuceneRsTerms", 1);
+      writeHeader(tim, "LuceneRsTerms", 2); // v2: block-index entries carry a docFreq sum
     }
 
     final List<byte[]> block = new ArrayList<>();
@@ -497,6 +497,7 @@ public class FormatWriter {
     final List<Long> blockDocFp = new ArrayList<>();
     final List<byte[]> index = new ArrayList<>();
     final List<Long> indexFp = new ArrayList<>();
+    final List<Long> indexDfSum = new ArrayList<>();
     int numTerms = 0;
 
     void add(byte[] term, int docFreq, int singleton, long docFp) {
@@ -510,8 +511,13 @@ public class FormatWriter {
 
     void flushBlock() {
       if (block.isEmpty()) return;
+      long dfSum = 0;
+      for (int i = 0; i < block.size(); i++) {
+        dfSum += blockDocFreq.get(i);
+      }
       index.add(block.get(0));
       indexFp.add((long) tim.buf.n);
+      indexDfSum.add(dfSum);
       tim.writeVint(block.size());
       byte[] prev = new byte[0];
       for (int i = 0; i < block.size(); i++) {
@@ -545,6 +551,7 @@ public class FormatWriter {
         tim.writeVint(index.get(i).length);
         tim.write(index.get(i));
         tim.writeVlong(indexFp.get(i));
+        tim.writeVlong(indexDfSum.get(i));
       }
       return fp;
     }

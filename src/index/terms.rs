@@ -26,7 +26,8 @@ pub struct FieldTermsWriter {
     has_freq: bool,
     has_pos: bool,
     block: Vec<(Vec<u8>, TermMeta)>,
-    index: Vec<(Vec<u8>, u64)>,
+    /// (first term, block file pointer, block docFreq sum)
+    index: Vec<(Vec<u8>, u64, u64)>,
     pub num_terms: u64,
 }
 
@@ -54,7 +55,11 @@ impl FieldTermsWriter {
         if self.block.is_empty() {
             return;
         }
-        self.index.push((self.block[0].0.clone(), tim.len() as u64));
+        // the block-index entry carries the block's docFreq sum: an automaton that covers
+        // the block's whole key range counts it without decoding (count fast path)
+        let df_sum = self.block.iter().map(|(_, m)| u64::from(m.doc_freq)).sum();
+        self.index
+            .push((self.block[0].0.clone(), tim.len() as u64, df_sum));
         tim.write_vint(self.block.len() as u32);
         let mut prev: &[u8] = &[];
         for (term, m) in &self.block {
@@ -87,14 +92,16 @@ impl FieldTermsWriter {
     }
 
     /// Flushes the last block and writes this field's block index; returns the index offset.
+    /// v2 entries append the block docFreq sum after the file pointer.
     pub fn finish(mut self, tim: &mut Out) -> u64 {
         self.flush_block(tim);
         let fp = tim.len() as u64;
         tim.write_vint(self.index.len() as u32);
-        for (t, block_fp) in &self.index {
+        for (t, block_fp, df_sum) in &self.index {
             tim.write_vint(t.len() as u32);
             tim.write_bytes(t);
             tim.write_vlong(*block_fp);
+            tim.write_vlong(*df_sum);
         }
         fp
     }
@@ -107,19 +114,35 @@ pub struct FieldTerms {
     index_bytes: Vec<u8>,
     /// (offset into `index_bytes`, len, block file pointer)
     index_entries: Vec<(u32, u32, u64)>,
+    /// Per-block docFreq sums (`.tim` v2); empty for v1 files. An automaton that covers a
+    /// block's whole key range counts its terms via this aggregate without a decode.
+    index_dfs: Vec<u64>,
 }
 
 impl FieldTerms {
-    pub(crate) fn open(tim: &[u8], index_fp: usize, has_freq: bool, has_pos: bool) -> Result<Self> {
+    pub(crate) fn open(
+        tim: &[u8],
+        index_fp: usize,
+        has_freq: bool,
+        has_pos: bool,
+        with_dfs: bool,
+    ) -> Result<Self> {
         let mut input = In::new(tim, index_fp);
         if input.pos >= tim.len() {
             return Err(corrupt("terms index offset out of range"));
         }
         let n = input.read_vint() as usize;
+        if std::env::var_os("TIM_DBG").is_some() {
+            eprintln!("open: index_fp={index_fp} n={n} tim_len={}", tim.len());
+        }
         let mut index_bytes = Vec::new();
         let mut index_entries = Vec::with_capacity(n);
-        for _ in 0..n {
+        let mut index_dfs = Vec::with_capacity(if with_dfs { n } else { 0 });
+        for i in 0..n {
             let len = input.read_vint() as usize;
+            if std::env::var_os("TIM_DBG").is_some() {
+                eprintln!("  entry {i}: pos={} len={}", input.pos, len);
+            }
             let t = tim
                 .get(input.pos..input.pos + len)
                 .ok_or_else(|| corrupt("truncated terms index"))?;
@@ -127,12 +150,16 @@ impl FieldTerms {
             index_bytes.extend_from_slice(t);
             input.pos += len;
             index_entries.push((off, len as u32, input.read_vlong()));
+            if with_dfs {
+                index_dfs.push(input.read_vlong());
+            }
         }
         Ok(Self {
             has_freq,
             has_pos,
             index_bytes,
             index_entries,
+            index_dfs,
         })
     }
 
@@ -309,6 +336,85 @@ impl FieldTerms {
         }
     }
 
+    /// Lucene-style multi-term count: the sum of the matching terms' document frequencies.
+    /// A monotone block cursor with three per-block decisions — coverage aggregate,
+    /// dead-region skip, or decode — and a monotone seek key for within-block skipping.
+    /// No per-term seek keys for dead terms: the byte-successor candidates those produce
+    /// march sideways through the dictionary (b→c→…), which a block-granularity skip
+    /// already achieves with one DFA walk per region.
+    pub(crate) fn doc_freq_sum(&self, aut: &crate::automaton::Automaton, tim: &[u8]) -> u64 {
+        let mut total = 0u64;
+        let mut key: Vec<u8> = Vec::new();
+        let mut block = 0usize;
+        while block < self.index_entries.len() {
+            let first = self.index_term(block);
+            let next_first = self
+                .index_entries
+                .get(block + 1)
+                .map(|_| self.index_term(block + 1));
+            // catch up to a jump target: a block whose whole range (up to the next
+            // block's first term) sits at or below the key lies inside an already
+            // excluded region; a block STRADDLING the key is decoded — the key only
+            // excludes its below-key terms, which are part of the excluded range
+            if next_first.is_some_and(|n| n <= key.as_slice()) {
+                block += 1;
+                continue;
+            }
+            let (dead_at, state) = walk_to_dead(aut, first);
+            let first_matches = dead_at.is_none() && aut.accepts(state);
+            // Whole-block dead skip: when the first term dies and the successor of the
+            // deepest dead byte's subtree leaves this block's range, no term in it can
+            // match (everything below that successor shares the dead prefix).
+            let mut prune: Vec<u8> = Vec::new();
+            if !first_matches
+                && candidate_key_after(aut, first, dead_at, state, &mut prune)
+                && prune.as_slice() > key.as_slice()
+                && next_first.is_some_and(|n| prune.as_slice() >= n)
+            {
+                key.clear();
+                key.extend_from_slice(&prune);
+                block += 1;
+                continue;
+            }
+            // Coverage fast path: the whole key range is inside the language, so every
+            // term in the block matches — count the `.tim` v2 aggregate without a decode.
+            if !self.index_dfs.is_empty()
+                && first_matches
+                && aut.accepts_all_in_range(first, next_first)
+            {
+                total = total.saturating_add(self.index_dfs[block]);
+                block += 1;
+                continue;
+            }
+            let fp = self.index_entries[block].2;
+            let mut input = In::new(tim, fp as usize);
+            let n = input.read_vint();
+            let mut buf = Vec::with_capacity(32);
+            for _ in 0..n {
+                let meta = self.read_entry(&mut input, &mut buf);
+                if buf.as_slice() < key.as_slice() {
+                    continue;
+                }
+                let (dead_at, state) = walk_to_dead(aut, &buf);
+                let matches = dead_at.is_none() && aut.accepts(state);
+                if matches {
+                    total = total.saturating_add(u64::from(meta.doc_freq));
+                }
+                // every scanned term advances the key: a dead term's candidate is sound
+                // too — the terms it would skip all share the prefix that killed the
+                // DFA. The guard keeps the key monotone.
+                let mut candidate = Vec::new();
+                if candidate_key_after(aut, &buf, dead_at, state, &mut candidate)
+                    && candidate.as_slice() > key.as_slice()
+                {
+                    key = candidate;
+                }
+            }
+            block += 1;
+        }
+        total
+    }
+
     /// Iterates all terms in order.
     pub(crate) const fn cursor<'a>(&'a self, tim: &'a [u8]) -> TermsIter<'a> {
         TermsIter {
@@ -458,7 +564,7 @@ mod tests {
         let terms: Vec<Vec<u8>> = (0..400).map(|i| format!("t{i:03}").into_bytes()).collect();
         let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
         let (tim, fp) = build_tim(&refs);
-        let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+        let ft = FieldTerms::open(&tim, fp, true, false, true).unwrap();
         assert_eq!(all_terms(&ft, &tim).len(), 400);
         for pat in [&b"t2*"[..], b"t12?", b"t[01]*", b"t?99", b"*07"] {
             let aut = crate::automaton::wildcard_to_automaton(pat);
@@ -480,7 +586,7 @@ mod tests {
         let terms: Vec<Vec<u8>> = (0..97).map(|i| format!("zz{i:02}").into_bytes()).collect();
         let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
         let (tim, fp) = build_tim(&refs);
-        let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+        let ft = FieldTerms::open(&tim, fp, true, false, true).unwrap();
         for pat in [&b"zz9?"[..], b"zz96*", b"a*", b"zzzz*", b"~"] {
             let aut = crate::automaton::wildcard_to_automaton(pat);
             assert_eq!(
@@ -547,7 +653,7 @@ mod tests {
             let terms = random_dict(&mut rng);
             let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
             let (tim, fp) = build_tim(&refs);
-            let ft = FieldTerms::open(&tim, fp, true, false).unwrap();
+            let ft = FieldTerms::open(&tim, fp, true, false, true).unwrap();
             for _ in 0..6 {
                 let pat = random_pattern(&mut rng);
                 let Ok(aut) = crate::automaton::regexp_to_automaton(&String::from_utf8_lossy(&pat))
@@ -566,6 +672,67 @@ mod tests {
                     .collect();
                 assert_eq!(
                     got,
+                    want,
+                    "case {case} pattern {}",
+                    String::from_utf8_lossy(&pat)
+                );
+                // build_tim gives every term docFreq 1, so the aggregate count must equal
+                // the number of matching terms — the same soundness contract the
+                // block-coverage fast path relies on
+                assert_eq!(
+                    ft.doc_freq_sum(&aut, &tim),
+                    u64::try_from(want.len()).unwrap_or(0),
+                    "case {case} pattern {}",
+                    String::from_utf8_lossy(&pat)
+                );
+            }
+        }
+    }
+
+    /// The count walk must also stay exact when blocks carry varied docFreq sums, i.e.
+    /// when the aggregate is not derivable from the match count.
+    #[test]
+    fn doc_freq_sum_matches_brute_force_with_varied_dfs() {
+        let mut rng = Rng(0xAB1E_5EED);
+        for case in 0..100 {
+            let terms = random_dict(&mut rng);
+            let refs: Vec<&[u8]> = terms.iter().map(Vec::as_slice).collect();
+            let mut w = FieldTermsWriter::new(true, false);
+            let mut tim = Out::new();
+            let mut dfs = Vec::new();
+            for t in &refs {
+                let df = u32::try_from(1 + rng.next() % 20).unwrap_or(1);
+                dfs.push(u64::from(df));
+                w.add(
+                    t,
+                    TermMeta {
+                        doc_freq: df,
+                        total_term_freq: u64::from(df),
+                        doc_start_fp: 0,
+                        pos_start_fp: 0,
+                        last_pos_block_offset: -1,
+                        singleton_doc_id: 0,
+                    },
+                    &mut tim,
+                );
+            }
+            let fp = w.finish(&mut tim);
+            let tim = tim.buf.clone();
+            let ft = FieldTerms::open(&tim, fp as usize, true, false, true).unwrap();
+            for _ in 0..6 {
+                let pat = random_pattern(&mut rng);
+                let Ok(aut) = crate::automaton::regexp_to_automaton(&String::from_utf8_lossy(&pat))
+                else {
+                    continue;
+                };
+                let want: u64 = refs
+                    .iter()
+                    .zip(&dfs)
+                    .filter(|(t, _)| aut.run(t))
+                    .map(|(_, d)| *d)
+                    .sum();
+                assert_eq!(
+                    ft.doc_freq_sum(&aut, &tim),
                     want,
                     "case {case} pattern {}",
                     String::from_utf8_lossy(&pat)

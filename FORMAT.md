@@ -109,7 +109,7 @@ two-level skip data:
   `last_pos_block_offset` (−1 when the term has ≤256 positions or no positions), and
   `singleton_doc_id` for `doc_freq == 1` (with `doc_start_fp = 0`).
 
-## `{name}.tim` (codec `LuceneRsTerms`, version 1)
+## `{name}.tim` (codec `LuceneRsTerms`, versions 1–2)
 
 ```
 per field (concatenated; the field stats carry each field's index offset):
@@ -129,10 +129,14 @@ per field (concatenated; the field stats carry each field's index offset):
     per entry:
       vint  first-term length + first-term bytes
       vlong block file pointer
+      [vlong block doc_freq sum]                 -- v2 only
 ```
 
 The block index is what `FieldTerms::open` reads at `terms_index_fp` (from `.si` stats):
-one binary-searchable first-term per block.
+one binary-searchable first-term per block. The v2 docFreq sum lets an automaton that
+covers a block's whole key range (every byte string in `[first_term, next_first_term)`
+accepted — checked on the interval trie against the DFA) count the block from the
+aggregate without decoding it; writers always emit v2, readers accept 1 and 2.
 
 ## `{name}.nrm` (codec `LuceneRsNorms`, version 1)
 

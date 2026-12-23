@@ -24,6 +24,8 @@ const SI_CODEC: &str = "LuceneRsSegmentInfo";
 pub const DOC_CODEC: &str = "LuceneRsPostingsDoc";
 pub const POS_CODEC: &str = "LuceneRsPostingsPos";
 pub const TIM_CODEC: &str = "LuceneRsTerms";
+/// `.tim` v2: block-index entries carry a per-block docFreq sum (count fast path).
+pub const TIM_VERSION: u32 = 2;
 pub const NRM_CODEC: &str = "LuceneRsNorms";
 pub const VERSION: u32 = 1;
 pub(crate) const EXTENSIONS: &[&str] = &[
@@ -273,6 +275,18 @@ pub(crate) fn live_docs_file(name: &str, del_gen: u64) -> String {
 }
 
 impl SegmentReader {
+    /// Accepts any of `versions` (newest first), returning the matched version; the last
+    /// entry's error is the one reported.
+    fn check_versions(data: &[u8], codec: &str, versions: &[u32], file: &str) -> Result<u32> {
+        let (last, tried) = versions.split_last().map_or((0, &[][..]), |(l, t)| (*l, t));
+        for &v in tried {
+            if check_header(data, codec, v, file).is_ok() {
+                return Ok(v);
+            }
+        }
+        check_header(data, codec, last, file).map(|_| last)
+    }
+
     pub(crate) fn open(dir: &Path, name: &str, del_gen: u64) -> Result<Self> {
         let si_file = format!("{name}.si");
         let info = SegmentInfo::decode(&fs::read(dir.join(&si_file))?, &si_file)?;
@@ -313,13 +327,11 @@ impl SegmentReader {
         };
         let numeric = Self::numeric_indexes(&dv, dvm.as_deref(), &info);
         check_header(&doc, DOC_CODEC, VERSION, ".doc")?;
-        // v3 adds per-field offset blocks; v1 predates offsets
-        let pos_version = match check_header(&pos, POS_CODEC, 3, ".pos") {
-            Ok(v) => v,
-            Err(_) => check_header(&pos, POS_CODEC, 1, ".pos")?,
-        };
+        // v3 .pos adds per-field offset blocks (v1 predates offsets); v2 .tim carries
+        // block docFreq sums in the index (v1 files keep working, no sums)
+        let pos_version = Self::check_versions(&pos, POS_CODEC, &[3, 1], ".pos")?;
         let _ = pos_version;
-        check_header(&tim, TIM_CODEC, VERSION, ".tim")?;
+        let tim_version = Self::check_versions(&tim, TIM_CODEC, &[TIM_VERSION, VERSION], ".tim")?;
         check_header(&nrm, NRM_CODEC, VERSION, ".nrm")?;
         crate::index::stored::check_fdt(&fdt)?;
         let mut terms = HashMap::new();
@@ -332,7 +344,13 @@ impl SegmentReader {
                 .map_err(|_| corrupt(format!("{name}.si: bad offset")))?;
             terms.insert(
                 f.number,
-                FieldTerms::open(&tim, index_fp, opts.has_freqs(), opts.has_positions())?,
+                FieldTerms::open(
+                    &tim,
+                    index_fp,
+                    opts.has_freqs(),
+                    opts.has_positions(),
+                    tim_version >= 2,
+                )?,
             );
             if s.norms_offset.is_some()
                 && norms_range(s, info.max_doc)
@@ -600,7 +618,8 @@ impl SegmentReader {
     }
 
     /// Lucene-style count for multi-term queries: the sum of the matching terms' document
-    /// frequencies (approximate — overcounts documents matching several terms).
+    /// frequencies (approximate — overcounts documents matching several terms). Blocks the
+    /// automaton fully covers count via their `.tim` v2 aggregate without a decode.
     pub(crate) fn multi_term_doc_freq_sum(
         &self,
         field: &str,
@@ -609,11 +628,7 @@ impl SegmentReader {
         let Some(terms) = self.field_terms_by_name(field) else {
             return 0;
         };
-        terms
-            .intersect(aut, &self.tim)
-            .iter()
-            .map(|(_, m)| u64::from(m.doc_freq))
-            .sum()
+        terms.doc_freq_sum(aut, &self.tim)
     }
 
     /// The mapped `.tim` bytes (term dictionary payloads).

@@ -145,6 +145,203 @@ impl Automaton {
         }
         Some(state)
     }
+
+    /// Whether EVERY byte string `x` with `lo <= x < hi` is in the language (`hi == None`
+    /// means unbounded). This is the block-coverage predicate behind the `.tim` index
+    /// docFreq aggregates: when a whole term block's key range is covered, its aggregate
+    /// counts without decoding the block.
+    ///
+    /// Walks the interval trie against the DFA. A node tracks whether the decided prefix
+    /// is still equal to `lo`'s prefix (tight-low), `hi`'s prefix (tight-high), or strictly
+    /// inside the interval (free). A free subtree lies entirely in the range, so covering
+    /// it reduces to UNIVERSALITY of the DFA state — acceptance of every continuation —
+    /// not mere reachability of an accept ("ab" can reach accept via "abac" yet reject
+    /// "abab").
+    #[must_use]
+    pub fn accepts_all_in_range(&self, lo: &[u8], hi: Option<&[u8]>) -> bool {
+        // universality is a per-state property: compute the table once — interval walks
+        // hit it hundreds of times per call through the free-branch shortcut
+        let universal: Vec<bool> = (0..self.accept.len())
+            .map(|s| self.is_universal_state(s))
+            .collect();
+        self.all_in_range_from(
+            lo,
+            hi,
+            Frame {
+                state: 0,
+                pos: 0,
+                tight_lo: true,
+                tight_hi: hi.is_some(),
+            },
+            &universal,
+        )
+    }
+
+    /// Whether every byte string is accepted from `start`. The automaton is minimized, so
+    /// equivalent states are merged: the state is universal exactly when it is accepting
+    /// and its transitions are self-loops covering the whole byte range.
+    fn is_universal_state(&self, start: usize) -> bool {
+        if !self.accepts(start) {
+            return false;
+        }
+        let (lo, hi) = (
+            usize::try_from(self.starts[start]).unwrap_or(0),
+            usize::try_from(self.starts[start + 1]).unwrap_or(self.trans.len()),
+        );
+        let ts = &self.trans[lo..hi];
+        let mut next = 0u16;
+        for t in ts {
+            if usize::try_from(t.dest) != Ok(start) || u16::from(t.lo) != next {
+                return false;
+            }
+            next = u16::from(t.hi) + 1;
+        }
+        next == 256
+    }
+
+    fn all_in_range_from(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        f: Frame,
+        universal: &[bool],
+    ) -> bool {
+        let hi_len = hi.map_or(usize::MAX, <[u8]>::len);
+        // is the prefix, ENDING here, inside the interval? tight-low prefixes below
+        // `lo.len()` are shorter than `lo` (outside); `hi`-equal prefixes of full length
+        // are the excluded upper bound
+        let ends_inside = if f.tight_lo {
+            f.pos == lo.len()
+        } else {
+            !f.tight_hi || f.pos < hi_len
+        };
+        if ends_inside && !self.accepts(f.state) {
+            return false;
+        }
+        if f.tight_hi && f.pos >= hi_len {
+            return true; // only x == hi is left, and it is excluded
+        }
+        let low = if f.tight_lo && f.pos < lo.len() {
+            Some(lo[f.pos])
+        } else {
+            None
+        };
+        let high = if f.tight_hi && f.pos < hi_len {
+            hi.and_then(|h| h.get(f.pos).copied())
+        } else {
+            None
+        };
+        if !f.tight_lo && !f.tight_hi {
+            // free: the bounds are gone, so the subtree is covered exactly when the
+            // state accepts every continuation
+            return universal[f.state];
+        }
+        // Three zones drive the walk, in transition space rather than per byte:
+        // - the lower bound byte (when present): recurses tight-low — its branch always
+        //   holds interval strings, so a dead DFA branch fails coverage
+        // - the strictly-between bytes: all free — every one must step to a universal
+        //   state, checked with one scan over the state's transitions
+        // - the upper bound byte (when present): recurses tight-high; it is the only
+        //   branch that can be EMPTY (it can only produce the excluded bound x == hi,
+        //   exactly when the interval ends at the next position)
+        let zone_lo = match low {
+            Some(lo_b) => {
+                let Some(next) = self.step(f.state, lo_b) else {
+                    return false;
+                };
+                let f2 = Frame {
+                    state: next,
+                    pos: f.pos + 1,
+                    tight_lo: true,
+                    tight_hi: high == Some(lo_b),
+                };
+                if !self.all_in_range_from(lo, hi, f2, universal) {
+                    return false;
+                }
+                if high == Some(lo_b) {
+                    return true; // single-byte range: the child above settled it
+                }
+                u16::from(lo_b) + 1
+            }
+            None => 0,
+        };
+        if let Some(hi_b) = high {
+            let hi16 = u16::from(hi_b);
+            if hi16 > zone_lo
+                && !self.free_zone_covered(
+                    f.state,
+                    u8::try_from(zone_lo).unwrap_or(u8::MAX),
+                    hi_b - 1,
+                    universal,
+                )
+            {
+                return false;
+            }
+            let Some(next) = self.step(f.state, hi_b) else {
+                // the branch is empty only when it can only produce the excluded x == hi —
+                // an empty branch is fine (nothing to cover); anything else is a live
+                // interval branch dead in the DFA
+                return f.tight_hi && f.pos + 1 >= hi_len;
+            };
+            let f2 = Frame {
+                state: next,
+                pos: f.pos + 1,
+                tight_lo: false,
+                tight_hi: true,
+            };
+            return self.all_in_range_from(lo, hi, f2, universal);
+        }
+        // no upper bound: the free zone runs to the end of the byte space
+        self.free_zone_covered(
+            f.state,
+            u8::try_from(zone_lo).unwrap_or(u8::MAX),
+            u8::MAX,
+            universal,
+        )
+    }
+
+    /// Whether every byte in `[rlo, rhi]` steps from `state` into a universal state
+    /// (free bytes: any continuation of the prefix is inside the interval).
+    fn free_zone_covered(&self, state: usize, rlo: u8, rhi: u8, universal: &[bool]) -> bool {
+        let (mut ti, tend) = (
+            usize::try_from(self.starts[state]).unwrap_or(0),
+            usize::try_from(self.starts[state + 1]).unwrap_or(self.trans.len()),
+        );
+        let mut cursor = u16::from(rlo);
+        let rhi16 = u16::from(rhi);
+        while cursor <= rhi16 {
+            if ti >= tend || self.trans.get(ti).is_none() {
+                return false; // dead bytes remain in the zone
+            }
+            let t = &self.trans[ti];
+            if u16::from(t.hi) < cursor {
+                ti += 1;
+                continue;
+            }
+            if u16::from(t.lo) > cursor {
+                return false; // a dead gap inside the zone
+            }
+            if t.dest >= universal.len() as u32
+                || !universal[usize::try_from(t.dest).unwrap_or(usize::MAX)]
+            {
+                return false;
+            }
+            cursor = u16::from(t.hi) + 1;
+            ti += 1;
+        }
+        true
+    }
+}
+
+/// One node of the interval walk in [`Automaton::accepts_all_in_range`].
+#[derive(Clone, Copy)]
+struct Frame {
+    state: usize,
+    pos: usize,
+    /// the decided prefix still equals `lo`'s prefix
+    tight_lo: bool,
+    /// the decided prefix still equals `hi`'s prefix
+    tight_hi: bool,
 }
 
 /// A nondeterministic automaton under construction: states `0..n`, epsilon arcs, char
@@ -911,5 +1108,112 @@ mod tests {
         assert!(!w.run_prefix_live(b"rav"));
         assert_eq!(w.min_continue(b"rus"), Some(b't'));
         assert_eq!(w.max_continue(b"rus"), Some(b't'));
+    }
+
+    /// Soundness check of `accepts_all_in_range` over every interval of a small sorted
+    /// universe (alphabet a/b/c, lengths ≤ 4): whenever the predicate claims a range is
+    /// covered, every universe string in it must be accepted. This is the property the
+    /// `.tim` block-index aggregate fast path needs — a false positive would count a
+    /// rejected term's docFreq. (The converse does not hold: an interval can contain
+    /// byte strings outside the alphabet — e.g. "001\x05" inside ["001", "0010") —
+    /// that the universe never samples, so a false with a fully-accepted slice is exact,
+    /// not a bug.)
+    #[test]
+    fn accepts_all_in_range_is_sound_vs_brute_force() {
+        let mut universe: Vec<Vec<u8>> = Vec::new();
+        for len in 1..=4usize {
+            let n = 3usize.pow(u32::try_from(len).unwrap_or(0));
+            for code in 0..n {
+                let mut s = Vec::with_capacity(len);
+                let mut c = code;
+                for _ in 0..len {
+                    s.push(b'0' + u8::try_from(c % 3).unwrap_or(0));
+                    c /= 3;
+                }
+                universe.push(s);
+            }
+        }
+        universe.sort();
+        universe.dedup();
+        let patterns: [&[u8]; 10] = [
+            b"*", b"0*", b"0?1", b"????", b"1*", b"02*", b"?2", b"*2", b"00*1", b"12*",
+        ];
+        for pattern in patterns {
+            let aut = wildcard_to_automaton(pattern);
+            for lo in &universe {
+                for hi in &universe {
+                    if hi <= lo {
+                        continue;
+                    }
+                    let covered = aut.accepts_all_in_range(lo, Some(hi));
+                    let brute = universe[universe.partition_point(|s| s.as_slice() < lo.as_slice())
+                        ..universe.partition_point(|s| s.as_slice() < hi.as_slice())]
+                        .iter()
+                        .all(|s| aut.run(s));
+                    // soundness: covered implies the whole slice is accepted
+                    assert!(
+                        !covered || brute,
+                        "pattern {} lo {} hi {} claims coverage but rejects a universe term",
+                        String::from_utf8_lossy(pattern),
+                        String::from_utf8_lossy(lo),
+                        String::from_utf8_lossy(hi)
+                    );
+                }
+            }
+            // unbounded upper range: soundness again — covered implies everything >= lo
+            // in the (length ≤ 6) tail universe is accepted
+            let mut tail: Vec<Vec<u8>> = Vec::new();
+            for len in 5..=6usize {
+                let n = 3usize.pow(u32::try_from(len).unwrap_or(0));
+                for code in 0..n {
+                    let mut s = Vec::with_capacity(len);
+                    let mut c = code;
+                    for _ in 0..len {
+                        s.push(b'0' + u8::try_from(c % 3).unwrap_or(0));
+                        c /= 3;
+                    }
+                    tail.push(s);
+                }
+            }
+            tail.extend(universe.iter().cloned());
+            tail.sort();
+            tail.dedup();
+            for lo in &universe {
+                let covered = aut.accepts_all_in_range(lo, None);
+                let brute = tail[tail.partition_point(|s| s.as_slice() < lo.as_slice())..]
+                    .iter()
+                    .all(|s| aut.run(s));
+                assert!(
+                    !covered || brute,
+                    "pattern {} lo {} unbounded claims coverage but rejects a universe term",
+                    String::from_utf8_lossy(pattern),
+                    String::from_utf8_lossy(lo)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_all_in_range_exact_cases() {
+        let aut = Automaton::compile(&Nfa::levenshtein(b"abc", 1));
+        // [a, b) contains "aa" — two edits from "abc"
+        assert!(!aut.accepts_all_in_range(b"a", Some(b"b")));
+        // [abc, abd) contains "abc\x00\x00" — two insertions — because byte 2 ('c' < 'd')
+        // decides every longer string below the bound
+        assert!(!aut.accepts_all_in_range(b"abc", Some(b"abd")));
+        // [ab, abd) contains "abab" — two edits from "abc"
+        assert!(!aut.accepts_all_in_range(b"ab", Some(b"abd")));
+        // [abc, abc\0) contains exactly "abc"
+        assert!(aut.accepts_all_in_range(b"abc", Some(b"abc\x00")));
+        let w = wildcard_to_automaton(b"ab*");
+        // [ab, ac) is fully inside ab* (every string >= ab and < ac starts with ab)
+        assert!(w.accepts_all_in_range(b"ab", Some(b"ac")));
+        assert!(w.accepts_all_in_range(b"abc", Some(b"abc\x00")));
+        // [abc, abd) contains "abca", which ab* accepts — but "ab\x00..."? no: check a
+        // range the star leaves out: [ba, bb) starts with "ba"
+        assert!(!w.accepts_all_in_range(b"ba", Some(b"bb")));
+        // …and a range whose strings share only the prefix "ab" boundary: [ab, ab\x01)
+        // contains exactly "ab" — accepted
+        assert!(w.accepts_all_in_range(b"ab", Some(b"ab\x01")));
     }
 }

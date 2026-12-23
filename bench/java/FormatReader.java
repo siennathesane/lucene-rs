@@ -405,7 +405,14 @@ public class FormatReader {
 
       // ---- .tim: walk the block index + term blocks of the body field ----
       byte[] tim = Files.readAllBytes(Paths.get(idx, name + ".tim"));
-      checkHeader(tim, "LuceneRsTerms", 1, name + ".tim");
+      boolean timHasDfs;
+      try {
+        checkHeader(tim, "LuceneRsTerms", 2, name + ".tim");
+        timHasDfs = true; // v2: block-index entries carry a per-block docFreq sum
+      } catch (IOException v1) {
+        checkHeader(tim, "LuceneRsTerms", 1, name + ".tim");
+        timHasDfs = false;
+      }
       if (termsIndexFp < 0) throw new IOException("no body terms index fp");
       Cursor ti = new Cursor(tim, (int) termsIndexFp);
       int entries = ti.vint();
@@ -415,6 +422,9 @@ public class FormatReader {
       for (int i = 0; i < entries; i++) {
         firstTerms.add(ti.bytes(ti.vint()));
         fps.add(ti.vlong());
+        if (timHasDfs) {
+          ti.vlong(); // block docFreq sum (count fast path payload)
+        }
       }
       for (int b = 0; b < entries; b++) {
         Cursor tb = new Cursor(tim, fps.get(b).intValue());
