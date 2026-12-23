@@ -156,7 +156,8 @@ fn copy_postings(
     map: &[Option<u32>],
 ) {
     let has_pos = info.index_options.has_positions();
-    let mut pe = reader.postings(info, meta, has_pos);
+    let has_offsets = has_pos && info.index_options.has_offsets();
+    let mut pe = reader.postings(info, meta, has_pos, has_offsets);
     loop {
         let d = pe.next_doc();
         if d == NO_MORE_DOCS {
@@ -170,7 +171,13 @@ fn copy_postings(
         w.start_doc(new, freq);
         if has_pos {
             for _ in 0..freq {
-                w.add_position(pe.next_position());
+                let pos = pe.next_position();
+                let (s, e) = if has_offsets {
+                    (pe.start_offset(), pe.end_offset())
+                } else {
+                    (0, 0)
+                };
+                w.add_position(pos, s, e);
             }
         }
         w.finish_doc();

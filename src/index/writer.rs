@@ -288,7 +288,7 @@ impl IndexWriter {
                     continue;
                 };
                 let mut docs = Vec::new();
-                let mut pe = reader.postings(&field, &meta, false);
+                let mut pe = reader.postings(&field, &meta, false, false);
                 while let Ok(d) = u32::try_from(pe.next_doc()) {
                     if d >= limit || pe.doc_id() == NO_MORE_DOCS {
                         break;

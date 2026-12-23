@@ -12,6 +12,9 @@ pub enum IndexOptions {
     DocsAndFreqs,
     /// Doc IDs, frequencies and positions (needed for phrase queries).
     DocsAndFreqsAndPositions,
+    /// Like [`IndexOptions::DocsAndFreqsAndPositions`] plus token start/end byte offsets
+    /// (needed for highlighting).
+    DocsAndFreqsAndPositionsAndOffsets,
 }
 
 impl IndexOptions {
@@ -22,11 +25,15 @@ impl IndexOptions {
     /// Indexed, but without the positions phrase queries need.
     #[must_use]
     pub fn is_indexed_without_positions(self) -> bool {
-        self != Self::None && self != Self::DocsAndFreqsAndPositions
+        self != Self::None && !self.has_positions()
     }
     #[must_use]
     pub fn has_positions(self) -> bool {
-        self == Self::DocsAndFreqsAndPositions
+        self >= Self::DocsAndFreqsAndPositions
+    }
+    #[must_use]
+    pub const fn has_offsets(self) -> bool {
+        matches!(self, Self::DocsAndFreqsAndPositionsAndOffsets)
     }
     pub(crate) const fn to_byte(self) -> u8 {
         match self {
@@ -34,6 +41,7 @@ impl IndexOptions {
             Self::Docs => 1,
             Self::DocsAndFreqs => 2,
             Self::DocsAndFreqsAndPositions => 3,
+            Self::DocsAndFreqsAndPositionsAndOffsets => 4,
         }
     }
     pub(crate) const fn from_byte(b: u8) -> Option<Self> {
@@ -42,6 +50,7 @@ impl IndexOptions {
             1 => Self::Docs,
             2 => Self::DocsAndFreqs,
             3 => Self::DocsAndFreqsAndPositions,
+            4 => Self::DocsAndFreqsAndPositionsAndOffsets,
             _ => return None,
         })
     }
@@ -380,6 +389,19 @@ impl Field {
             FieldType::TEXT.stored(store == Store::Yes),
         )
     }
+    /// Tokenized text indexed with positions AND token byte offsets (highlighting needs
+    /// them; Lucene's `DOCS_AND_FREQS_AND_POSITIONS_AND_OFFSETS`).
+    #[must_use]
+    pub fn text_offsets(name: impl Into<String>, value: impl Into<String>, store: Store) -> Self {
+        Self::new(
+            name,
+            value.into(),
+            FieldType::TEXT
+                .with_index_options(IndexOptions::DocsAndFreqsAndPositionsAndOffsets)
+                .stored(store == Store::Yes),
+        )
+    }
+
     /// Exact-match keyword field such as an ID or tag (Lucene `StringField`).
     pub fn string(name: impl Into<String>, value: impl Into<String>, store: Store) -> Self {
         Self::new(

@@ -53,7 +53,7 @@
 
 pub mod analysis;
 pub mod automaton;
-mod codec;
+pub mod codec;
 pub mod document;
 mod error;
 pub mod index;
@@ -69,5 +69,8 @@ pub use error::{Error, Result};
 pub use index::doc_values::SortValue;
 pub use index::{DirectoryReader, IndexWriter, IndexWriterConfig, OpenMode, Term};
 pub use queryparser::QueryParser;
-pub use search::{BooleanQuery, IndexSearcher, Occur, PhraseQuery, Query, ScoreDoc, TopDocs};
+pub use search::{
+    BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,
+    ScoreDoc, TopDocs,
+};
 pub use search::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};

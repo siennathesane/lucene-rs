@@ -1,4 +1,4 @@
-//! Port of `Lucene104PostingsWriter` (no payloads or offsets).
+//! Port of `Lucene104PostingsWriter` (no payloads; offsets supported).
 //!
 //! 256-doc FOR-or-bitset doc blocks, PFOR freq and position blocks, level-0 skip data (with
 //! impacts) before every packed block and level-1 skip data (with impacts) every 32 blocks.
@@ -95,13 +95,17 @@ pub struct PostingsWriter {
     pub pos_out: Out,
     write_freqs: bool,
     write_positions: bool,
+    write_offsets: bool,
 
     doc_delta_buffer: [u32; BLOCK_SIZE],
     freq_buffer: [u32; BLOCK_SIZE],
     doc_buffer_upto: usize,
     pos_delta_buffer: [u32; BLOCK_SIZE],
+    start_delta_buffer: [u32; BLOCK_SIZE],
+    end_delta_buffer: [u32; BLOCK_SIZE],
     pos_buffer_upto: usize,
     last_position: u32,
+    last_start_offset: u32,
 
     level0_last_doc_id: i32,
     level1_last_doc_id: i32,
@@ -136,12 +140,16 @@ impl PostingsWriter {
             pos_out: Out::new(),
             write_freqs: true,
             write_positions: false,
+            write_offsets: false,
             doc_delta_buffer: [0; BLOCK_SIZE],
             freq_buffer: [0; BLOCK_SIZE],
             doc_buffer_upto: 0,
             pos_delta_buffer: [0; BLOCK_SIZE],
+            start_delta_buffer: [0; BLOCK_SIZE],
+            end_delta_buffer: [0; BLOCK_SIZE],
             pos_buffer_upto: 0,
             last_position: 0,
+            last_start_offset: 0,
             level0_last_doc_id: -1,
             level1_last_doc_id: -1,
             level0_last_pos_fp: 0,
@@ -162,13 +170,21 @@ impl PostingsWriter {
     }
 
     /// `setField`: what the following terms index.
-    pub fn set_field(&mut self, write_freqs: bool, write_positions: bool) {
+    ///
+    /// # Panics
+    /// When offsets/positions are requested without their prerequisites.
+    pub fn set_field(&mut self, write_freqs: bool, write_positions: bool, write_offsets: bool) {
         assert!(
             write_freqs || !write_positions,
             "positions require frequencies"
         );
+        assert!(
+            write_positions || !write_offsets,
+            "offsets require positions"
+        );
         self.write_freqs = write_freqs;
         self.write_positions = write_positions;
+        self.write_offsets = write_offsets;
     }
 
     pub const fn start_term(&mut self) {
@@ -187,6 +203,9 @@ impl PostingsWriter {
     }
 
     /// `startDoc`. `norm` is the encoded norm (1 when the field omits norms).
+    ///
+    /// # Panics
+    /// When documents arrive out of order.
     pub fn start_doc(&mut self, doc_id: i32, freq: u32, norm: u8) {
         if self.doc_buffer_upto == BLOCK_SIZE {
             self.flush_doc_block(false);
@@ -205,15 +224,27 @@ impl PostingsWriter {
         }
         self.doc_id = doc_id;
         self.last_position = 0;
+        if self.write_offsets {
+            self.last_start_offset = 0;
+        }
     }
 
-    pub fn add_position(&mut self, position: u32) {
+    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
         debug_assert!(self.write_positions);
         self.pos_delta_buffer[self.pos_buffer_upto] = position - self.last_position;
+        if self.write_offsets {
+            self.start_delta_buffer[self.pos_buffer_upto] = start_offset - self.last_start_offset;
+            self.end_delta_buffer[self.pos_buffer_upto] = end_offset - start_offset;
+            self.last_start_offset = start_offset;
+        }
         self.pos_buffer_upto += 1;
         self.last_position = position;
         if self.pos_buffer_upto == BLOCK_SIZE {
             forutil::pfor_encode(&mut self.pos_delta_buffer, &mut self.pos_out);
+            if self.write_offsets {
+                forutil::pfor_encode(&mut self.start_delta_buffer, &mut self.pos_out);
+                forutil::pfor_encode(&mut self.end_delta_buffer, &mut self.pos_out);
+            }
             self.pos_buffer_upto = 0;
         }
     }
@@ -346,6 +377,9 @@ impl PostingsWriter {
     }
 
     /// `finishTerm`. For fields without frequencies pass `total_term_freq = doc_freq`.
+    ///
+    /// # Panics
+    /// When `doc_freq` disagrees with the documents indexed.
     pub fn finish_term(&mut self, doc_freq: u32, total_term_freq: u64) -> TermMeta {
         assert_eq!(doc_freq as usize, self.doc_count);
         let singleton_doc_id = if doc_freq == 1 {
@@ -361,6 +395,14 @@ impl PostingsWriter {
             }
             for i in 0..self.pos_buffer_upto {
                 self.pos_out.write_vint(self.pos_delta_buffer[i]);
+            }
+            if self.write_offsets {
+                for i in 0..self.pos_buffer_upto {
+                    self.pos_out.write_vint(self.start_delta_buffer[i]);
+                }
+                for i in 0..self.pos_buffer_upto {
+                    self.pos_out.write_vint(self.end_delta_buffer[i]);
+                }
             }
         }
         let meta = TermMeta {

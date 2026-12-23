@@ -60,7 +60,7 @@ impl SegmentWriter {
     pub fn new(name: String, max_doc: u32, fields: FieldInfos) -> Self {
         let mut pw = PostingsWriter::new();
         write_header(&mut pw.doc_out, DOC_CODEC, VERSION);
-        write_header(&mut pw.pos_out, POS_CODEC, VERSION);
+        write_header(&mut pw.pos_out, POS_CODEC, 3);
         let mut tim = Out::new();
         write_header(&mut tim, TIM_CODEC, VERSION);
         let mut nrm = Out::new();
@@ -106,7 +106,8 @@ impl SegmentWriter {
                 "bad field setup for field {number}"
             )));
         }
-        self.pw.set_field(opts.has_freqs(), opts.has_positions());
+        self.pw
+            .set_field(opts.has_freqs(), opts.has_positions(), opts.has_offsets());
         self.field = Some((
             number,
             FieldTermsWriter::new(opts.has_freqs(), opts.has_positions()),
@@ -147,8 +148,8 @@ impl SegmentWriter {
     }
 
     #[inline]
-    pub fn add_position(&mut self, position: u32) {
-        self.pw.add_position(position);
+    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
+        self.pw.add_position(position, start_offset, end_offset);
     }
 
     #[inline]

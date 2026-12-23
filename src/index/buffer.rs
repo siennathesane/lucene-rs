@@ -34,9 +34,11 @@ struct TermBuf {
     buf: Vec<u8>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // mirrors the index options of the field
 struct FieldBuffer {
     has_freqs: bool,
     has_positions: bool,
+    has_offsets: bool,
     has_norms: bool,
     ids: FxHashMap<Box<[u8]>, u32>,
     terms: Vec<TermBuf>,
@@ -47,9 +49,48 @@ struct FieldBuffer {
 #[derive(Default)]
 struct FieldAcc {
     number: u32,
-    pairs: Vec<(u32, u32)>, // (term id, position)
+    pairs: Vec<(u32, u32, u32, u32)>, // (term id, position, start offset, end offset)
     length: u32,
     position: i64,
+}
+
+/// Adapts analyzer tokens into a field accumulator (term ids, positions, offsets).
+struct AccSink<'a> {
+    fb: &'a mut FieldBuffer,
+    acc: &'a mut FieldAcc,
+    bytes_used: &'a mut usize,
+    want_offsets: bool,
+}
+
+impl crate::analysis::AnalyzerSink for AccSink<'_> {
+    fn token(&mut self, term: &str, inc: u32, start: u32, end: u32) {
+        self.acc.position += i64::from(inc);
+        if inc > 0 {
+            self.acc.length += 1; // discountOverlaps: stacked tokens don't add length
+        }
+        let id = self
+            .fb
+            .ids
+            .get(term.as_bytes())
+            .copied()
+            .unwrap_or_else(|| {
+                let id = self.fb.terms.len() as u32;
+                self.fb.ids.insert(term.as_bytes().into(), id);
+                self.fb.terms.push(TermBuf {
+                    last_doc: -1,
+                    buf: Vec::new(),
+                });
+                *self.bytes_used += term.len() + 64;
+                id
+            });
+        let (start, end) = if self.want_offsets {
+            (start, end)
+        } else {
+            (0, 0)
+        };
+        let pos = self.acc.position.max(0) as u32;
+        self.acc.pairs.push((id, pos, start, end));
+    }
 }
 
 pub struct DocumentsBuffer {
@@ -266,6 +307,7 @@ impl DocumentsBuffer {
             let fb = self.fields[number as usize].get_or_insert_with(|| FieldBuffer {
                 has_freqs: info.index_options.has_freqs(),
                 has_positions: info.index_options.has_positions(),
+                has_offsets: info.index_options.has_offsets(),
                 has_norms: info.has_norms,
                 ids: FxHashMap::default(),
                 terms: Vec::new(),
@@ -288,27 +330,23 @@ impl DocumentsBuffer {
                 });
             let acc = &mut accs[acc_idx];
             let bytes_used = &mut self.bytes_used;
-            let mut add = |term: &str, inc: u32| {
-                acc.position += inc as i64;
-                if inc > 0 {
-                    acc.length += 1; // discountOverlaps: stacked tokens don't add length
-                }
-                let id = fb.ids.get(term.as_bytes()).copied().unwrap_or_else(|| {
-                    let id = fb.terms.len() as u32;
-                    fb.ids.insert(term.as_bytes().into(), id);
-                    fb.terms.push(TermBuf {
-                        last_doc: -1,
-                        buf: Vec::new(),
-                    });
-                    *bytes_used += term.len() + 64;
-                    id
-                });
-                acc.pairs.push((id, acc.position.max(0) as u32));
+            let want_offsets = f.field_type.index_options.has_offsets();
+            let mut add = AccSink {
+                fb,
+                acc,
+                bytes_used,
+                want_offsets,
             };
             if f.field_type.tokenized {
                 analyzer.analyze(&f.name, text, &mut add);
             } else {
-                add(text, 1);
+                crate::analysis::AnalyzerSink::token(
+                    &mut add,
+                    text,
+                    1,
+                    0,
+                    u32::try_from(text.len()).unwrap_or(0),
+                );
             }
         }
         used
@@ -333,8 +371,14 @@ impl DocumentsBuffer {
             }
             if fb.has_positions {
                 let mut last = 0;
-                for &(_, p) in group {
+                let mut last_start = 0;
+                for &(_, p, start, end) in group {
                     push_vint(&mut tb.buf, p - last);
+                    if fb.has_offsets {
+                        push_vint(&mut tb.buf, start.wrapping_sub(last_start));
+                        push_vint(&mut tb.buf, end.wrapping_sub(start));
+                        last_start = start;
+                    }
                     last = p;
                 }
             }
@@ -376,9 +420,18 @@ impl DocumentsBuffer {
                     w.start_doc(doc as u32, freq);
                     if fb.has_positions {
                         let mut p = 0;
+                        let mut s = 0;
                         for _ in 0..freq {
                             p += input.read_vint();
-                            w.add_position(p);
+                            let (start, end) = if fb.has_offsets {
+                                let sd = input.read_vint();
+                                let ed = input.read_vint();
+                                s += sd;
+                                (s, s + ed)
+                            } else {
+                                (0, 0)
+                            };
+                            w.add_position(p, start, end);
                         }
                     }
                     w.finish_doc();

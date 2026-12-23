@@ -335,7 +335,7 @@ fn term_scorer<'a>(
     top_level: bool,
 ) -> Option<TermScorer<'a>> {
     let (field, meta) = seg.term_meta(&term.field, &term.bytes)?;
-    let pe = seg.postings(&field, &meta, false);
+    let pe = seg.postings(&field, &meta, false, false);
     Some(TermScorer::new(
         pe,
         sim.clone(),
@@ -498,7 +498,7 @@ fn multi_term_scorer<'a>(
     let tim = seg.tim_bytes();
     let mut docs: Vec<u32> = Vec::new();
     for (_, meta) in terms.intersect(automaton, tim) {
-        let mut postings = seg.postings(info, &meta, false);
+        let mut postings = seg.postings(info, &meta, false, false);
         loop {
             let d = postings.next_doc();
             if d == crate::codec::postings_reader::NO_MORE_DOCS {
@@ -562,7 +562,7 @@ fn phrase_scorer<'a>(
         };
         let pos = i32::try_from(*pos)
             .map_err(|_| Error::IllegalArgument("phrase position too large".into()))?;
-        postings.push((seg.postings(&fi, &meta, true), pos, t.clone()));
+        postings.push((seg.postings(&fi, &meta, true, false), pos, t.clone()));
     }
     Ok(Some(PhraseScorer::new(
         postings,

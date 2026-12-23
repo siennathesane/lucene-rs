@@ -52,6 +52,7 @@ impl Default for DocAndFreqBuffer {
 pub struct IndexedFeatures {
     pub freqs: bool,
     pub positions: bool,
+    pub offsets: bool,
 }
 
 /// Per-enum block buffers. Every element is written before it is read (the freq buffer of a
@@ -61,6 +62,8 @@ struct Buffers {
     freq_buffer: [u32; BLOCK_SIZE],
     scratch: [u32; BLOCK_SIZE],
     pos_delta_buffer: [u32; BLOCK_SIZE],
+    start_delta_buffer: [u32; BLOCK_SIZE],
+    end_delta_buffer: [u32; BLOCK_SIZE],
     doc_bitset: [u64; BLOCK_SIZE / 2],
     doc_cumulative_word_pop_counts: [i32; BLOCK_SIZE / 2],
 }
@@ -72,6 +75,8 @@ impl Default for Buffers {
             freq_buffer: [0; BLOCK_SIZE],
             scratch: [0; BLOCK_SIZE],
             pos_delta_buffer: [0; BLOCK_SIZE],
+            start_delta_buffer: [0; BLOCK_SIZE],
+            end_delta_buffer: [0; BLOCK_SIZE],
             doc_bitset: [0; BLOCK_SIZE / 2],
             doc_cumulative_word_pop_counts: [0; BLOCK_SIZE / 2],
         }
@@ -90,6 +95,7 @@ pub struct PostingsEnum<'a> {
     index_has_freq: bool,
     index_has_pos: bool,
     needs_pos: bool,
+    needs_offsets: bool,
 
     doc: i32,
     prev_doc_id: i32,
@@ -118,6 +124,10 @@ pub struct PostingsEnum<'a> {
     pos_pending_count: u64,
     pos_doc_buffer_upto: usize,
     position: u32,
+    start_offset: u32,
+    end_offset: u32,
+    last_start_offset: u32,
+    off_buffer_upto: usize,
     last_pos_block_fp: usize,
     level0_pos_end_fp: usize,
     level0_block_pos_upto: usize,
@@ -127,6 +137,9 @@ pub struct PostingsEnum<'a> {
 
 impl<'a> PostingsEnum<'a> {
     /// Equivalent of `BlockPostingsEnum#reset`. `pos_data` may be empty unless `needs_pos`.
+    ///
+    /// # Panics
+    /// When `needs_pos`/`needs_offsets` contradict `features`.
     #[must_use]
     pub fn new(
         data: &'a [u8],
@@ -134,10 +147,15 @@ impl<'a> PostingsEnum<'a> {
         meta: &TermMeta,
         features: IndexedFeatures,
         needs_pos: bool,
+        needs_offsets: bool,
     ) -> Box<Self> {
         assert!(
             !needs_pos || features.positions,
             "field was indexed without positions"
+        );
+        assert!(
+            !needs_offsets || features.offsets,
+            "field was indexed without offsets"
         );
         let pos_start = meta.pos_start_fp as usize;
         let total_term_freq = if features.freqs {
@@ -154,6 +172,7 @@ impl<'a> PostingsEnum<'a> {
             index_has_freq: features.freqs,
             index_has_pos: features.positions,
             needs_pos,
+            needs_offsets,
             doc: -1,
             prev_doc_id: -1,
             doc_count_left: meta.doc_freq as i32,
@@ -177,6 +196,10 @@ impl<'a> PostingsEnum<'a> {
             pos_pending_count: 0,
             pos_doc_buffer_upto: BLOCK_SIZE,
             position: 0,
+            start_offset: 0,
+            end_offset: 0,
+            last_start_offset: 0,
+            off_buffer_upto: BLOCK_SIZE,
             last_pos_block_fp: match total_term_freq.cmp(&(BLOCK_SIZE as u64)) {
                 std::cmp::Ordering::Less => pos_start,
                 std::cmp::Ordering::Equal => NONE,
@@ -601,15 +624,42 @@ impl<'a> PostingsEnum<'a> {
         if self.pos_doc_buffer_upto != self.doc_buffer_upto {
             self.accumulate_pending_positions();
             self.position = 0;
+            if self.needs_offsets {
+                self.start_offset = 0;
+                self.last_start_offset = 0;
+                self.off_buffer_upto = self.pos_buffer_upto;
+            }
         }
         if self.pos_buffer_upto == BLOCK_SIZE {
             self.refill_positions();
             self.pos_buffer_upto = 0;
+            if self.needs_offsets {
+                self.off_buffer_upto = 0;
+            }
         }
         self.position += self.b.pos_delta_buffer[self.pos_buffer_upto];
+        if self.needs_offsets {
+            self.last_start_offset += self.b.start_delta_buffer[self.off_buffer_upto];
+            self.start_offset = self.last_start_offset;
+            self.end_offset = self.start_offset + self.b.end_delta_buffer[self.off_buffer_upto];
+            self.off_buffer_upto += 1;
+        }
         self.pos_buffer_upto += 1;
         self.pos_pending_count -= 1;
         self.position
+    }
+
+    /// Start byte offset of the token at the position last returned by
+    /// [`PostingsEnum::next_position`] (offset-indexed fields only).
+    #[must_use]
+    pub const fn start_offset(&self) -> u32 {
+        self.start_offset
+    }
+
+    /// End byte offset (exclusive) of the same token.
+    #[must_use]
+    pub const fn end_offset(&self) -> u32 {
+        self.end_offset
     }
 
     fn accumulate_pending_positions(&mut self) {
@@ -627,17 +677,27 @@ impl<'a> PostingsEnum<'a> {
         let left_in_block = BLOCK_SIZE - self.pos_buffer_upto;
         if to_skip < left_in_block {
             self.pos_buffer_upto += to_skip;
+            if self.needs_offsets {
+                self.off_buffer_upto += to_skip;
+            }
         } else {
             to_skip -= left_in_block;
             let mut input = In::new(self.pos_data, self.pos_fp);
             while to_skip >= BLOCK_SIZE {
                 debug_assert_ne!(input.pos, self.last_pos_block_fp);
                 forutil::pfor_skip(&mut input);
+                if self.needs_offsets {
+                    forutil::pfor_skip(&mut input);
+                    forutil::pfor_skip(&mut input);
+                }
                 to_skip -= BLOCK_SIZE;
             }
             self.pos_fp = input.pos;
             self.refill_positions();
             self.pos_buffer_upto = to_skip;
+            if self.needs_offsets {
+                self.off_buffer_upto = to_skip;
+            }
         }
     }
 
@@ -648,8 +708,20 @@ impl<'a> PostingsEnum<'a> {
             for i in 0..count {
                 self.b.pos_delta_buffer[i] = input.read_vint();
             }
+            if self.needs_offsets {
+                for i in 0..count {
+                    self.b.start_delta_buffer[i] = input.read_vint();
+                }
+                for i in 0..count {
+                    self.b.end_delta_buffer[i] = input.read_vint();
+                }
+            }
         } else {
             forutil::pfor_decode(&mut input, &mut self.b.pos_delta_buffer);
+            if self.needs_offsets {
+                forutil::pfor_decode(&mut input, &mut self.b.start_delta_buffer);
+                forutil::pfor_decode(&mut input, &mut self.b.end_delta_buffer);
+            }
         }
         self.pos_fp = input.pos;
     }

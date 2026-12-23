@@ -30,6 +30,11 @@ impl Out {
         self.buf.len()
     }
     #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    #[inline]
     pub fn clear(&mut self) {
         self.buf.clear();
     }

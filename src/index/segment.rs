@@ -314,7 +314,12 @@ impl SegmentReader {
         };
         let numeric = Self::numeric_indexes(&dv, dvm.as_deref(), &info);
         check_header(&doc, DOC_CODEC, VERSION, ".doc")?;
-        check_header(&pos, POS_CODEC, VERSION, ".pos")?;
+        // v3 adds per-field offset blocks; v1 predates offsets
+        let pos_version = match check_header(&pos, POS_CODEC, 3, ".pos") {
+            Ok(v) => v,
+            Err(_) => check_header(&pos, POS_CODEC, 1, ".pos")?,
+        };
+        let _ = pos_version;
         check_header(&tim, TIM_CODEC, VERSION, ".tim")?;
         check_header(&nrm, NRM_CODEC, VERSION, ".nrm")?;
         crate::index::stored::check_fdt(&fdt)?;
@@ -639,12 +644,21 @@ impl SegmentReader {
         field: &FieldInfo,
         meta: &TermMeta,
         needs_positions: bool,
+        needs_offsets: bool,
     ) -> Box<PostingsEnum<'_>> {
         let features = IndexedFeatures {
             freqs: field.index_options.has_freqs(),
             positions: field.index_options.has_positions(),
+            offsets: field.index_options.has_offsets(),
         };
-        PostingsEnum::new(&self.doc, &self.pos, meta, features, needs_positions)
+        PostingsEnum::new(
+            &self.doc,
+            &self.pos,
+            meta,
+            features,
+            needs_positions,
+            needs_offsets,
+        )
     }
 
     /// One norm byte per document, if the field has norms.

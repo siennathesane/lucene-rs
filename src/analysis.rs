@@ -1,4 +1,13 @@
-//! Text analysis: turning field values into terms with positions.
+//! Text analysis: turning field values into terms with positions and byte offsets.
+// Offset spans and position increments are small non-negative integers; the unchecked
+// arithmetic keeps the tokenizer loops shaped like their Lucene originals.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::string_slice
+)]
 //!
 //! `StandardAnalyzer` follows Lucene's: UAX#29 word segmentation (via `unicode-segmentation`),
 //! Java-style per-code-point lowercasing, optional stop words (none by default), tokens split at
@@ -22,19 +31,32 @@ pub const ENGLISH_STOP_WORDS: &[&str] = &[
 
 /// Produces the terms of a field value.
 pub trait Analyzer: Send + Sync {
-    /// Calls `sink(term, position_increment)` for every token, in order. The first token of a
-    /// value normally has increment 1; removed tokens (stop words) add to the next increment.
-    fn analyze(&self, field: &str, text: &str, sink: &mut dyn FnMut(&str, u32));
+    /// Calls `sink(term, position_increment, start_offset, end_offset)` for every token, in
+    /// order. The first token of a value normally has increment 1; removed tokens (stop
+    /// words) add to the next increment. Offsets are byte spans into `text` (the full
+    /// token's span; over-length split chunks repeat it).
+    fn analyze(&self, field: &str, text: &str, sink: &mut dyn AnalyzerSink);
+}
+
+/// The per-token callback of [`Analyzer::analyze`].
+pub trait AnalyzerSink {
+    fn token(&mut self, term: &str, increment: u32, start: u32, end: u32);
+}
+
+impl<F: FnMut(&str, u32, u32, u32)> AnalyzerSink for &mut F {
+    fn token(&mut self, term: &str, increment: u32, start: u32, end: u32) {
+        (self)(term, increment, start, end);
+    }
 }
 
 impl<T: Analyzer + ?Sized> Analyzer for Arc<T> {
-    fn analyze(&self, field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         (**self).analyze(field, text, sink);
     }
 }
 
 impl<T: Analyzer + ?Sized> Analyzer for Box<T> {
-    fn analyze(&self, field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         (**self).analyze(field, text, sink);
     }
 }
@@ -61,12 +83,14 @@ pub const fn java_is_whitespace(c: char) -> bool {
 }
 
 /// Emits `token` (already lowercased if needed), split into `max_len`-char chunks, applying
-/// stop words and accumulating position increments.
+/// stop words and accumulating position increments. Chunks repeat the token's offset span.
 struct Emitter<'s, 'f> {
-    sink: &'s mut dyn FnMut(&str, u32),
+    sink: &'s mut dyn AnalyzerSink,
     stop_words: Option<&'f HashSet<String>>,
     max_len: usize,
     pending_inc: u32,
+    start: u32,
+    end: u32,
 }
 
 impl Emitter<'_, '_> {
@@ -83,7 +107,7 @@ impl Emitter<'_, '_> {
             if self.stop_words.is_some_and(|s| s.contains(t)) {
                 continue;
             }
-            (self.sink)(t, self.pending_inc);
+            self.sink.token(t, self.pending_inc, self.start, self.end);
             self.pending_inc = 0;
         }
     }
@@ -135,15 +159,20 @@ impl StandardAnalyzer {
 }
 
 impl Analyzer for StandardAnalyzer {
-    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         let mut e = Emitter {
             sink,
             stop_words: (!self.stop_words.is_empty()).then_some(&self.stop_words),
             max_len: self.max_token_length,
             pending_inc: 0,
+            start: 0,
+            end: 0,
         };
         let mut buf = String::new();
+        let mut at = 0usize;
         for word in text.split_word_bounds() {
+            let start = at;
+            at += word.len();
             if !word.chars().any(char::is_alphanumeric) {
                 continue;
             }
@@ -151,6 +180,8 @@ impl Analyzer for StandardAnalyzer {
             for c in word.chars() {
                 push_lowercase(&mut buf, c);
             }
+            e.start = u32::try_from(start).unwrap_or(u32::MAX);
+            e.end = u32::try_from(at).unwrap_or(u32::MAX);
             e.emit(&buf);
         }
     }
@@ -161,17 +192,47 @@ impl Analyzer for StandardAnalyzer {
 pub struct WhitespaceAnalyzer;
 
 impl Analyzer for WhitespaceAnalyzer {
-    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         let mut e = Emitter {
             sink,
             stop_words: None,
             max_len: DEFAULT_MAX_TOKEN_LENGTH,
             pending_inc: 0,
+            start: 0,
+            end: 0,
         };
-        for t in text.split(java_is_whitespace).filter(|t| !t.is_empty()) {
+        for (start, t) in split_java_ws(text) {
+            e.start = u32::try_from(start).unwrap_or(u32::MAX);
+            e.end = e.start + u32::try_from(t.len()).unwrap_or(u32::MAX);
             e.emit(t);
         }
     }
+}
+
+/// Splits on [`java_is_whitespace`], yielding each token's byte start and text.
+fn split_java_ws(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut start = None;
+    text.char_indices()
+        .map(|(i, c)| (i, Some(c)))
+        .chain([(text.len(), None)])
+        .filter_map(move |(i, c)| {
+            let ws = c.is_none_or(java_is_whitespace);
+            match (start, ws) {
+                (None, false) => {
+                    start = Some(i);
+                    None
+                }
+                (None, true) => None,
+                (Some(s), false) => {
+                    start = Some(s);
+                    None
+                }
+                (Some(s), true) => {
+                    start = None;
+                    Some((s, &text[s..i]))
+                }
+            }
+        })
 }
 
 /// Lucene's `SimpleAnalyzer`: maximal runs of letters, lowercased.
@@ -179,23 +240,33 @@ impl Analyzer for WhitespaceAnalyzer {
 pub struct SimpleAnalyzer;
 
 impl Analyzer for SimpleAnalyzer {
-    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         let mut e = Emitter {
             sink,
             stop_words: None,
             max_len: DEFAULT_MAX_TOKEN_LENGTH,
             pending_inc: 0,
+            start: 0,
+            end: 0,
         };
         let mut buf = String::new();
-        for c in text.chars() {
+        let mut run_start = 0usize;
+        for (i, c) in text.char_indices() {
             if c.is_alphabetic() {
+                if buf.is_empty() {
+                    run_start = i;
+                }
                 push_lowercase(&mut buf, c);
             } else if !buf.is_empty() {
+                e.start = u32::try_from(run_start).unwrap_or(u32::MAX);
+                e.end = u32::try_from(i).unwrap_or(u32::MAX);
                 e.emit(&buf);
                 buf.clear();
             }
         }
         if !buf.is_empty() {
+            e.start = u32::try_from(run_start).unwrap_or(u32::MAX);
+            e.end = u32::try_from(text.len()).unwrap_or(u32::MAX);
             e.emit(&buf);
         }
     }
@@ -206,9 +277,9 @@ impl Analyzer for SimpleAnalyzer {
 pub struct KeywordAnalyzer;
 
 impl Analyzer for KeywordAnalyzer {
-    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, _field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         if !text.is_empty() {
-            sink(text, 1);
+            sink.token(text, 1, 0, u32::try_from(text.len()).unwrap_or(u32::MAX));
         }
     }
 }
@@ -234,7 +305,7 @@ impl PerFieldAnalyzer {
 }
 
 impl Analyzer for PerFieldAnalyzer {
-    fn analyze(&self, field: &str, text: &str, sink: &mut dyn FnMut(&str, u32)) {
+    fn analyze(&self, field: &str, text: &str, sink: &mut dyn AnalyzerSink) {
         self.fields
             .get(field)
             .unwrap_or(&self.default)
@@ -244,13 +315,37 @@ impl Analyzer for PerFieldAnalyzer {
 
 /// Collects `(term, position)` pairs; positions start at 0.
 pub fn tokenize(analyzer: &dyn Analyzer, field: &str, text: &str) -> Vec<(String, u32)> {
+    tokenize_offsets(analyzer, field, text)
+        .into_iter()
+        .map(|(t, p, _, _)| (t, p))
+        .collect()
+}
+
+/// Collects `(term, position, start_offset, end_offset)`; positions start at 0 and offsets
+/// are byte spans into `text`.
+pub fn tokenize_offsets(
+    analyzer: &dyn Analyzer,
+    field: &str,
+    text: &str,
+) -> Vec<(String, u32, u32, u32)> {
+    struct Collector<'a> {
+        out: &'a mut Vec<(String, u32, u32, u32)>,
+        next: u32,
+    }
+    impl AnalyzerSink for Collector<'_> {
+        fn token(&mut self, t: &str, inc: u32, start: u32, end: u32) {
+            let pos = self.next.saturating_add(inc).saturating_sub(1);
+            self.out.push((t.to_string(), pos, start, end));
+            self.next = pos.saturating_add(1);
+        }
+    }
+
     let mut out = Vec::new();
-    let mut next: u32 = 0; // position of the next token with increment 1
-    analyzer.analyze(field, text, &mut |t, inc| {
-        let pos = next.saturating_add(inc).saturating_sub(1);
-        out.push((t.to_string(), pos));
-        next = pos.saturating_add(1);
-    });
+    let mut sink = Collector {
+        out: &mut out,
+        next: 0, // position of the next token with increment 1
+    };
+    analyzer.analyze(field, text, &mut sink);
     out
 }
 

@@ -1,9 +1,10 @@
 //! LZ4 block format, ported from the LZ4 specification (the format Lucene's
-//! `Lucene90StoredFieldsFormat` uses for its compressed chunks): a sequence of
-//! (literals, match) pairs, each introduced by a token byte with 4-bit literal and
-//! match-length fields extended by 0..255 bytes, 16-bit little-endian match offsets, and
-//! overlap-safe match copies. The encoder is the classic greedy hash-table matcher with a
-//! 64 KB window (the block format's maximum reach).
+//! `Lucene90StoredFieldsFormat` uses for its compressed chunks).
+//!
+//! A block is a sequence of (literals, match) pairs, each introduced by a token byte with
+//! 4-bit literal and match-length fields extended by 0..255 bytes, 16-bit little-endian
+//! match offsets, and overlap-safe match copies. The encoder is the classic greedy
+//! hash-table matcher with a 64 KB window (the block format's maximum reach).
 //!
 //! Ported 1:1 where the format dictates (the byte layout is the spec, not a project
 //! format — chunks must survive independent tooling and mirror Lucene's compression
@@ -129,7 +130,10 @@ fn push_len(out: &mut Vec<u8>, mut len: usize) {
     out.push(len as u8);
 }
 
-/// Decompresses one LZ4 block; errors on malformed sequences.
+/// Decompresses one LZ4 block.
+///
+/// # Errors
+/// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
 pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec<u8>> {
     use crate::error::{Error, corrupt};
     let _ = Error::Corrupt; // keep the import honest if the macro path changes
