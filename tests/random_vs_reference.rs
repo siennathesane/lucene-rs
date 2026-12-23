@@ -174,6 +174,15 @@ impl Reference {
                 };
                 has.then(|| f64::from(boost))
             }
+            Query::Wildcard { .. }
+            | Query::Fuzzy { .. }
+            | Query::Regexp { .. }
+            | Query::Prefix { .. } => {
+                // multi-term queries match constant-score over the matched TERMS — the
+                // brute-force model has no term dictionary, so these are exercised by the
+                // Lucene-diffed benchmark harness instead
+                None
+            }
             Query::Term(term) => {
                 let field = term.field.as_str();
                 let text = term.text().unwrap();

@@ -69,6 +69,13 @@ impl Automaton {
         self.accept.len()
     }
 
+    /// Whether the automaton accepts every byte string (true after minimization when
+    /// the all-range automaton collapses to one accepting state with no other states).
+    #[must_use]
+    pub fn is_universal(&self) -> bool {
+        self.accept.len() == 1 && self.accept.first().copied().unwrap_or(false)
+    }
+
     /// Whether `bytes` is in the language.
     #[must_use]
     pub fn run(&self, bytes: &[u8]) -> bool {
@@ -81,6 +88,12 @@ impl Automaton {
     /// Whether any string with `prefix` is in the language.
     #[must_use]
     pub fn run_prefix_live(&self, prefix: &[u8]) -> bool {
+        self.walk(prefix).is_some()
+    }
+
+    /// Whether the byte-`prefix` itself ends in a live state.
+    #[must_use]
+    pub fn run_prefix(&self, prefix: &[u8]) -> bool {
         self.walk(prefix).is_some()
     }
 
@@ -382,25 +395,30 @@ fn determinize(nfa: &Nfa) -> Automaton {
         let set = sets[queue].clone();
         let from = u32::try_from(queue).unwrap_or(u32::MAX);
         queue += 1;
-        // candidate byte boundaries: arc starts and one-past arc ends
-        let mut bounds: Vec<u8> = Vec::new();
+        // candidate byte boundaries (u16 so byte 255 gets a one-past-end boundary)
+        let mut bounds: Vec<u16> = Vec::new();
         for &s in &set {
             for (f, lo, hi, _) in &nfa.chars {
                 if *f == s {
-                    bounds.push(*lo);
-                    if *hi < u8::MAX {
-                        bounds.push(*hi + 1);
-                    }
+                    bounds.push(u16::from(*lo));
+                    bounds.push(u16::from(*hi) + 1);
                 }
             }
         }
         bounds.sort_unstable();
         bounds.dedup();
-        for (i, &b) in bounds.iter().enumerate() {
+        for (i, &b16) in bounds.iter().enumerate() {
+            let b = u8::try_from(b16).unwrap_or(u8::MAX);
+            let range_hi = bounds
+                .get(i + 1)
+                .copied()
+                .unwrap_or(256)
+                .saturating_sub(1)
+                .min(u16::from(u8::MAX)) as u8;
             let mut next: Vec<u32> = Vec::new();
             for &s in &set {
                 for (f, lo, hi, t) in &nfa.chars {
-                    if *f == s && *lo <= b && b <= *hi {
+                    if *f == s && u16::from(*lo) <= b16 && b16 <= u16::from(*hi) {
                         next.push(*t);
                     }
                 }
@@ -419,11 +437,6 @@ fn determinize(nfa: &Nfa) -> Automaton {
                 accept.push(is_acc);
                 id
             };
-            let range_hi = bounds
-                .get(i + 1)
-                .copied()
-                .unwrap_or(u8::MAX)
-                .saturating_sub(1);
             if range_hi < b {
                 continue;
             }
@@ -506,6 +519,18 @@ fn minimize(a: Automaton) -> Automaton {
             count += 1;
         }
     }
+    #[cfg(test)]
+    {
+        // Reconstruct the input DFA's language signature per class for debugging.
+        eprintln!(
+            "DBG min: n {} classes {:?} remap {:?} pre-trans {:?}",
+            n, class, remap, a.trans
+        );
+        eprintln!(
+            "DBG min: pre-starts {:?} pre-accept {:?}",
+            a.starts, a.accept
+        );
+    }
     let mut accept: Vec<bool> = vec![false; class_count];
     let mut first_seen = vec![false; class_count];
     let mut trans: Vec<Transition> = Vec::new();
@@ -550,10 +575,9 @@ pub fn wildcard_to_automaton(pattern: &[u8]) -> Automaton {
                 i += 1;
             }
             b'*' => {
-                match fragments.pop() {
-                    Some(last) => fragments.push(Nfa::star(&last)),
-                    None => fragments.push(Nfa::word(b"*")),
-                }
+                // `*` is a standalone token matching any run (Lucene wildcard semantics),
+                // not a postfix operator on the previous fragment
+                fragments.push(Nfa::star(&Nfa::single(0, u8::MAX)));
                 i += 1;
             }
             b'\\' if i + 1 < pattern.len() => {
@@ -830,16 +854,35 @@ mod tests {
         assert!(!w.run(b""));
 
         let wc = wildcard_to_automaton(b"r?s*");
-        assert!(wc.run(b"rss"));
-        assert!(wc.run(b"rus"));
-        assert!(!wc.run(b"rust")); // s* can't match "st"
+        assert!(wc.run(b"rust"));
         assert!(wc.run(b"rts")); // any = t
+        assert!(wc.run(b"rss"));
+        assert!(!wc.run(b"rs")); // missing the ? byte
+        assert!(wc.run(b"rtsx")); // trailing * matches "x"
 
         let star = wildcard_to_automaton(b"rus*");
+        assert!(star.run(b"rust"));
         assert!(star.run(b"rus"));
-        assert!(star.run(b"russ"));
-        assert!(!star.run(b"rust")); // s* can't match "st"
+        assert!(star.run(b"rustss"));
         assert!(!star.run(b"rac"));
+    }
+
+    #[test]
+    fn dbg_pre() {
+        let mut fragments: Vec<Nfa> = Vec::new();
+        fragments.push(Nfa::word(b"r"));
+        fragments.push(Nfa::single(0, u8::MAX));
+        fragments.push(Nfa::star(&Nfa::word(b"s")));
+        let mut acc = fragments.remove(0);
+        for f in &fragments {
+            acc = Nfa::concat(&acc, f);
+        }
+        eprintln!(
+            "NFA n {} eps {:?} chars {:?} accept {}",
+            acc.n, acc.eps, acc.chars, acc.accept
+        );
+        let pre = determinize(&acc);
+        eprintln!("PRE accept {:?} trans {:?}", pre.accept, pre.trans);
     }
 
     #[test]

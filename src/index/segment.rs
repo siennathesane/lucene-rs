@@ -537,6 +537,16 @@ impl SegmentReader {
             .map_or_else(Vec::new, |index| index.range(lower, upper))
     }
 
+    /// The term dictionary of `field` by name (for multi-term query expansion).
+    pub(crate) fn field_terms_by_name(&self, field: &str) -> Option<&FieldTerms> {
+        self.field_terms(self.info.fields.get(field)?.number)
+    }
+
+    /// The mapped `.tim` bytes (term dictionary payloads).
+    pub(crate) fn tim_bytes(&self) -> &[u8] {
+        &self.tim
+    }
+
     pub(crate) fn field_terms(&self, number: u32) -> Option<&FieldTerms> {
         self.terms.get(&number)
     }

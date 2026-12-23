@@ -60,6 +60,12 @@ pub(super) enum Weight {
         field: String,
         score: f32,
     },
+    /// Union of all terms matching an automaton, at a constant score.
+    MultiTerm {
+        field: String,
+        automaton: crate::automaton::Automaton,
+        score: f32,
+    },
     /// `sim` is `None` when the term occurs nowhere in the index.
     Term {
         term: Term,
@@ -119,30 +125,42 @@ impl IndexSearcher {
 
     pub(super) fn create_weight(&self, q: &Query, boost: f32) -> Weight {
         match q {
-            Query::I64Range {
+            Query::I64Range { .. } | Query::F64Range { .. } | Query::FieldExists { .. } => {
+                create_column_weight(q, boost)
+            }
+            Query::Wildcard { field, pattern } => Weight::MultiTerm {
+                field: field.clone(),
+                automaton: crate::automaton::wildcard_to_automaton(pattern.as_bytes()),
+                score: boost,
+            },
+            Query::Fuzzy {
                 field,
-                lower,
-                upper,
-            } => Weight::Range {
+                term,
+                max_edits,
+            } => Weight::MultiTerm {
                 field: field.clone(),
-                lower: lower.map(SortValue::I64),
-                upper: upper.map(SortValue::I64),
+                automaton: crate::automaton::Automaton::compile(
+                    &crate::automaton::Nfa::levenshtein(term.as_bytes(), usize::from(*max_edits)),
+                ),
                 score: boost,
             },
-            Query::F64Range {
-                field,
-                lower,
-                upper,
-            } => Weight::Range {
+            Query::Regexp { field, pattern } => Weight::MultiTerm {
                 field: field.clone(),
-                lower: lower.map(SortValue::F64),
-                upper: upper.map(SortValue::F64),
+                automaton: crate::automaton::regexp_to_automaton(pattern).unwrap_or_else(|_| {
+                    crate::automaton::Automaton::compile(&crate::automaton::Nfa::word(b""))
+                }),
                 score: boost,
             },
-            Query::FieldExists { field } => Weight::Exists {
-                field: field.clone(),
-                score: boost,
-            },
+            Query::Prefix { field, prefix } => {
+                // prefix = wildcard `prefix*`
+                let mut pattern = prefix.as_bytes().to_vec();
+                pattern.push(b'*');
+                Weight::MultiTerm {
+                    field: field.clone(),
+                    automaton: crate::automaton::wildcard_to_automaton(&pattern),
+                    score: boost,
+                }
+            }
             Query::Term(term) => {
                 let field = term.field.as_str();
                 let sim = match (
@@ -378,8 +396,72 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
     Ok(())
 }
 
+/// Column-backed weights (numeric ranges and doc-value existence).
+fn create_column_weight(q: &Query, boost: f32) -> Weight {
+    match q {
+        Query::I64Range {
+            field,
+            lower,
+            upper,
+        } => Weight::Range {
+            field: field.clone(),
+            lower: lower.map(SortValue::I64),
+            upper: upper.map(SortValue::I64),
+            score: boost,
+        },
+        Query::F64Range {
+            field,
+            lower,
+            upper,
+        } => Weight::Range {
+            field: field.clone(),
+            lower: lower.map(SortValue::F64),
+            upper: upper.map(SortValue::F64),
+            score: boost,
+        },
+        Query::FieldExists { field } => Weight::Exists {
+            field: field.clone(),
+            score: boost,
+        },
+        _ => Weight::MatchNone,
+    }
+}
+
 pub(super) fn is_live(live: Option<&LiveDocs>, doc: i32) -> bool {
     u32::try_from(doc).is_ok_and(|d| live.is_none_or(|l| l.get(d)))
+}
+
+/// Expands a multi-term query against the segment's term dictionary (every term matching
+/// the automaton) and returns the union of its postings as a doc list at a constant score.
+fn multi_term_scorer<'a>(
+    seg: &'a SegmentReader,
+    field: &str,
+    automaton: &crate::automaton::Automaton,
+    score: f32,
+) -> Option<BoxScorer<'a>> {
+    let terms = seg.field_terms_by_name(field)?;
+    let info = seg.field_infos().get(field)?;
+    let tim = seg.tim_bytes();
+    let mut docs: Vec<u32> = Vec::new();
+    for meta in terms.matching_terms(automaton, tim) {
+        let mut postings = seg.postings(info, &meta, false);
+        loop {
+            let d = postings.next_doc();
+            if d == crate::codec::postings_reader::NO_MORE_DOCS {
+                break;
+            }
+            docs.push(u32::try_from(d).unwrap_or(u32::MAX));
+        }
+    }
+    docs.sort_unstable();
+    docs.dedup();
+    if docs.is_empty() {
+        None
+    } else {
+        Some(Box::new(crate::search::scorer::RangeScorer::new(
+            docs, score,
+        )))
+    }
 }
 
 /// At least `min_match` (and at least one) of `subs`; `None` if that cannot happen.
@@ -462,6 +544,11 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
                 )))
             }
         }
+        Weight::MultiTerm {
+            field,
+            automaton,
+            score,
+        } => multi_term_scorer(seg, field, automaton, *score),
         Weight::MatchNone => None,
         Weight::Term { term, sim } => sim
             .as_ref()

@@ -490,3 +490,55 @@ fn point_ranges_without_doc_values() {
         seg.check_integrity().unwrap();
     }
 }
+
+#[test]
+fn multi_term_queries_wildcard_fuzzy_regexp_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = IndexWriter::open(
+        dir.path(),
+        IndexWriterConfig::default().max_buffered_docs(2),
+    )
+    .unwrap();
+    for (id, word) in [
+        ("rust", "rust"),
+        ("rustc", "rustc"),
+        ("rest", "rest"),
+        ("rack", "rack"),
+        ("ruby", "ruby"),
+        ("unrelated", "unrelated"),
+    ] {
+        w.add_document(
+            &Document::new()
+                .with(Field::string("id", id, Store::Yes))
+                .with(Field::text("word", word, Store::No)),
+        )
+        .unwrap();
+    }
+    w.force_merge(1).unwrap();
+    w.close().unwrap();
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    let hits = |q: &Query| -> Vec<String> {
+        let mut out = s
+            .search(q, 10)
+            .unwrap()
+            .score_docs
+            .iter()
+            .map(|h| s.doc(h.doc).unwrap().get_str("id").unwrap().to_string())
+            .collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    assert_eq!(
+        hits(&Query::wildcard("word", "ru*")),
+        ["ruby", "rust", "rustc"]
+    );
+    assert_eq!(hits(&Query::wildcard("word", "rus*")), ["rust", "rustc"]);
+    assert_eq!(hits(&Query::wildcard("word", "r?st")), ["rest", "rust"]);
+    assert_eq!(hits(&Query::prefix("word", "rust")), ["rust", "rustc"]);
+    assert_eq!(
+        hits(&Query::fuzzy("word", "rust", 1).unwrap()),
+        ["rest", "rust", "rustc"]
+    );
+    assert_eq!(hits(&Query::regexp("word", "r[ou]..")), ["ruby", "rust"]);
+    assert_eq!(hits(&Query::wildcard("word", "zzz*")), Vec::<String>::new());
+}

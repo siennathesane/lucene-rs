@@ -36,6 +36,28 @@ pub enum Query {
     },
     /// Documents containing a term, scored with BM25.
     Term(Term),
+    /// Terms matching a wildcard pattern (`?` one char, `*` any run, `\` escape),
+    /// rewritten to a constant-score union of the matching terms.
+    Wildcard {
+        field: String,
+        pattern: String,
+    },
+    /// Terms within `max_edits` (0-2) of `term`, constant-score union.
+    Fuzzy {
+        field: String,
+        term: String,
+        max_edits: u8,
+    },
+    /// Terms matching a regular expression (Lucene `RegExp` subset), constant-score union.
+    Regexp {
+        field: String,
+        pattern: String,
+    },
+    /// Terms with the given prefix, constant-score union.
+    Prefix {
+        field: String,
+        prefix: String,
+    },
     Boolean(BooleanQuery),
     /// Documents containing the terms at the given relative positions (exact phrase).
     Phrase(PhraseQuery),
@@ -80,6 +102,48 @@ impl PartialEq for Query {
             ) => a == b && al == bl && au == bu,
             (Self::FieldExists { field: a }, Self::FieldExists { field: b }) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
+            (
+                Self::Wildcard {
+                    field: fa,
+                    pattern: pa,
+                },
+                Self::Wildcard {
+                    field: fb,
+                    pattern: pb,
+                },
+            )
+            | (
+                Self::Regexp {
+                    field: fa,
+                    pattern: pa,
+                },
+                Self::Regexp {
+                    field: fb,
+                    pattern: pb,
+                },
+            )
+            | (
+                Self::Prefix {
+                    field: fa,
+                    prefix: pa,
+                },
+                Self::Prefix {
+                    field: fb,
+                    prefix: pb,
+                },
+            ) => fa == fb && pa == pb,
+            (
+                Self::Fuzzy {
+                    field: fa,
+                    term: ta,
+                    max_edits: ea,
+                },
+                Self::Fuzzy {
+                    field: fb,
+                    term: tb,
+                    max_edits: eb,
+                },
+            ) => fa == fb && ta == tb && ea == eb,
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
             (Self::Boost(a, ab), Self::Boost(b, bb)) => a == b && ab.to_bits() == bb.to_bits(),
@@ -94,6 +158,52 @@ impl Query {
     pub fn term(field: impl Into<String>, text: impl AsRef<str>) -> Self {
         Self::Term(Term::new(field, text))
     }
+    /// Documents containing a term matching the wildcard pattern.
+    pub fn wildcard(field: impl Into<String>, pattern: impl AsRef<str>) -> Self {
+        Self::Wildcard {
+            field: field.into(),
+            pattern: pattern.as_ref().to_string(),
+        }
+    }
+
+    /// Documents containing a term within `max_edits` (0-2) of `term`.
+    ///
+    /// # Errors
+    /// Returns [`Error::IllegalArgument`](crate::Error::IllegalArgument) above 2 edits,
+    /// matching Lucene's `FuzzyQuery` limit.
+    pub fn fuzzy(
+        field: impl Into<String>,
+        term: impl AsRef<str>,
+        max_edits: u8,
+    ) -> crate::error::Result<Self> {
+        if max_edits > 2 {
+            return Err(crate::error::Error::IllegalArgument(
+                "fuzzy max_edits must be 0-2".into(),
+            ));
+        }
+        Ok(Self::Fuzzy {
+            field: field.into(),
+            term: term.as_ref().to_string(),
+            max_edits,
+        })
+    }
+
+    /// Documents containing a term matching the regular expression.
+    pub fn regexp(field: impl Into<String>, pattern: impl AsRef<str>) -> Self {
+        Self::Regexp {
+            field: field.into(),
+            pattern: pattern.as_ref().to_string(),
+        }
+    }
+
+    /// Documents containing a term with the given prefix.
+    pub fn prefix(field: impl Into<String>, prefix: impl AsRef<str>) -> Self {
+        Self::Prefix {
+            field: field.into(),
+            prefix: prefix.as_ref().to_string(),
+        }
+    }
+
     /// Documents with at least one doc value for `field`.
     pub fn field_exists(field: impl Into<String>) -> Self {
         Self::FieldExists {

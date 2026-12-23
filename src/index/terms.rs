@@ -205,6 +205,29 @@ impl FieldTerms {
         None
     }
 
+    /// Collects the metadata of every term matching `automaton`, scanning every block.
+    /// (Correctness first: lexicographic block skipping via the automaton's language
+    /// intersection with `[first_term, next_first_term)` is the follow-up optimization.)
+    pub(crate) fn matching_terms(
+        &self,
+        automaton: &crate::automaton::Automaton,
+        tim: &[u8],
+    ) -> Vec<TermMeta> {
+        let mut out = Vec::new();
+        for entry in &self.index_entries {
+            let mut input = In::new(tim, entry.2 as usize);
+            let n = input.read_vint();
+            let mut buf = Vec::with_capacity(32);
+            for _ in 0..n {
+                let meta = self.read_entry(&mut input, &mut buf);
+                if automaton.run(&buf) {
+                    out.push(meta);
+                }
+            }
+        }
+        out
+    }
+
     /// Iterates all terms in order.
     pub(crate) const fn cursor<'a>(&'a self, tim: &'a [u8]) -> TermsIter<'a> {
         TermsIter {
