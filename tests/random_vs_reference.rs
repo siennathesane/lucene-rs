@@ -373,7 +373,7 @@ fn build_index(dir: &std::path::Path, docs: &[RefDoc], rng: &mut Rng) {
             min_merge_docs: 50,
             max_merge_docs: u32::MAX,
         });
-    let mut w = IndexWriter::open(dir, config).unwrap();
+    let w = IndexWriter::open(dir, config).unwrap();
     for (i, d) in docs.iter().enumerate() {
         let mut doc = Document::new()
             .with(Field::text("body", d.body.join(" "), Store::No))
@@ -606,7 +606,7 @@ fn random_queries_match_brute_force_reference() {
         .iter()
         .map(|q| searcher.search(q, 10).unwrap())
         .collect();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap();
     w.force_merge(1).unwrap();
     w.commit().unwrap();
     drop(w);

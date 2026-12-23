@@ -238,11 +238,11 @@ impl StoredIndex {
 }
 
 /// Per-call view over the mapped `.fdt`, the shared [`StoredIndex`], and the reader's
-/// chunk cache (which persists across fetches, owned by the `SegmentReader`).
+/// chunk cache (which persists across fetches, mutex-guarded in the `SegmentReader`).
 pub struct StoredFieldsReader<'a> {
     fdt: &'a [u8],
     index: &'a StoredIndex,
-    cache: &'a std::cell::RefCell<(u32, Vec<u8>)>,
+    cache: &'a std::sync::Mutex<(u32, Vec<u8>)>,
 }
 
 /// Validates the mapped `.fdt` header at segment open.
@@ -252,54 +252,53 @@ pub fn check_fdt(fdt: &[u8]) -> Result<()> {
 }
 
 impl<'a> StoredFieldsReader<'a> {
+    #![allow(clippy::significant_drop_tightening)] // the chunk guard spans the accessor
+
     pub(crate) fn open(
         fdt: &'a [u8],
         index: &'a StoredIndex,
-        cache: &'a std::cell::RefCell<(u32, Vec<u8>)>,
+        cache: &'a std::sync::Mutex<(u32, Vec<u8>)>,
     ) -> Result<Self> {
         check_header(fdt, FDT_CODEC, VERSION, ".fdt")?;
         Ok(Self { fdt, index, cache })
     }
 
-    /// The decompressed chunk holding `doc` (cached).
-    fn chunk(&self, chunk: u32) -> Result<std::cell::Ref<'_, Vec<u8>>> {
-        {
-            let cache = self.cache.borrow();
-            if cache.0 == chunk {
-                return Ok(std::cell::Ref::map(cache, |c: &(u32, Vec<u8>)| &c.1));
+    /// The decompressed chunk holding `doc` (cached). The guard borrows the mutex for the
+    /// lifetime of the chunk access.
+    fn chunk(&self, chunk: u32) -> Result<std::sync::MutexGuard<'_, (u32, Vec<u8>)>> {
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| corrupt("stored cache poisoned"))?;
+        if guard.0 != chunk {
+            let at = usize::try_from(chunk)
+                .ok()
+                .filter(|i| *i < self.index.chunk_offsets.len())
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "stored fields: chunk {chunk} out of range {}",
+                        self.index.chunk_offsets.len()
+                    ))
+                })?;
+            let start = usize::try_from(self.index.chunk_offsets[at])
+                .map_err(|_| corrupt(".fdt offset"))?;
+            let mut i = In::new(self.fdt, start);
+            let compressed_len = i.read_vlong() as usize;
+            let uncompressed_len = i.read_vint() as usize;
+            let doc_count = i.read_vint();
+            let payload = self
+                .fdt
+                .get(i.pos..i.pos.saturating_add(compressed_len))
+                .ok_or_else(|| corrupt(".fdt: truncated chunk"))?;
+            let decompressed = lz4::decompress(payload, uncompressed_len)?;
+            if decompressed.len() != uncompressed_len {
+                return Err(corrupt(".fdt: chunk length mismatch"));
             }
+            let _ = doc_count;
+            guard.0 = chunk;
+            guard.1 = decompressed;
         }
-        let at = usize::try_from(chunk)
-            .ok()
-            .filter(|i| *i < self.index.chunk_offsets.len())
-            .ok_or_else(|| {
-                corrupt(format!(
-                    "stored fields: chunk {chunk} out of range {}",
-                    self.index.chunk_offsets.len()
-                ))
-            })?;
-        let start =
-            usize::try_from(self.index.chunk_offsets[at]).map_err(|_| corrupt(".fdt offset"))?;
-        let mut i = In::new(self.fdt, start);
-        let compressed_len = i.read_vlong() as usize;
-        let uncompressed_len = i.read_vint() as usize;
-        let doc_count = i.read_vint();
-        let payload = self
-            .fdt
-            .get(i.pos..i.pos.saturating_add(compressed_len))
-            .ok_or_else(|| corrupt(".fdt: truncated chunk"))?;
-        let decompressed = lz4::decompress(payload, uncompressed_len)?;
-        if decompressed.len() != uncompressed_len {
-            return Err(corrupt(".fdt: chunk length mismatch"));
-        }
-        let _ = doc_count;
-        {
-            let mut cache = self.cache.borrow_mut();
-            cache.0 = chunk;
-            cache.1 = decompressed;
-        }
-        let cache = self.cache.borrow();
-        Ok(std::cell::Ref::map(cache, |c: &(u32, Vec<u8>)| &c.1))
+        Ok(guard)
     }
 
     /// The encoded record of `doc` (a slice of the cached chunk).
@@ -310,7 +309,8 @@ impl<'a> StoredFieldsReader<'a> {
             .get(usize::try_from(doc).map_err(|_| corrupt("stored fields: doc out of range"))?)
             .copied()
             .ok_or_else(|| corrupt("stored fields: doc out of range"))?;
-        let data = self.chunk(chunk)?;
+        let guard = self.chunk(chunk)?;
+        let data = &*guard;
         let at = usize::try_from(doc).unwrap_or(0);
         let end = if at + 1 < self.index.locations.len()
             && self
@@ -322,11 +322,12 @@ impl<'a> StoredFieldsReader<'a> {
             usize::try_from(self.index.locations[at + 1].1)
                 .map_err(|_| corrupt("stored fields: offset out of range"))?
         } else {
-            data.len()
+            data.1.len()
         };
         let start =
             usize::try_from(off).map_err(|_| corrupt("stored fields: offset out of range"))?;
-        data.get(start..end.max(start))
+        data.1
+            .get(start..end.max(start))
             .map(<[u8]>::to_vec)
             .ok_or_else(|| corrupt("stored fields: truncated record"))
     }
@@ -390,7 +391,7 @@ mod tests {
         .unwrap();
         let (fdt, fdx) = w.finish().unwrap();
         let index = StoredIndex::parse(&fdx, 1).unwrap();
-        let cache = std::cell::RefCell::new((u32::MAX, Vec::new()));
+        let cache = std::sync::Mutex::new((u32::MAX, Vec::new()));
         let r = StoredFieldsReader::open(&fdt, &index, &cache).unwrap();
         let got = r.document(0).unwrap();
         assert_eq!(got.len(), 2);

@@ -124,6 +124,26 @@ impl TopScoreDocCollector {
         }
     }
 
+    /// Merges a concurrent-search partition: hits sum, lower bounds OR, and the union's
+    /// top k wins (each partition already holds its own top k, so the merged heap holds
+    /// the global top k). Partition codes are already global doc ids.
+    pub fn merge_partition(&mut self, part: Self) {
+        self.total_hits += part.total_hits;
+        self.hits_lower_bound |= part.hits_lower_bound;
+        let least = encode(i32::MAX, f32::NEG_INFINITY);
+        for code in part.heap {
+            if code == least {
+                continue;
+            }
+            if code > self.heap[0] {
+                self.heap[0] = code;
+                self.sift_down();
+                self.top_score = to_score(self.heap[0]);
+                self.update_min_competitive_score();
+            }
+        }
+    }
+
     /// (doc, score) sorted by descending score, ascending doc.
     pub fn top_docs(&self) -> Vec<(i32, f32)> {
         let least = encode(i32::MAX, f32::NEG_INFINITY);

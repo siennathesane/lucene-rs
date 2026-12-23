@@ -44,7 +44,7 @@ impl DirectoryReader {
         Self::from_infos(dir, &infos, &[])
     }
 
-    fn from_infos(
+    pub(crate) fn from_infos(
         dir: PathBuf,
         infos: &SegmentInfos,
         reuse: &[Arc<SegmentReader>],
@@ -60,12 +60,7 @@ impl DirectoryReader {
                 .find(|r| r.name() == s.name && r.del_gen == s.del_gen)
             {
                 Some(r) => r.clone(),
-                // SegmentReader holds a RefCell chunk cache (not Sync yet; M6)
-                None =>
-                {
-                    #[allow(clippy::arc_with_non_send_sync)]
-                    Arc::new(SegmentReader::open(&dir, &s.name, s.del_gen)?)
-                }
+                None => Arc::new(SegmentReader::open(&dir, &s.name, s.del_gen)?),
             };
             doc_bases.push(base);
             base = base

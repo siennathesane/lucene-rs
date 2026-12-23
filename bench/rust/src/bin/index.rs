@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
     let t = Instant::now();
-    let mut w = IndexWriter::open(dir, config)?;
+    let w = IndexWriter::open(dir, config)?;
     let mut docs = 0u64;
     for line in std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(corpus)?).lines() {
         let mut doc = Document::new().with(Field::new(FIELD, line?, field_type));

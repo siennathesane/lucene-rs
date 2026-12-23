@@ -20,7 +20,7 @@ use lucene_rs::{
 
 fn open() -> (tempfile::TempDir, IndexSearcher) {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::new(WhitespaceAnalyzer)
             .ram_buffer_size_mb(8)

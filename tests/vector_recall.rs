@@ -52,7 +52,7 @@ fn exact_top_k(vectors: &[Vec<f32>], query: &[f32], k: usize) -> Vec<u32> {
 }
 
 fn build(dir: &std::path::Path) {
-    let mut w = IndexWriter::open(dir, IndexWriterConfig::default().max_buffered_docs(64)).unwrap();
+    let w = IndexWriter::open(dir, IndexWriterConfig::default().max_buffered_docs(64)).unwrap();
     for i in 0..DOCS {
         w.add_document(
             &Document::new()

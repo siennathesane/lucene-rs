@@ -41,7 +41,7 @@ fn open(dir: &Path) -> IndexSearcher {
 #[test]
 fn stored_fields_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     let d = Document::new()
         .with(Field::text("title", "Hello Wörld", Store::Yes))
         .with(Field::stored("blob", vec![0u8, 255, 7]))
@@ -85,7 +85,7 @@ fn updates_and_deletes_respect_order_across_flushes_and_merges() {
             min_merge_docs: 1,
             max_merge_docs: u32::MAX,
         });
-    let mut w = IndexWriter::open(dir.path(), config).unwrap();
+    let w = IndexWriter::open(dir.path(), config).unwrap();
     for i in 0..20 {
         w.add_document(&doc(&i.to_string(), "t", &format!("common n{i}")))
             .unwrap();
@@ -123,7 +123,7 @@ fn updates_and_deletes_respect_order_across_flushes_and_merges() {
 #[test]
 fn commits_are_atomic_and_reopen_reuses_segments() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     w.add_document(&doc("a", "first", "x")).unwrap();
     w.commit().unwrap();
     let r1 = DirectoryReader::open(dir.path()).unwrap();
@@ -148,7 +148,7 @@ fn commits_are_atomic_and_reopen_reuses_segments() {
 #[test]
 fn write_lock_rollback_and_create_mode() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     assert!(matches!(
         IndexWriter::open(dir.path(), IndexWriterConfig::default()),
         Err(Error::LockObtainFailed(_))
@@ -158,14 +158,14 @@ fn write_lock_rollback_and_create_mode() {
     w.add_document(&doc("b", "t", "x")).unwrap();
     drop(w); // no commit: "b" is discarded
 
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     assert_eq!(w.num_docs(), 1);
     w.delete_all();
     w.add_document(&doc("c", "t", "x")).unwrap();
     w.close().unwrap();
     assert_eq!(ids(&open(dir.path()), &Query::MatchAll), ["c"]);
 
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::default().open_mode(OpenMode::Create),
     )
@@ -188,7 +188,7 @@ fn write_lock_rollback_and_create_mode() {
 #[test]
 fn inconsistent_fields_and_phrases_without_positions_are_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     w.add_document(&Document::new().with(Field::string("k", "v", Store::No)))
         .unwrap();
     let bad = Document::new().with(Field::text("k", "v w", Store::No));
@@ -212,7 +212,7 @@ fn inconsistent_fields_and_phrases_without_positions_are_errors() {
 #[test]
 fn corruption_is_detected() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     for i in 0..50 {
         w.add_document(&doc(&i.to_string(), "t", "some text here"))
             .unwrap();
@@ -241,8 +241,7 @@ fn corruption_is_detected() {
 #[test]
 fn query_parser_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w =
-        IndexWriter::open(dir.path(), IndexWriterConfig::new(StandardAnalyzer::new())).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::new(StandardAnalyzer::new())).unwrap();
     w.add_document(&doc(
         "1",
         "The Rust Programming Language",
@@ -279,7 +278,7 @@ fn query_parser_end_to_end() {
 #[test]
 fn analyzers_apply_at_index_and_query_time() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap();
     w.add_document(&doc("1", "t", "Hello World")).unwrap();
     w.close().unwrap();
     let s = open(dir.path());

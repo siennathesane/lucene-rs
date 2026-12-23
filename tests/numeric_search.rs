@@ -46,7 +46,7 @@ fn doc(id: &str, n: Option<i64>) -> Document {
 #[test]
 fn numeric_ranges_sorting_and_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::default().max_buffered_docs(2),
     )
@@ -142,7 +142,7 @@ fn numeric_ranges_sorting_and_lifecycle() {
 #[test]
 fn doubles_keywords_and_rejected_update() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     for (id, value, tag) in [("a", 1.25, "z"), ("b", -2.5, "a"), ("c", 1.25, "b")] {
         w.add_document(
             &doc(id, None)
@@ -221,7 +221,7 @@ fn doubles_keywords_and_rejected_update() {
 #[test]
 fn pagination_beyond_hit_threshold_is_complete() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::default().max_buffered_docs(200),
     )
@@ -251,7 +251,7 @@ fn pagination_beyond_hit_threshold_is_complete() {
 #[test]
 fn signed_zero_ranges_are_distinct_in_rewrites() {
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     for (id, value) in [("negative", -0.0), ("positive", 0.0), ("one", 1.0)] {
         writer
             .add_document(
@@ -278,7 +278,7 @@ fn signed_zero_ranges_are_distinct_in_rewrites() {
 #[test]
 fn search_after_is_a_value_boundary_not_a_session() {
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     for (id, n) in [("a", 7), ("b", -3), ("c", 7), ("d", 12)] {
         writer.add_document(&doc(id, Some(n))).unwrap();
     }
@@ -382,7 +382,7 @@ fn search_after_is_a_value_boundary_not_a_session() {
 fn missing_or_corrupt_doc_values_fail_to_open() {
     for remove in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        let writer = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
         writer.add_document(&doc("a", Some(42))).unwrap();
         writer.close().unwrap();
         let path = std::fs::read_dir(dir.path())
@@ -423,7 +423,7 @@ fn point_ids(searcher: &IndexSearcher, q: &Query) -> Vec<String> {
 #[test]
 fn point_ranges_without_doc_values() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::default().max_buffered_docs(2),
     )
@@ -476,7 +476,7 @@ fn point_ranges_without_doc_values() {
     );
     // merges keep points queryable and the file checksummed
     drop(s);
-    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
     w.force_merge(1).unwrap();
     w.commit().unwrap();
     drop(w);
@@ -494,7 +494,7 @@ fn point_ranges_without_doc_values() {
 #[test]
 fn multi_term_queries_wildcard_fuzzy_regexp_prefix() {
     let dir = tempfile::tempdir().unwrap();
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         dir.path(),
         IndexWriterConfig::default().max_buffered_docs(2),
     )

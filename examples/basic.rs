@@ -7,7 +7,7 @@ use lucene_rs::{
 
 fn main() -> lucene_rs::Result<()> {
     let dir = std::env::temp_dir().join("lucene-rs-example");
-    let mut writer = IndexWriter::open(&dir, IndexWriterConfig::default())?;
+    let writer = IndexWriter::open(&dir, IndexWriterConfig::default())?;
     writer.delete_all();
     for (id, title, body) in [
         (

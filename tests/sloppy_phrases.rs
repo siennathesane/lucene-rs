@@ -37,7 +37,7 @@ fn sloppy_phrase_semantics() {
     let dir = std::env::temp_dir().join(format!("sloppy-phrases-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ft = FieldType::TEXT;
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         &dir,
         IndexWriterConfig::new(WhitespaceAnalyzer)
             .ram_buffer_size_mb(8)

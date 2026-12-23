@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(64)
         .open_mode(OpenMode::Create);
-    let mut w = IndexWriter::open(&dir, config)?;
+    let w = IndexWriter::open(&dir, config)?;
     for line in std::fs::read_to_string(&docs_path)?.lines() {
         let ft = FieldType::TEXT.with_index_options(IndexOptions::DocsAndFreqsAndPositions);
         w.add_document(&Document::new().with(Field::new("body", line, ft)))?;

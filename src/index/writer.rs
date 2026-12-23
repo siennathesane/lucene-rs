@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const WRITE_LOCK: &str = "write.lock";
 
@@ -81,14 +81,10 @@ impl IndexWriterConfig {
     }
 }
 
-/// Writes an index in a directory.
-///
-/// One writer per directory at a time (enforced with an OS lock on `write.lock`). Changes
-/// become visible to readers after [`IndexWriter::commit`]; dropping a writer without
-/// committing discards uncommitted changes.
-pub struct IndexWriter {
-    dir: PathBuf,
-    config: IndexWriterConfig,
+/// The writer's mutable state, mutex-guarded so [`IndexWriter`] is callable from
+/// concurrent indexing threads (Lucene's thread-safe `IndexWriter`; document processing
+/// itself serializes on the lock).
+struct WriterState {
     infos: SegmentInfos,
     field_infos: FieldInfos,
     buffer: DocumentsBuffer,
@@ -98,10 +94,31 @@ pub struct IndexWriter {
     live: HashMap<String, LiveDocs>,
     dirty_live: HashSet<String>,
     changed: bool,
+}
+
+/// Writes an index in a directory.
+///
+/// One writer per directory at a time (enforced with an OS lock on `write.lock`); the
+/// writer is thread-safe — concurrent [`IndexWriter::add_document`] calls serialize on
+/// the internal state lock. Changes become visible to other processes after
+/// [`IndexWriter::commit`]; in-process readers see flushed state via
+/// [`IndexWriter::get_reader`]. Dropping a writer without committing discards
+/// uncommitted changes.
+pub struct IndexWriter {
+    dir: PathBuf,
+    config: IndexWriterConfig,
+    state: Mutex<WriterState>,
     _lock: File,
 }
 
 impl IndexWriter {
+    #![allow(
+        clippy::missing_panics_doc, // every lock below recovers with map_err
+        // the state guard intentionally spans the whole method (all mutation is
+        // serialized behind it)
+        clippy::significant_drop_tightening
+    )]
+
     /// Opens (or creates) the index in `dir` for writing.
     ///
     /// # Errors
@@ -141,28 +158,50 @@ impl IndexWriter {
             }
             (None, _) => (SegmentInfos::default(), true),
         };
-        let mut w = Self {
+        let w = Self {
             dir,
             config,
-            infos,
-            field_infos: FieldInfos::default(),
-            buffer: DocumentsBuffer::new(),
-            pending_deletes: Vec::new(),
-            readers: HashMap::new(),
-            live: HashMap::new(),
-            dirty_live: HashSet::new(),
-            changed,
+            state: Mutex::new(WriterState {
+                infos,
+                field_infos: FieldInfos::default(),
+                buffer: DocumentsBuffer::new(),
+                pending_deletes: Vec::new(),
+                readers: HashMap::new(),
+                live: HashMap::new(),
+                dirty_live: HashSet::new(),
+                changed,
+            }),
             _lock: lock,
         };
-        let names: Vec<String> = w.infos.segments.iter().map(|s| s.name.clone()).collect();
+        w.load_field_infos()?;
+        {
+            let state = w
+                .state
+                .lock()
+                .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+            Self::delete_unreferenced_files(&state, &w.dir)?;
+        }
+        Ok(w)
+    }
+
+    fn load_field_infos(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        let names: Vec<String> = state
+            .infos
+            .segments
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
         for name in names {
-            let r = w.reader(&name)?;
+            let r = Self::reader(&self.dir, &mut state.readers, &name)?;
             for f in r.field_infos().iter() {
-                w.field_infos.insert(f.clone())?;
+                state.field_infos.insert(f.clone())?;
             }
         }
-        w.delete_unreferenced_files()?;
-        Ok(w)
+        Ok(())
     }
 
     #[must_use]
@@ -173,98 +212,177 @@ impl IndexWriter {
     /// Live documents, including buffered ones (buffered deletes are not yet applied).
     #[must_use]
     pub fn num_docs(&self) -> u64 {
-        self.infos
+        let Ok(state) = self.state.lock() else {
+            return 0; // poisoned writer: report the committed fallback
+        };
+        state
+            .infos
             .num_docs()
-            .saturating_add(u64::from(self.buffer.max_doc))
+            .saturating_add(u64::from(state.buffer.max_doc))
     }
 
     /// Buffers a document; may flush a segment (and merge) when the buffer is full.
+    /// Thread-safe: concurrent calls serialize on the writer's state lock.
     ///
     /// # Errors
-    /// [`Error::IllegalArgument`] for an invalid document (e.g. a field indexed inconsistently),
-    /// or I/O errors from an automatic flush.
-    pub fn add_document(&mut self, doc: &Document) -> Result<()> {
-        let analyzer = self.config.analyzer.clone();
-        self.buffer
-            .add_document(doc, &*analyzer, &mut self.field_infos)?;
-        self.changed = true;
+    /// [`Error::IllegalArgument`] for an invalid document (e.g. a field indexed
+    /// inconsistently), or I/O errors from an automatic flush.
+    pub fn add_document(&self, doc: &Document) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        {
+            let analyzer = self.config.analyzer.clone();
+            let WriterState {
+                buffer,
+                field_infos,
+                ..
+            } = &mut *state;
+            buffer.add_document(doc, &*analyzer, field_infos)?;
+        }
+        state.changed = true;
         let ram_limit = usize_from(self.config.ram_buffer_size_mb).saturating_mul(1 << 20);
-        let over_ram = self.buffer.ram_bytes_used() > ram_limit;
+        let over_ram = state.buffer.ram_bytes_used() > ram_limit;
         let over_docs = self
             .config
             .max_buffered_docs
-            .is_some_and(|n| self.buffer.max_doc >= n);
+            .is_some_and(|n| state.buffer.max_doc >= n);
         if over_ram || over_docs {
-            self.flush()?;
-            self.maybe_merge()?;
+            Self::flush_state(&mut state, &self.dir)?;
+            Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         }
         Ok(())
     }
 
     /// Deletes all documents containing `term` (including buffered ones added before this
     /// call). Applied on the next flush or commit.
-    pub fn delete_documents(&mut self, term: Term) {
-        self.pending_deletes.push((term, self.buffer.max_doc));
-        self.changed = true;
+    pub fn delete_documents(&self, term: Term) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let upto = state.buffer.max_doc;
+        state.pending_deletes.push((term, upto));
+        state.changed = true;
     }
 
     /// Atomically deletes documents containing `term` and adds `doc`.
     ///
     /// # Errors
     /// As for [`IndexWriter::add_document`].
-    pub fn update_document(&mut self, term: Term, doc: &Document) -> Result<()> {
-        crate::index::buffer::validate(doc, &mut self.field_infos.clone())?;
-        self.delete_documents(term);
-        self.add_document(doc)
+    pub fn update_document(&self, term: Term, doc: &Document) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        {
+            crate::index::buffer::validate(doc, &mut state.field_infos.clone())?;
+            let upto = state.buffer.max_doc;
+            state.pending_deletes.push((term, upto));
+            state.changed = true;
+            let analyzer = self.config.analyzer.clone();
+            let WriterState {
+                buffer,
+                field_infos,
+                ..
+            } = &mut *state;
+            buffer.add_document(doc, &*analyzer, field_infos)?;
+        }
+        let ram_limit = usize_from(self.config.ram_buffer_size_mb).saturating_mul(1 << 20);
+        let over_ram = state.buffer.ram_bytes_used() > ram_limit;
+        let over_docs = self
+            .config
+            .max_buffered_docs
+            .is_some_and(|n| state.buffer.max_doc >= n);
+        if over_ram || over_docs {
+            Self::flush_state(&mut state, &self.dir)?;
+            Self::maybe_merge(&self.config, &mut state, &self.dir)?;
+        }
+        Ok(())
     }
 
     /// Deletes every document (on the next commit).
-    pub fn delete_all(&mut self) {
-        self.buffer = DocumentsBuffer::new();
-        self.pending_deletes.clear();
-        self.infos.segments.clear();
-        self.readers.clear();
-        self.live.clear();
-        self.dirty_live.clear();
-        self.changed = true;
+    pub fn delete_all(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.buffer = DocumentsBuffer::new();
+        state.pending_deletes.clear();
+        state.infos.segments.clear();
+        state.readers.clear();
+        state.live.clear();
+        state.dirty_live.clear();
+        state.changed = true;
     }
 
-    fn reader(&mut self, name: &str) -> Result<Arc<SegmentReader>> {
-        if let Some(r) = self.readers.get(name) {
+    /// A non-commit reader over the writer's current state, INCLUDING flushed-but-
+    /// uncommitted segments (Lucene's near-real-time `DirectoryReader`). Reuses open
+    /// segment readers, so repeat calls are cheap; `reopen` the result to pick up later
+    /// flushes.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if a flushed segment cannot be opened.
+    pub fn get_reader(&self) -> Result<crate::index::reader::DirectoryReader> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        let reuse: Vec<Arc<SegmentReader>> = state.readers.values().cloned().collect();
+        crate::index::reader::DirectoryReader::from_infos(self.dir.clone(), &state.infos, &reuse)
+    }
+
+    fn reader(
+        dir: &Path,
+        readers: &mut HashMap<String, Arc<SegmentReader>>,
+        name: &str,
+    ) -> Result<Arc<SegmentReader>> {
+        if let Some(r) = readers.get(name) {
             return Ok(r.clone());
         }
-        #[allow(clippy::arc_with_non_send_sync)]
-        let r = Arc::new(SegmentReader::open(&self.dir, name, 0)?);
-        self.readers.insert(name.to_string(), r.clone());
+        let r = Arc::new(SegmentReader::open(dir, name, 0)?);
+        readers.insert(name.to_string(), r.clone());
         Ok(r)
     }
 
-    fn live_docs_mut(&mut self, seg: &SegmentCommitInfo) -> Result<&mut LiveDocs> {
-        let live = match self.live.entry(seg.name.clone()) {
+    fn live_docs_mut<'a>(
+        dir: &Path,
+        live: &'a mut HashMap<String, LiveDocs>,
+        seg: &SegmentCommitInfo,
+    ) -> Result<&'a mut LiveDocs> {
+        let live_doc = match live.entry(seg.name.clone()) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(if seg.del_gen > 0 {
                 let file = live_docs_file(&seg.name, seg.del_gen);
-                LiveDocs::decode(&fs::read(self.dir.join(&file))?, seg.max_doc, &file)?
+                LiveDocs::decode(&fs::read(dir.join(&file))?, seg.max_doc, &file)?
             } else {
                 LiveDocs::all_live(seg.max_doc)
             }),
         };
-        Ok(live)
+        Ok(live_doc)
     }
 
-    /// Writes buffered documents as a new segment and applies buffered deletes. The result is
-    /// not visible to readers until `commit`.
+    /// Writes buffered documents as a new segment and applies buffered deletes. The result
+    /// is not visible to other processes until `commit`; see [`IndexWriter::get_reader`]
+    /// for in-process near-real-time visibility.
     ///
     /// # Errors
     /// I/O errors while writing segment files.
-    pub fn flush(&mut self) -> Result<()> {
-        let new_segment = if self.buffer.is_empty() {
+    pub fn flush(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, &self.dir)
+    }
+
+    fn flush_state(state: &mut WriterState, dir: &Path) -> Result<()> {
+        let new_segment = if state.buffer.is_empty() {
             None
         } else {
-            let name = self.infos.new_segment_name();
-            let buffer = std::mem::replace(&mut self.buffer, DocumentsBuffer::new());
-            let info = buffer.flush(&self.dir, name.clone(), &self.field_infos)?;
-            self.infos.segments.push(SegmentCommitInfo {
+            let name = state.infos.new_segment_name();
+            let buffer = std::mem::replace(&mut state.buffer, DocumentsBuffer::new());
+            let info = buffer.flush(dir, name.clone(), &state.field_infos)?;
+            state.infos.segments.push(SegmentCommitInfo {
                 name: name.clone(),
                 max_doc: info.max_doc,
                 del_gen: 0,
@@ -272,8 +390,8 @@ impl IndexWriter {
             });
             Some(name)
         };
-        let deletes = std::mem::take(&mut self.pending_deletes);
-        let segments = self.infos.segments.clone();
+        let deletes = std::mem::take(&mut state.pending_deletes);
+        let segments = state.infos.segments.clone();
         for (term, upto) in &deletes {
             for seg in &segments {
                 // Deletes apply to docs added before them: all docs of older segments, the
@@ -283,7 +401,7 @@ impl IndexWriter {
                 } else {
                     u32::MAX
                 };
-                let reader = self.reader(&seg.name)?;
+                let reader = Self::reader(dir, &mut state.readers, &seg.name)?;
                 let Some((field, meta)) = reader.term_meta(&term.field, &term.bytes) else {
                     continue;
                 };
@@ -295,33 +413,33 @@ impl IndexWriter {
                     }
                     docs.push(d);
                 }
-                let live = self.live_docs_mut(seg)?;
+                let live = Self::live_docs_mut(dir, &mut state.live, seg)?;
                 let changed = docs.into_iter().fold(false, |acc, d| live.delete(d) | acc);
                 if changed {
-                    self.dirty_live.insert(seg.name.clone());
+                    state.dirty_live.insert(seg.name.clone());
                 }
             }
         }
-        self.write_live_docs()
+        Self::write_live_docs(state, dir)
     }
 
-    fn write_live_docs(&mut self) -> Result<()> {
-        let dirty: Vec<String> = self.dirty_live.drain().collect();
+    fn write_live_docs(state: &mut WriterState, dir: &Path) -> Result<()> {
+        let dirty: Vec<String> = state.dirty_live.drain().collect();
         for name in dirty {
-            let Some(live) = self.live.get(&name).cloned() else {
+            let Some(live) = state.live.get(&name).cloned() else {
                 continue;
             };
             let del_count = live.max_doc().saturating_sub(live.num_live());
             if del_count == live.max_doc() {
-                self.infos.segments.retain(|s| s.name != name); // fully deleted segment
-                self.live.remove(&name);
-                self.readers.remove(&name);
+                state.infos.segments.retain(|s| s.name != name); // fully deleted segment
+                state.live.remove(&name);
+                state.readers.remove(&name);
                 continue;
             }
-            let del_gen = self.infos.new_del_gen();
-            let path = self.dir.join(live_docs_file(&name, del_gen));
+            let del_gen = state.infos.new_del_gen();
+            let path = dir.join(live_docs_file(&name, del_gen));
             write_synced(&path, &live.encode())?;
-            if let Some(s) = self.infos.segments.iter_mut().find(|s| s.name == name) {
+            if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
                 s.del_gen = del_gen;
                 s.del_count = del_count;
             }
@@ -329,8 +447,13 @@ impl IndexWriter {
         Ok(())
     }
 
-    fn merge_range(&mut self, range: Range<usize>) -> Result<()> {
-        let segs: Vec<SegmentCommitInfo> = self
+    fn merge_range(
+        config: &IndexWriterConfig,
+        state: &mut WriterState,
+        dir: &Path,
+        range: Range<usize>,
+    ) -> Result<()> {
+        let segs: Vec<SegmentCommitInfo> = state
             .infos
             .segments
             .get(range.clone())
@@ -338,42 +461,44 @@ impl IndexWriter {
             .to_vec();
         let readers: Vec<SegmentReader> = segs
             .iter()
-            .map(|s| SegmentReader::open(&self.dir, &s.name, s.del_gen))
+            .map(|s| SegmentReader::open(dir, &s.name, s.del_gen))
             .collect::<Result<_>>()?;
-        let name = self.infos.new_segment_name();
+        let name = state.infos.new_segment_name();
         let refs: Vec<&SegmentReader> = readers.iter().collect();
-        let merged = merge_segments(&self.dir, &refs, name.clone(), &self.field_infos)?;
+        let merged = merge_segments(dir, &refs, name.clone(), &state.field_infos)?;
         let replacement = merged.map(|info| SegmentCommitInfo {
             name,
             max_doc: info.max_doc,
             del_gen: 0,
             del_count: 0,
         });
-        self.infos.segments.splice(range, replacement);
+        state.infos.segments.splice(range, replacement);
         for s in &segs {
-            self.readers.remove(&s.name);
-            self.live.remove(&s.name);
+            state.readers.remove(&s.name);
+            state.live.remove(&s.name);
         }
-        self.changed = true;
+        state.changed = true;
+        let _ = config;
         Ok(())
     }
 
-    fn live_sizes(&self) -> Vec<u32> {
-        self.infos
+    fn live_sizes(state: &WriterState) -> Vec<u32> {
+        state
+            .infos
             .segments
             .iter()
             .map(|s| s.max_doc.saturating_sub(s.del_count))
             .collect()
     }
 
-    fn maybe_merge(&mut self) -> Result<()> {
+    fn maybe_merge(config: &IndexWriterConfig, state: &mut WriterState, dir: &Path) -> Result<()> {
         loop {
-            let merges = self.config.merge_policy.find_merges(&self.live_sizes());
+            let merges = config.merge_policy.find_merges(&Self::live_sizes(state));
             if merges.is_empty() {
                 return Ok(());
             }
             for r in merges.into_iter().rev() {
-                self.merge_range(r)?;
+                Self::merge_range(config, state, dir, r)?;
             }
         }
     }
@@ -383,22 +508,32 @@ impl IndexWriter {
     ///
     /// # Errors
     /// [`Error::IllegalArgument`] if `max_segments` is 0, or I/O errors.
-    pub fn force_merge(&mut self, max_segments: usize) -> Result<()> {
+    pub fn force_merge(&self, max_segments: usize) -> Result<()> {
         if max_segments == 0 {
             return Err(Error::IllegalArgument(
                 "max_segments must be at least 1".into(),
             ));
         }
-        self.flush()?;
-        let n = self.infos.segments.len();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, &self.dir)?;
+        let n = state.infos.segments.len();
         if max_segments == 1 {
-            if n > 1 || self.infos.segments.first().is_some_and(|s| s.del_count > 0) {
-                self.merge_range(0..n)?;
+            if n > 1
+                || state
+                    .infos
+                    .segments
+                    .first()
+                    .is_some_and(|s| s.del_count > 0)
+            {
+                Self::merge_range(&self.config, &mut state, &self.dir, 0..n)?;
             }
             return Ok(());
         }
-        while self.infos.segments.len() > max_segments {
-            let sizes = self.live_sizes();
+        while state.infos.segments.len() > max_segments {
+            let sizes = Self::live_sizes(&state);
             // merge the adjacent pair with the fewest live docs
             let best = sizes
                 .windows(2)
@@ -406,7 +541,7 @@ impl IndexWriter {
                 .min_by_key(|(_, w)| w.iter().map(|&s| u64::from(s)).sum::<u64>())
                 .map(|(i, _)| i);
             let Some(i) = best else { break };
-            self.merge_range(i..i.saturating_add(2))?;
+            Self::merge_range(&self.config, &mut state, &self.dir, i..i.saturating_add(2))?;
         }
         Ok(())
     }
@@ -415,51 +550,55 @@ impl IndexWriter {
     ///
     /// # Errors
     /// I/O errors; on error the previous commit stays intact.
-    pub fn commit(&mut self) -> Result<()> {
-        self.flush()?;
-        self.maybe_merge()?;
-        if !self.changed {
+    pub fn commit(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::flush_state(&mut state, &self.dir)?;
+        Self::maybe_merge(&self.config, &mut state, &self.dir)?;
+        if !state.changed {
             return Ok(());
         }
-        self.infos.generation = self.infos.generation.saturating_add(1);
-        self.infos.write(&self.dir)?;
-        self.changed = false;
-        self.delete_unreferenced_files()
+        state.infos.generation = state.infos.generation.saturating_add(1);
+        state.infos.write(&self.dir)?;
+        state.changed = false;
+        Self::delete_unreferenced_files(&state, &self.dir)
     }
 
-    /// Commits and releases the write lock.
+    /// Commits. The write lock releases when the writer (and every `Arc` to it) drops.
     ///
     /// # Errors
     /// As for [`IndexWriter::commit`].
-    pub fn close(mut self) -> Result<()> {
+    pub fn close(&self) -> Result<()> {
         self.commit()
     }
 
     /// Deletes index files that neither the newest commit nor pending state reference.
-    fn delete_unreferenced_files(&self) -> Result<()> {
+    fn delete_unreferenced_files(state: &WriterState, dir: &Path) -> Result<()> {
         let mut keep: HashSet<String> = HashSet::new();
         keep.insert(WRITE_LOCK.to_string());
-        if let Some(g) = SegmentInfos::latest_generation(&self.dir)? {
+        if let Some(g) = SegmentInfos::latest_generation(dir)? {
             keep.insert(crate::index::commit::segments_file(g));
-            if g != self.infos.generation {
+            if g != state.infos.generation {
                 // keep what the newest on-disk commit references
-                for s in SegmentInfos::read(&self.dir, g)?.segments {
+                for s in SegmentInfos::read(dir, g)?.segments {
                     keep_segment(&mut keep, &s);
                 }
             }
         }
-        for s in &self.infos.segments {
+        for s in &state.infos.segments {
             keep_segment(&mut keep, s);
         }
-        for e in fs::read_dir(&self.dir)? {
+        for e in fs::read_dir(dir)? {
             let name = e?.file_name().to_string_lossy().into_owned();
             let ours =
                 name.starts_with('_') || name.starts_with(PREFIX) || name.starts_with("pending_");
             if ours && !keep.contains(&name) {
-                let _ = fs::remove_file(self.dir.join(&name)); // may fail on Windows if open
+                let _ = fs::remove_file(dir.join(&name)); // may fail on Windows if open
             }
         }
-        sync_dir(&self.dir);
+        sync_dir(dir);
         Ok(())
     }
 }

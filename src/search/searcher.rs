@@ -99,12 +99,28 @@ pub(super) enum Weight {
 
 pub struct IndexSearcher {
     reader: DirectoryReader,
+    /// Segments searched in parallel across this many scoped threads (0/1 = sequential;
+    /// Lucene's `IndexSearcher` with an executor).
+    concurrency: usize,
 }
 
 impl IndexSearcher {
     #[must_use]
     pub const fn new(reader: DirectoryReader) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            concurrency: 1,
+        }
+    }
+
+    /// Concurrent segment search over up to `threads` scoped threads (Lucene's
+    /// `setExecutor`). Threads only engage when there are at least `threads` segments.
+    #[must_use]
+    pub fn with_concurrency(reader: DirectoryReader, threads: usize) -> Self {
+        Self {
+            reader,
+            concurrency: threads.max(1),
+        }
     }
 
     #[must_use]
@@ -250,10 +266,60 @@ impl IndexSearcher {
         self.validate_query(query)?;
         let n = n.max(1);
         let weight = self.create_weight(&query.rewrite(), 1.0);
+        let mut parts: Vec<TopScoreDocCollector> = Vec::new();
+        if self.concurrency > 1 && self.reader.segments().len() >= self.concurrency {
+            // concurrent segment search: each scoped thread collects the top n of its
+            // segment partition; the union's top n is the global top n
+            let segs = self.reader.segments();
+            let bases = self.reader.doc_bases();
+            let threads = self.concurrency.min(segs.len());
+            let mut results: Vec<Result<TopScoreDocCollector>> = Vec::with_capacity(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let weight = &weight;
+                        let chunk_len = segs.len().div_ceil(threads);
+                        let lo = t.saturating_mul(chunk_len);
+                        let hi = lo.saturating_add(chunk_len);
+                        scope.spawn(move || {
+                            let mut c = TopScoreDocCollector::new(n, TOTAL_HITS_THRESHOLD);
+                            for (seg, &base) in segs
+                                .get(lo..hi.min(segs.len()))
+                                .unwrap_or(&[])
+                                .iter()
+                                .zip(bases.get(lo..).unwrap_or(&[]))
+                            {
+                                c.begin_leaf(base);
+                                score_segment(weight, seg, &mut c)?;
+                            }
+                            Ok(c)
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => results.push(r),
+                        Err(_) => results.push(Err(Error::Corrupt(
+                            "concurrent search thread panicked".into(),
+                        ))),
+                    }
+                }
+            });
+            for r in results {
+                parts.push(r?);
+            }
+        } else {
+            let mut c = TopScoreDocCollector::new(n, TOTAL_HITS_THRESHOLD);
+            for (seg, &base) in self.reader.segments().iter().zip(self.reader.doc_bases()) {
+                c.begin_leaf(base);
+                score_segment(&weight, seg, &mut c)?;
+            }
+            parts.push(c);
+        }
+        // merge partitions: total hits sum, lower bounds OR, top n of the union
         let mut c = TopScoreDocCollector::new(n, TOTAL_HITS_THRESHOLD);
-        for (seg, &base) in self.reader.segments().iter().zip(self.reader.doc_bases()) {
-            c.begin_leaf(base);
-            score_segment(&weight, seg, &mut c)?;
+        for p in parts {
+            c.merge_partition(p);
         }
         Ok(TopDocs {
             total_hits: TotalHits {

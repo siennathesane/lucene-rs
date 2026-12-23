@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     let ft = FieldType::TEXT
         .with_index_options(lucene_rs::IndexOptions::DocsAndFreqsAndPositionsAndOffsets);
-    let mut w = IndexWriter::open(
+    let w = IndexWriter::open(
         &dir,
         IndexWriterConfig::new(WhitespaceAnalyzer)
             .ram_buffer_size_mb(16)

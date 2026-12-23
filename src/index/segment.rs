@@ -246,16 +246,15 @@ enum DvStore {
 
 /// An open, immutable segment plus its current deletions.
 ///
-/// The stored-fields chunk cache is a `RefCell`, so a reader is not `Sync` yet; M6's
-/// concurrent search swaps it for shared immutable chunks.
-#[allow(clippy::arc_with_non_send_sync)]
+/// `Send + Sync`: shared between concurrent search threads; the stored-fields chunk cache
+/// is mutex-guarded (contention is negligible — document fetches happen after scoring).
 pub struct SegmentReader {
     dvm: Option<Mmap>,
     dv: DvStore,
     pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
     vec: Option<(Mmap, BTreeMap<u32, crate::index::vector::VectorField>)>,
     stored_index: crate::index::stored::StoredIndex,
-    stored_cache: std::cell::RefCell<(u32, Vec<u8>)>,
+    stored_cache: std::sync::Mutex<(u32, Vec<u8>)>,
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -359,7 +358,7 @@ impl SegmentReader {
             pts,
             vec,
             stored_index,
-            stored_cache: std::cell::RefCell::new((u32::MAX, Vec::new())),
+            stored_cache: std::sync::Mutex::new((u32::MAX, Vec::new())),
             numeric,
             info,
             del_gen,
