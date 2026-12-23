@@ -281,6 +281,7 @@ public class FormatReader {
       int nFields = c.vint();
       int bodyFieldNumber = -1;
       int bodyOpts = -1;
+      boolean bodyHasNorms = false;
       long termsIndexFp = -1;
       for (int f = 0; f < nFields; f++) {
         String fname = c.string();
@@ -300,13 +301,12 @@ public class FormatReader {
           c.vlong(); // sum doc freq
           c.vlong(); // num terms
           long indexFp = c.vlong();
-          c.vlong(); // norms offset + 1
+          long normsOff1 = c.vlong(); // norms offset + 1, 0 = field has no norms
           if (fname.equals("body")) {
             bodyFieldNumber = fnum;
             bodyOpts = opts;
-            if (opts >= 3) {
-              termsIndexFp = indexFp;
-            }
+            bodyHasNorms = normsOff1 != 0;
+            termsIndexFp = indexFp; // every indexed field has a terms index, any options tier
           }
         }
       }
@@ -435,16 +435,20 @@ public class FormatReader {
           if (b == 0 && t < 3) {
           }
           int docFreq = tb.vint();
-          long ttfDelta = tb.vlong();
-          long totalTermFreq = ttfDelta + docFreq;
+          long totalTermFreq = docFreq;
+          if (bodyOpts >= 2) { // fields with freqs carry total_term_freq - doc_freq
+            totalTermFreq += tb.vlong();
+          }
           if (docFreq == 1) {
             tb.vint(); // singleton doc id
           } else {
             tb.vlong(); // doc start fp
           }
-          tb.vlong(); // pos start fp
-          if (totalTermFreq > 256) { // this project's BLOCK_SIZE (Lucene uses 128)
-            tb.vlong(); // last pos block offset
+          if (bodyOpts >= 3) { // positions tier only
+            tb.vlong(); // pos start fp
+            if (totalTermFreq > 256) { // this project's BLOCK_SIZE (Lucene uses 128)
+              tb.vlong(); // last pos block offset
+            }
           }
           termCount++;
         }
@@ -452,9 +456,12 @@ public class FormatReader {
       System.out.printf("%s.tim: blocks=%d terms≈%d%n", name, entries, termCount);
 
       // ---- .nrm ----
+      // body may omit norms (--omit-norms): the file is then header+footer only
       byte[] nrm = Files.readAllBytes(Paths.get(idx, name + ".nrm"));
       checkHeader(nrm, "LuceneRsNorms", 1, name + ".nrm");
-      if (nrm.length < 4 + 1 + 4 + maxDoc + 16) throw new IOException(".nrm too small");
+      if (bodyHasNorms && nrm.length < 4 + 1 + 4 + maxDoc + 16) {
+        throw new IOException(".nrm too small");
+      }
 
       // ---- .pts ----
       byte[] pts = Files.readAllBytes(Paths.get(idx, name + ".pts"));

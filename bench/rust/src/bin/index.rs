@@ -28,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let doc_values = args.iter().any(|a| a == "--doc-values");
     let points = args.iter().any(|a| a == "--points");
     let stored_body = args.iter().any(|a| a == "--stored-body");
+    let docs_only = args.iter().any(|a| a == "--docs-only");
+    let omit_norms = args.iter().any(|a| a == "--omit-norms");
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -38,8 +40,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         IndexOptions::DocsAndFreqs
     };
+    let options = if docs_only {
+        IndexOptions::Docs
+    } else {
+        options
+    };
     let field_type = FieldType::TEXT
         .with_index_options(options)
+        .with_omit_norms(omit_norms)
         .stored(stored_body);
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(4096)

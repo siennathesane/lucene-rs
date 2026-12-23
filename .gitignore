@@ -11,3 +11,4 @@ __pycache__/
 
 bench/jars105/
 bench/java/classes105/
+bench/java/*.class

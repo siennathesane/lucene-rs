@@ -106,7 +106,7 @@ two-level skip data:
   start-offset deltas then end-offset deltas (`end − start`) when the field is indexed
   with offsets — same blocking (PFOR/vInt) as positions. v1/v2 files carry no offsets.
 - Per term (`.tim` entry, below): `doc_start_fp` (`.doc`), `pos_start_fp` (`.pos`),
-  `last_pos_block_offset` (−1 when the term has ≤128 positions or no positions), and
+  `last_pos_block_offset` (−1 when the term has ≤256 positions or no positions), and
   `singleton_doc_id` for `doc_freq == 1` (with `doc_start_fp = 0`).
 
 ## `{name}.tim` (codec `LuceneRsTerms`, version 1)
@@ -122,8 +122,6 @@ per field (concatenated; the field stats carry each field's index offset):
       [vlong total_term_freq − doc_freq]         -- when the field has freqs
       [vint  singleton doc id]                   -- when doc_freq == 1
       | [vlong doc_start_fp]                     -- otherwise
-      [vlong pos_start_fp                        -- when the field has positions
-       [vlong last_pos_block_offset]]            -- when total_term_freq > 128
       [vlong pos_start_fp                        -- when the field has positions
        [vlong last_pos_block_offset]]            -- when total_term_freq > 256
   after all blocks:
@@ -241,4 +239,9 @@ order. Nothing hashed, nothing time-based. The byte-equality round-trip gates
 ## Reference codecs
 
 - Rust: `src/codec/`, `src/index/*.rs` (`encode`/`parse` per file).
-- Java: `bench/java/FormatReader.java` reads every format for round-trip verification.
+- Java: `bench/java/FormatReader.java` reads every format for round-trip verification;
+  `bench/java/FormatWriter.java` writes a docs-only segment byte-identical to the Rust
+  writer for the same corpus and options.
+- Gates: `bench/scripts/tests/test_byte_parity.py` byte-compares the two writers'
+  outputs, runs FormatReader over the Rust index, and `bench/rust/src/bin/fmtgate.rs`
+  over the Java index — both directions, on every change to any encoder.
