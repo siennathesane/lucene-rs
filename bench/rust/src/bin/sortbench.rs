@@ -28,21 +28,62 @@ struct SortQuery {
 
 const fn queries() -> [SortQuery; 6] {
     [
-        SortQuery { name: "ALL_N_ASC", filter: None, field: "n", order: SortOrder::Asc, selector: Selector::Min },
-        SortQuery { name: "ALL_N_DESC", filter: None, field: "n", order: SortOrder::Desc, selector: Selector::Max },
-        SortQuery { name: "ALL_TAG_ASC", filter: None, field: "tag", order: SortOrder::Asc, selector: Selector::Min },
-        SortQuery { name: "ALL_TAG_DESC", filter: None, field: "tag", order: SortOrder::Desc, selector: Selector::Max },
-        SortQuery { name: "TERM_N_ASC", filter: Some("the"), field: "n", order: SortOrder::Asc, selector: Selector::Min },
-        SortQuery { name: "TERM_TAG_DESC", filter: Some("the"), field: "tag", order: SortOrder::Desc, selector: Selector::Max },
+        SortQuery {
+            name: "ALL_N_ASC",
+            filter: None,
+            field: "n",
+            order: SortOrder::Asc,
+            selector: Selector::Min,
+        },
+        SortQuery {
+            name: "ALL_N_DESC",
+            filter: None,
+            field: "n",
+            order: SortOrder::Desc,
+            selector: Selector::Max,
+        },
+        SortQuery {
+            name: "ALL_TAG_ASC",
+            filter: None,
+            field: "tag",
+            order: SortOrder::Asc,
+            selector: Selector::Min,
+        },
+        SortQuery {
+            name: "ALL_TAG_DESC",
+            filter: None,
+            field: "tag",
+            order: SortOrder::Desc,
+            selector: Selector::Max,
+        },
+        SortQuery {
+            name: "TERM_N_ASC",
+            filter: Some("the"),
+            field: "n",
+            order: SortOrder::Asc,
+            selector: Selector::Min,
+        },
+        SortQuery {
+            name: "TERM_TAG_DESC",
+            filter: Some("the"),
+            field: "tag",
+            order: SortOrder::Desc,
+            selector: Selector::Max,
+        },
     ]
 }
 
 fn sort_of(q: &SortQuery) -> Sort {
-    Sort::Fields(vec![SortField::new(q.field, q.order, MissingValue::Last).selector(q.selector)])
+    Sort::Fields(vec![
+        SortField::new(q.field, q.order, MissingValue::Last).selector(q.selector),
+    ])
 }
 
 fn query_of(q: &SortQuery) -> Query {
-    q.filter.map_or_else(|| Query::MatchAll, |term| Query::term(lucene_rs_bench::FIELD, term))
+    q.filter.map_or_else(
+        || Query::MatchAll,
+        |term| Query::term(lucene_rs_bench::FIELD, term),
+    )
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

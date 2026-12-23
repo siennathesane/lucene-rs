@@ -8,6 +8,7 @@ pub mod doc_values;
 pub mod field_infos;
 pub mod live_docs;
 pub mod merge;
+pub(crate) mod points;
 pub mod reader;
 pub mod segment;
 mod segment_writer;

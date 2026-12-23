@@ -26,7 +26,8 @@ pub const POS_CODEC: &str = "LuceneRsPostingsPos";
 pub const TIM_CODEC: &str = "LuceneRsTerms";
 pub const NRM_CODEC: &str = "LuceneRsNorms";
 pub const VERSION: u32 = 1;
-pub(crate) const EXTENSIONS: &[&str] = &["si", "doc", "pos", "tim", "nrm", "fdt", "fdx", "dvm"];
+pub(crate) const EXTENSIONS: &[&str] =
+    &["si", "doc", "pos", "tim", "nrm", "fdt", "fdx", "dvm", "pts"];
 
 /// Index-wide statistics of one field in one segment (inputs to BM25).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +91,9 @@ impl SegmentInfo {
             if self.format_version >= 2 {
                 out.write_byte(f.doc_values.map_or(0, DocValuesType::to_byte));
             }
+            if self.format_version >= 4 {
+                out.write_byte(f.point_kind.map_or(0, DocValuesType::to_byte));
+            }
             if let Some(s) = self.field_stats(f.number) {
                 out.write_byte(1);
                 out.write_vlong(s.doc_count);
@@ -108,11 +112,14 @@ impl SegmentInfo {
 
     fn decode(data: &[u8], file: &str) -> Result<Self> {
         verify_checksum(data, file)?;
-        let (start, format_version) = match check_header(data, SI_CODEC, 3, file) {
-            Ok(start) => (start, 3),
-            Err(_) => match check_header(data, SI_CODEC, 2, file) {
-                Ok(start) => (start, 2),
-                Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+        let (start, format_version) = match check_header(data, SI_CODEC, 4, file) {
+            Ok(start) => (start, 4),
+            Err(_) => match check_header(data, SI_CODEC, 3, file) {
+                Ok(start) => (start, 3),
+                Err(_) => match check_header(data, SI_CODEC, 2, file) {
+                    Ok(start) => (start, 2),
+                    Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+                },
             },
         };
         let mut i = In::new(data, start);
@@ -143,12 +150,24 @@ impl SegmentInfo {
             } else {
                 None
             };
+            let point_kind = if format_version >= 4 {
+                match i.read_byte() {
+                    0 => None,
+                    b => Some(
+                        DocValuesType::from_byte(b)
+                            .ok_or_else(|| corrupt("invalid point metadata"))?,
+                    ),
+                }
+            } else {
+                None
+            };
             info.fields.insert(FieldInfo {
                 doc_values,
                 name,
                 number,
                 index_options,
                 has_norms,
+                point_kind,
             })?;
             if i.read_byte() == 1 {
                 let stats = FieldStats {
@@ -179,6 +198,15 @@ fn map(dir: &Path, file: &str) -> Result<Mmap> {
     Ok(unsafe { Mmap::map(&f)? })
 }
 
+/// [`map`] for files that may be absent (added in newer format versions).
+fn map_opt(dir: &Path, file: &str) -> Result<Option<Mmap>> {
+    if dir.join(file).exists() {
+        map(dir, file).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Doc values of one segment, in the layout of its format version.
 enum DvStore {
     /// v1/v2: columns decoded to RAM at open (at most one value per document).
@@ -191,6 +219,7 @@ enum DvStore {
 pub struct SegmentReader {
     dvm: Option<Mmap>,
     dv: DvStore,
+    pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -223,15 +252,20 @@ impl SegmentReader {
         } else {
             None
         };
+        let pts = match map_opt(dir, &format!("{name}.pts"))? {
+            Some(data) => {
+                let parsed = crate::index::points::parse(&data, &info.fields)?;
+                Some((data, parsed.fields))
+            }
+            None => None,
+        };
         let dv = match dvm.as_ref() {
-            Some(data) if info.format_version >= 3 => DvStore::Mmap(
-                doc_values::parse_columns(data, info.max_doc, &info.fields)?.columns,
-            ),
-            Some(data) => DvStore::Ram(doc_values::decode_legacy(
-                data,
-                info.max_doc,
-                &info.fields,
-            )?),
+            Some(data) if info.format_version >= 3 => {
+                DvStore::Mmap(doc_values::parse_columns(data, info.max_doc, &info.fields)?.columns)
+            }
+            Some(data) => {
+                DvStore::Ram(doc_values::decode_legacy(data, info.max_doc, &info.fields)?)
+            }
             None => DvStore::Ram(Columns::new()),
         };
         let numeric = Self::numeric_indexes(&dv, dvm.as_deref(), &info);
@@ -273,6 +307,7 @@ impl SegmentReader {
         Ok(Self {
             dvm,
             dv,
+            pts,
             numeric,
             info,
             del_gen,
@@ -363,6 +398,47 @@ impl SegmentReader {
         numeric
     }
 
+    /// Document IDs with a point of `field` inside the bounds (sortable bits), from the
+    /// `.pts` file; `None` when the segment carries no points for the field.
+    pub(crate) fn points_range_docs(
+        &self,
+        field: &str,
+        lower: &std::ops::Bound<SortValue>,
+        upper: &std::ops::Bound<SortValue>,
+    ) -> Option<Vec<u32>> {
+        let (data, layouts) = self.pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        let view = crate::index::points::PointsView::new(layout, data);
+        let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
+            match b {
+                std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
+                std::ops::Bound::Included(SortValue::I64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Excluded(SortValue::I64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                std::ops::Bound::Excluded(SortValue::F64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                _ => None,
+            }
+        };
+        let lower = bound_u64(lower)?;
+        let upper = bound_u64(upper)?;
+        Some(view.range_docs(&lower, &upper))
+    }
+
+    /// Per-document point values of `field` (ascending), for merges.
+    pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
+        let (data, layouts) = self.pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        Some(crate::index::points::PointsView::new(layout, data).rows(self.info.max_doc))
+    }
+
     /// Key access over a field's column, in either storage generation.
     pub(crate) fn column_keys(&self, field: &str) -> Option<ColumnKeys<'_>> {
         let number = self.info.fields.get(field)?.number;
@@ -406,11 +482,7 @@ impl SegmentReader {
                 .get(&number)
                 .map(|column| {
                     (0..self.info.max_doc)
-                        .filter(|&d| {
-                            column
-                                .get(usize_from(d))
-                                .is_some_and(|v| !v.is_empty())
-                        })
+                        .filter(|&d| column.get(usize_from(d)).is_some_and(|v| !v.is_empty()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -501,6 +573,9 @@ impl SegmentReader {
     pub fn check_integrity(&self) -> Result<()> {
         if let Some(data) = &self.dvm {
             verify_checksum(data, &format!("{}.dvm", self.info.name))?;
+        }
+        if let Some((data, _)) = &self.pts {
+            verify_checksum(data, &format!("{}.pts", self.info.name))?;
         }
         for (data, ext) in [
             (&self.doc, "doc"),

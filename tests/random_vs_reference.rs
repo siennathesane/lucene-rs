@@ -54,10 +54,31 @@ struct RefDoc {
     dv_kw: Vec<String>,
     /// Single optional binary doc value.
     dv_bin: Option<Vec<u8>>,
+    /// Indexed numeric points (no doc values), multi-valued.
+    pt: Vec<i64>,
 }
 
 fn field_tokens<'a>(d: &'a RefDoc, field: &str) -> &'a [String] {
     if field == "body" { &d.body } else { &d.tags }
+}
+
+/// Whether point value `v` falls inside a query range.
+const fn point_in_range(
+    v: i64,
+    lower: &std::ops::Bound<i64>,
+    upper: &std::ops::Bound<i64>,
+) -> bool {
+    let lo_ok = match lower {
+        std::ops::Bound::Included(lo) => v >= *lo,
+        std::ops::Bound::Excluded(lo) => v > *lo,
+        std::ops::Bound::Unbounded => true,
+    };
+    let hi_ok = match upper {
+        std::ops::Bound::Included(hi) => v <= *hi,
+        std::ops::Bound::Excluded(hi) => v < *hi,
+        std::ops::Bound::Unbounded => true,
+    };
+    lo_ok && hi_ok
 }
 
 /// The sort key the engine should read for `field` under `selector`.
@@ -128,9 +149,22 @@ impl Reference {
     /// Score of one query on one doc, `None` if it does not match.
     fn score(&self, q: &Query, d: &RefDoc, boost: f32) -> Option<f64> {
         match q {
-            // This reference corpus contains text fields plus doc-value columns; range
-            // queries are exercised in numeric_search.rs against typed values.
-            Query::I64Range { .. } | Query::F64Range { .. } | Query::MatchNone => None,
+            // This reference corpus contains text fields plus doc-value columns and
+            // point fields; F64 ranges are exercised in numeric_search.rs.
+            Query::F64Range { .. } | Query::MatchNone => None,
+            Query::I64Range {
+                field,
+                lower,
+                upper,
+            } => {
+                if field != "p" {
+                    return None;
+                }
+                d.pt.iter()
+                    .copied()
+                    .any(|v| point_in_range(v, lower, upper))
+                    .then(|| f64::from(boost))
+            }
             Query::FieldExists { field } => {
                 let has = match field.as_str() {
                     "n" => !d.dv_n.is_empty(),
@@ -194,7 +228,12 @@ impl Reference {
 
     /// Boolean combination: required clauses must match, should clauses sum, must-not
     /// clauses veto.
-    fn boolean_score(&self, b: &lucene_rs::search::BooleanQuery, d: &RefDoc, boost: f32) -> Option<f64> {
+    fn boolean_score(
+        &self,
+        b: &lucene_rs::search::BooleanQuery,
+        d: &RefDoc,
+        boost: f32,
+    ) -> Option<f64> {
         let mut score = 0f64;
         let mut should_matches = 0;
         let mut has_required = false;
@@ -247,7 +286,7 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
             Query::term("body", rng.word())
         }
     };
-    match rng.below(if depth > 1 { 7 } else { 10 }) {
+    match rng.below(if depth > 1 { 8 } else { 11 }) {
         0 | 1 => term(rng),
         2 => {
             let n = 2 + rng.below(3);
@@ -270,6 +309,21 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
         }
         5 => term(rng).boost(0.5 + rng.below(4) as f32),
         6 => Query::field_exists(["n", "kw", "bin"][rng.below(3)]),
+        7 => {
+            let lo = i64::try_from(rng.below(201)).unwrap() - 100;
+            let hi = lo + i64::try_from(rng.below(50)).unwrap();
+            let (lower, upper) = match rng.below(4) {
+                0 => (std::ops::Bound::Included(lo), std::ops::Bound::Included(hi)),
+                1 => (std::ops::Bound::Included(lo), std::ops::Bound::Excluded(hi)),
+                2 => (std::ops::Bound::Excluded(lo), std::ops::Bound::Included(hi)),
+                _ => (std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi)),
+            };
+            Query::I64Range {
+                field: "p".into(),
+                lower,
+                upper,
+            }
+        }
         _ => {
             let mut b = BooleanQuery::new();
             for _ in 0..=rng.below(4) {
@@ -321,6 +375,9 @@ fn build_index(dir: &std::path::Path, docs: &[RefDoc], rng: &mut Rng) {
         }
         if let Some(b) = &d.dv_bin {
             doc.add(Field::sorted_binary("bin", b.clone(), Store::No));
+        }
+        for p in &d.pt {
+            doc.add(Field::point_i64("p", *p));
         }
         w.add_document(&doc).unwrap();
         if rng.below(500) == 0 {
@@ -392,15 +449,20 @@ fn check_sorted_pagination(searcher: &IndexSearcher, reference: &Reference, rng:
         let order = [SortOrder::Asc, SortOrder::Desc][rng.below(2)];
         let missing = [MissingValue::First, MissingValue::Last][rng.below(2)];
         let selector = [Selector::Min, Selector::Max][rng.below(2)];
-        let sort = Sort::Fields(vec![SortField::new(field, order, missing).selector(selector)]);
+        let sort = Sort::Fields(vec![
+            SortField::new(field, order, missing).selector(selector),
+        ]);
         // Per-document keys (indexed by doc ID) and the expected ordering, separately.
         let want_key: Vec<Option<SortValue>> = reference
             .docs
             .iter()
             .map(|d| selector_value(field, d, selector))
             .collect();
-        let mut expected: Vec<(u32, Option<SortValue>)> =
-            want_key.iter().enumerate().map(|(i, k)| (i as u32, k.clone())).collect();
+        let mut expected: Vec<(u32, Option<SortValue>)> = want_key
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (i as u32, k.clone()))
+            .collect();
         expected.sort_by(|a, b| {
             let key = match (&a.1, &b.1) {
                 (None, None) => Ordering::Equal,
@@ -477,6 +539,9 @@ fn random_queries_match_brute_force_reference() {
             } else {
                 None
             },
+            pt: (0..rng.below(3))
+                .map(|_| i64::try_from(rng.below(201)).unwrap() - 100)
+                .collect(),
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();

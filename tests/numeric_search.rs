@@ -398,3 +398,95 @@ fn missing_or_corrupt_doc_values_fail_to_open() {
         assert!(DirectoryReader::open(dir.path()).is_err());
     }
 }
+
+/// Top hits of a constant-score query as `id` strings in doc-ID order (point fields have
+/// no doc values, so `ids()`'s sorted walk does not apply).
+fn point_ids(searcher: &IndexSearcher, q: &Query) -> Vec<String> {
+    let mut out = searcher
+        .search(q, 10)
+        .unwrap()
+        .score_docs
+        .iter()
+        .map(|h| {
+            searcher
+                .doc(h.doc)
+                .unwrap()
+                .get_str("id")
+                .unwrap()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    out.sort();
+    out
+}
+
+#[test]
+fn point_ranges_without_doc_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = IndexWriter::open(
+        dir.path(),
+        IndexWriterConfig::default().max_buffered_docs(2),
+    )
+    .unwrap();
+    let spec: [(&str, Vec<i64>); 6] = [
+        ("a", vec![i64::MAX]),
+        ("b", vec![-5, 7]),
+        ("c", vec![]),
+        ("d", vec![9_007_199_254_740_993, -5]),
+        ("e", vec![7]),
+        ("f", vec![i64::MIN]),
+    ];
+    for (id, points) in &spec {
+        let mut d = Document::new()
+            .with(Field::string("id", *id, Store::Yes))
+            .with(Field::text("body", "rust search", Store::No));
+        for p in points {
+            d.add(Field::point_i64("p", *p));
+        }
+        w.add_document(&d).unwrap();
+    }
+    w.close().unwrap();
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    let q = |lo: std::ops::Bound<i64>, hi: std::ops::Bound<i64>| Query::I64Range {
+        field: "p".into(),
+        lower: lo,
+        upper: hi,
+    };
+    // wide open range: every doc with a point
+    assert_eq!(
+        point_ids(&s, &q(Included(i64::MIN), Included(i64::MAX))),
+        ["a", "b", "d", "e", "f"]
+    );
+    // values above -5 and below MAX: b's 7, d's big value and e's 7
+    assert_eq!(
+        point_ids(&s, &q(Excluded(-5), Excluded(i64::MAX))),
+        ["b", "d", "e"]
+    );
+    // exact point match behaves like a degenerate range
+    assert_eq!(s.count(&q(Included(7), Included(7))).unwrap(), 2);
+    // point fields carry no doc values, so sorting by them is rejected
+    assert!(
+        s.search_after(
+            &Query::MatchAll,
+            &sort("p", SortOrder::Asc, MissingValue::Last),
+            2,
+            None
+        )
+        .is_err()
+    );
+    // merges keep points queryable and the file checksummed
+    drop(s);
+    let mut w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    w.force_merge(1).unwrap();
+    w.commit().unwrap();
+    drop(w);
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    assert_eq!(
+        point_ids(&s, &q(Included(i64::MIN), Included(i64::MAX))),
+        ["a", "b", "d", "e", "f"]
+    );
+    assert_eq!(s.count(&q(Included(7), Included(7))).unwrap(), 2);
+    for seg in s.reader().segments() {
+        seg.check_integrity().unwrap();
+    }
+}

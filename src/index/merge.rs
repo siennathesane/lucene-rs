@@ -266,9 +266,63 @@ pub(crate) fn merge_segments(
         }
         columns.insert(info.number, values);
     }
+    w.set_points(merge_points(infos, readers, &maps));
     w.set_doc_values(columns);
     w.set_stored(stored);
     Ok(Some(w.finish(dir)?))
+}
+
+/// Rebuilds point fields for a merged segment: rows re-read per source document, values
+/// kept (multi-valued points preserved), re-sorted by the writer.
+fn merge_points(
+    infos: &crate::index::field_infos::FieldInfos,
+    readers: &[&SegmentReader],
+    maps: &[Vec<Option<u32>>],
+) -> crate::index::points::PointFields {
+    let mut points = crate::index::points::PointFields::new();
+    eprintln!(
+        "DBG merge_points: fields {:?}",
+        infos
+            .iter()
+            .map(|f| (f.number, f.name.clone(), f.point_kind))
+            .collect::<Vec<_>>()
+    );
+    for info in infos.iter().filter(|f| f.point_kind.is_some()) {
+        let source_rows: Vec<Vec<Vec<u64>>> = readers
+            .iter()
+            .map(|reader| reader.points_rows(&info.name).unwrap_or_default())
+            .collect();
+        for (seg_idx, (reader, map)) in readers.iter().zip(maps.iter()).enumerate() {
+            for (doc, new) in (0..reader.max_doc()).zip(map) {
+                let Some(new) = new else {
+                    continue;
+                };
+                let Some(values) = source_rows
+                    .get(seg_idx)
+                    .and_then(|rows| rows.get(usize_from(doc)))
+                else {
+                    continue;
+                };
+                for value in values {
+                    points
+                        .entry(info.number)
+                        .or_default()
+                        .push(crate::index::points::Point {
+                            value: *value,
+                            doc: *new,
+                        });
+                }
+            }
+        }
+    }
+    eprintln!(
+        "DBG merge_points result: {:?}",
+        points
+            .iter()
+            .map(|(k, v)| (*k, v.len()))
+            .collect::<Vec<_>>()
+    );
+    points
 }
 
 #[cfg(test)]

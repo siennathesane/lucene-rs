@@ -8,7 +8,7 @@ use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::document::DocValuesType;
 use crate::error::{Error, Result};
 use crate::index::doc_values::{
-    sortable_f64_bits, sortable_i64, ColumnKeys, DvKey, Missing, SortScanner, SortValue,
+    ColumnKeys, DvKey, Missing, SortScanner, SortValue, sortable_f64_bits, sortable_i64,
 };
 use crate::search::searcher::{Weight, is_live, scorer};
 use crate::{IndexSearcher, Query};
@@ -230,7 +230,18 @@ impl IndexSearcher {
     }
 
     fn validate_column(&self, field: &str, expected: Option<DocValuesType>) -> Result<()> {
+        self.validate_column_inner(field, expected, false)
+    }
+
+    /// `for_sort` rejects point-only fields: they carry no doc values to sort by.
+    fn validate_column_inner(
+        &self,
+        field: &str,
+        expected: Option<DocValuesType>,
+        for_sort: bool,
+    ) -> Result<()> {
         let mut kind = expected;
+        let mut has_doc_values = false;
         for info in self
             .reader()
             .segments()
@@ -238,13 +249,26 @@ impl IndexSearcher {
             .filter_map(|s| s.field_infos().get(field))
         {
             if let Some(actual) = info.doc_values {
+                has_doc_values = true;
                 if kind.is_some_and(|k| k != actual) {
                     return Err(invalid("incompatible doc values type"));
                 }
                 kind = Some(actual);
+            } else if let Some(point) = info.point_kind {
+                if for_sort {
+                    return Err(invalid("field has no doc values"));
+                }
+                // Range filters run over points; sorts still need doc values.
+                if kind.is_some_and(|k| k != point) {
+                    return Err(invalid("incompatible point value type"));
+                }
+                kind = Some(point);
             } else if info.index_options != crate::IndexOptions::None {
                 return Err(invalid("field has no doc values"));
             }
+        }
+        if for_sort && !has_doc_values {
+            return Err(invalid("field has no doc values"));
         }
         Ok(())
     }
@@ -319,7 +343,7 @@ impl IndexSearcher {
                 return Err(invalid("sort needs at least one field"));
             }
             for f in fields {
-                self.validate_column(&f.field, None)?;
+                self.validate_column_inner(&f.field, None, true)?;
             }
         }
         let after_keys = self.validate_boundary(sort, after)?;
@@ -429,13 +453,21 @@ fn collect_segment_u64(
                 }
             };
             let low = if invert { !raw } else { raw };
-            let real_group: u128 = if missing == Missing::First { 1 << 64 } else { 0 };
+            let real_group: u128 = if missing == Missing::First {
+                1 << 64
+            } else {
+                0
+            };
             Ok(Some(real_group | u128::from(low)))
         }
         // absent value: the boundary itself is a missing key (or score sort, where the
         // key is unused)
         None => Ok(if ctx.after.is_some() {
-            Some(if missing == Missing::First { 0 } else { 1 << 64 })
+            Some(if missing == Missing::First {
+                0
+            } else {
+                1 << 64
+            })
         } else {
             None
         }),
@@ -500,88 +532,90 @@ fn collect_segment(
     base: u32,
     ctx: &WalkContext<'_>,
 ) -> Result<Vec<FieldDoc>> {
-        let Some(mut scorer) = scorer(weight, seg)? else {
-            return Ok(Vec::new());
-        };
-        let keys: Vec<Option<ColumnKeys<'_>>> = match ctx.sort {
-            Sort::Score => Vec::new(),
-            Sort::Fields(fields) => fields.iter().map(|f| seg.column_keys(&f.field)).collect(),
-        };
-        // Hot path for single-field sorts: one order-preserving integer key per document,
-        // consumed sequentially from the column's delta stream; losers cost no allocation.
-        let scanner = if ctx.fields.len() == 1 {
-            keys.first().and_then(Option::as_ref).and_then(ColumnKeys::scanner)
-        } else {
-            None
-        };
-        if let Some(mut scanner) = scanner {
-            return collect_segment_u64(weight, seg, base, ctx, &mut scanner);
+    let Some(mut scorer) = scorer(weight, seg)? else {
+        return Ok(Vec::new());
+    };
+    let keys: Vec<Option<ColumnKeys<'_>>> = match ctx.sort {
+        Sort::Score => Vec::new(),
+        Sort::Fields(fields) => fields.iter().map(|f| seg.column_keys(&f.field)).collect(),
+    };
+    // Hot path for single-field sorts: one order-preserving integer key per document,
+    // consumed sequentially from the column's delta stream; losers cost no allocation.
+    let scanner = if ctx.fields.len() == 1 {
+        keys.first()
+            .and_then(Option::as_ref)
+            .and_then(ColumnKeys::scanner)
+    } else {
+        None
+    };
+    if let Some(mut scanner) = scanner {
+        return collect_segment_u64(weight, seg, base, ctx, &mut scanner);
+    }
+    let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
+    loop {
+        let doc = scorer.next_doc();
+        if doc == NO_MORE_DOCS {
+            break;
         }
-        let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
-        loop {
-            let doc = scorer.next_doc();
-            if doc == NO_MORE_DOCS {
-                break;
-            }
-            if !is_live(seg.live_docs(), doc) {
+        if !is_live(seg.live_docs(), doc) {
+            continue;
+        }
+        let local = u32::try_from(doc).map_err(|_| invalid("negative doc ID"))?;
+        let hit_keys: Vec<Option<DvKey<'_>>> = ctx
+            .fields
+            .iter()
+            .zip(&keys)
+            .map(|(f, k)| {
+                k.as_ref()
+                    .and_then(|k| k.selector_key(local, f.selector == Selector::Max))
+            })
+            .collect();
+        let hit = SegHit {
+            doc: base.saturating_add(local),
+            score: scorer.score(),
+            keys: hit_keys,
+            sort: ctx.sort,
+        };
+        if !hit.score.is_finite() {
+            return Err(invalid("nonfinite score"));
+        }
+        if ctx.after.is_some() {
+            let c = compare_parts(
+                &hit.keys,
+                hit.score,
+                hit.doc,
+                ctx.after_keys,
+                ctx.after.map_or(0.0, |a| a.score),
+                ctx.after.map_or(0, |a| a.doc),
+                ctx.sort,
+            );
+            if !c.is_gt() {
                 continue;
             }
-            let local = u32::try_from(doc).map_err(|_| invalid("negative doc ID"))?;
-            let hit_keys: Vec<Option<DvKey<'_>>> = ctx
+        }
+        if heap.len() < ctx.size {
+            heap.push(hit);
+        } else if heap.peek().is_some_and(|worst| hit < *worst) {
+            heap.pop();
+            heap.push(hit);
+        }
+    }
+    let mut out = Vec::with_capacity(heap.len());
+    for winner in heap.into_sorted_vec() {
+        let local = winner.doc.saturating_sub(base);
+        out.push(FieldDoc {
+            doc: winner.doc,
+            score: winner.score,
+            sort_values: ctx
                 .fields
                 .iter()
                 .zip(&keys)
                 .map(|(f, k)| {
                     k.as_ref()
-                        .and_then(|k| k.selector_key(local, f.selector == Selector::Max))
+                        .and_then(|k| k.selector_value(local, f.selector == Selector::Max))
                 })
-                .collect();
-            let hit = SegHit {
-                doc: base.saturating_add(local),
-                score: scorer.score(),
-                keys: hit_keys,
-                sort: ctx.sort,
-            };
-            if !hit.score.is_finite() {
-                return Err(invalid("nonfinite score"));
-            }
-            if ctx.after.is_some() {
-                let c = compare_parts(
-                    &hit.keys,
-                    hit.score,
-                    hit.doc,
-                    ctx.after_keys,
-                    ctx.after.map_or(0.0, |a| a.score),
-                    ctx.after.map_or(0, |a| a.doc),
-                    ctx.sort,
-                );
-                if !c.is_gt() {
-                    continue;
-                }
-            }
-            if heap.len() < ctx.size {
-                heap.push(hit);
-            } else if heap.peek().is_some_and(|worst| hit < *worst) {
-                heap.pop();
-                heap.push(hit);
-            }
-        }
-        let mut out = Vec::with_capacity(heap.len());
-        for winner in heap.into_sorted_vec() {
-            let local = winner.doc.saturating_sub(base);
-            out.push(FieldDoc {
-                doc: winner.doc,
-                score: winner.score,
-                sort_values: ctx
-                    .fields
-                    .iter()
-                    .zip(&keys)
-                    .map(|(f, k)| {
-                        k.as_ref()
-                            .and_then(|k| k.selector_value(local, f.selector == Selector::Max))
-                    })
-                    .collect(),
-            });
-        }
-        Ok(out)
+                .collect(),
+        });
     }
+    Ok(out)
+}

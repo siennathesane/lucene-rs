@@ -13,6 +13,8 @@ pub struct FieldInfo {
     pub number: u32,
     pub index_options: IndexOptions,
     pub has_norms: bool,
+    /// The field carries indexed numeric points of this value type (range filters).
+    pub point_kind: Option<DocValuesType>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +84,7 @@ impl FieldInfos {
             number,
             index_options: ft.index_options,
             has_norms: ft.is_indexed() && !ft.omit_norms,
+            point_kind: ft.point_kind,
         })?;
         Ok(number)
     }
@@ -105,11 +108,20 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
             a.name, a.index_options, a.has_norms, b.index_options, b.has_norms
         )));
     }
+    if let (Some(ak), Some(bk)) = (a.point_kind, b.point_kind)
+        && ak != bk
+    {
+        return Err(Error::IllegalArgument(format!(
+            "cannot change point value type of {}",
+            a.name
+        )));
+    }
     let mut merged = if a.index_options == IndexOptions::None {
         b.clone()
     } else {
         a.clone()
     };
     merged.doc_values = a.doc_values.or(b.doc_values);
+    merged.point_kind = a.point_kind.or(b.point_kind);
     Ok(merged)
 }

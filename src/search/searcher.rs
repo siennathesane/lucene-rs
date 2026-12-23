@@ -419,16 +419,40 @@ fn phrase_scorer<'a>(
 
 /// A doc-at-a-time scorer for any weight, or `None` if nothing in the segment can match.
 pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<BoxScorer<'a>>> {
+    #[allow(clippy::todo)]
+    {
+        if std::env::var_os("LUCENE_RS_DBG").is_some() {
+            let kind = match w {
+                Weight::Range { .. } => "Range",
+                Weight::Exists { .. } => "Exists",
+                Weight::Term { .. } => "Term",
+                _ => "other",
+            };
+            eprintln!("DBG scorer {kind}");
+        }
+    }
     Ok(match w {
         Weight::Range {
             field,
             lower,
             upper,
             score,
-        } => Some(Box::new(crate::search::scorer::RangeScorer::new(
-            seg.range_docs(field, lower, upper),
-            *score,
-        ))),
+        } => {
+            // Point-indexed fields intersect the BKD-style leaves; doc-value fields fall
+            // back to the in-memory sorted index.
+            let pts_docs = seg.points_range_docs(field, lower, upper);
+            if std::env::var_os("LUCENE_RS_DBG").is_some() {
+                eprintln!(
+                    "DBG range arm {field}: pts_docs={:?}",
+                    pts_docs.as_ref().map(Vec::len)
+                );
+            }
+            let docs = pts_docs.unwrap_or_else(|| seg.range_docs(field, lower, upper));
+            eprintln!("DBG range {field}: docs={}", docs.len());
+            Some(Box::new(crate::search::scorer::RangeScorer::new(
+                docs, *score,
+            )))
+        }
         Weight::Exists { field, score } => {
             let docs = seg.docs_with_value(field);
             if docs.is_empty() {

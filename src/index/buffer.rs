@@ -20,6 +20,7 @@ use crate::document::{Document, FieldValue};
 use crate::error::{Error, Result};
 use crate::index::doc_values::{Columns, SortValue};
 use crate::index::field_infos::FieldInfos;
+use crate::index::points::{Point, PointFields};
 use crate::index::segment::SegmentInfo;
 use crate::index::segment_writer::SegmentWriter;
 use crate::index::stored::StoredFieldsWriter;
@@ -53,6 +54,7 @@ struct FieldAcc {
 
 pub struct DocumentsBuffer {
     columns: Columns,
+    points: PointFields,
     fields: Vec<Option<FieldBuffer>>,
     stored: StoredFieldsWriter,
     pub max_doc: u32,
@@ -79,6 +81,14 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
                 // to the same column; types must agree (enforced by `get_or_add` too).
                 SortValue::from_field(&f.value, kind)?;
             }
+            if let Some(kind) = f.field_type.point_kind
+                && crate::index::points::point_bits(kind, &f.value).is_none()
+            {
+                return Err(Error::IllegalArgument(format!(
+                    "point value has the wrong type or is not finite: {}",
+                    f.name
+                )));
+            }
             if f.field_type.is_indexed() && f.value.as_str().is_none() {
                 return Err(Error::IllegalArgument(format!(
                     "field \"{}\": only text values can be indexed",
@@ -88,6 +98,7 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
             if !f.field_type.is_indexed()
                 && !f.field_type.stored
                 && f.field_type.doc_values.is_none()
+                && f.field_type.point_kind.is_none()
             {
                 return Err(Error::IllegalArgument(format!(
                     "field \"{}\" is neither indexed nor stored",
@@ -103,6 +114,7 @@ impl DocumentsBuffer {
     pub fn new() -> Self {
         Self {
             columns: Columns::new(),
+            points: PointFields::new(),
             fields: Vec::new(),
             stored: StoredFieldsWriter::new(),
             max_doc: 0,
@@ -130,6 +142,20 @@ impl DocumentsBuffer {
         *infos = validated;
         let doc_id = self.max_doc;
         for (field, &number) in doc.fields().iter().zip(&numbers) {
+            if let Some(kind) = field.field_type.point_kind {
+                let Some(bits) = crate::index::points::point_bits(kind, &field.value) else {
+                    return Err(Error::IllegalArgument(format!(
+                        "point value has the wrong type or is not finite: {}",
+                        field.name
+                    )));
+                };
+                let _ = kind;
+                let rows = self.points.entry(number).or_default();
+                rows.push(Point {
+                    value: bits,
+                    doc: doc_id,
+                });
+            }
             if let Some(kind) = field.field_type.doc_values {
                 let value = SortValue::from_field(&field.value, kind)?;
                 let column = self.columns.entry(number).or_default();
@@ -313,6 +339,7 @@ impl DocumentsBuffer {
         }
         w.set_stored(self.stored);
         w.set_doc_values(self.columns);
+        w.set_points(self.points);
         w.finish(dir)
     }
 }

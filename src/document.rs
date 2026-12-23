@@ -96,6 +96,10 @@ pub struct FieldType {
     pub stored: bool,
     /// Skip length normalization (one byte per document per field otherwise).
     pub omit_norms: bool,
+    /// Index numeric values as points (Lucene's BKD points) for range filters; the
+    /// variant selects the value type (`Some(I64)` for `point_i64`, `Some(F64)` for
+    /// `point_f64`, `None` for no points).
+    pub point_kind: Option<DocValuesType>,
 }
 
 impl FieldType {
@@ -106,6 +110,7 @@ impl FieldType {
         tokenized: true,
         stored: false,
         omit_norms: false,
+        point_kind: None,
     };
     /// Lucene's `StringField.TYPE_NOT_STORED`: the exact value as a single token, docs only.
     pub const STRING: Self = Self {
@@ -114,6 +119,7 @@ impl FieldType {
         tokenized: false,
         stored: false,
         omit_norms: true,
+        point_kind: None,
     };
     /// Lucene's `StoredField.TYPE`: stored, not indexed.
     pub const STORED_ONLY: Self = Self {
@@ -122,6 +128,7 @@ impl FieldType {
         tokenized: false,
         stored: true,
         omit_norms: true,
+        point_kind: None,
     };
 
     #[must_use]
@@ -226,6 +233,23 @@ pub struct Field {
 }
 
 impl Field {
+    /// Indexed numeric point (Lucene's `LongPoint`): filters by range without doc
+    /// values. A document may carry several points of one field (multi-valued). Pair
+    /// with [`Field::numeric_i64`] when the field must also sort or serve doc-value
+    /// ranges, exactly like Lucene's point-plus-doc-values pattern.
+    pub fn point_i64(name: impl Into<String>, value: i64) -> Self {
+        let mut ft = FieldType::STORED_ONLY.stored(false);
+        ft.point_kind = Some(DocValuesType::I64);
+        Self::new(name, value, ft)
+    }
+
+    /// Indexed double point (Lucene's `DoublePoint`); see [`Field::point_i64`].
+    pub fn point_f64(name: impl Into<String>, value: f64) -> Self {
+        let mut ft = FieldType::STORED_ONLY.stored(false);
+        ft.point_kind = Some(DocValuesType::F64);
+        Self::new(name, value, ft)
+    }
+
     /// Numeric doc value (Lucene `NumericDocValuesField`). A document may carry several
     /// `numeric_i64`/`numeric_f64` fields of the same name; they are kept sorted per document
     /// and sorts read the smallest or largest one (Lucene `SortedNumericDocValues`).

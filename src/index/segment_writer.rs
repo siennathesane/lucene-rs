@@ -22,6 +22,7 @@ use crate::index::codec_util::{write_footer, write_header};
 use crate::index::commit::write_synced;
 use crate::index::doc_values::{self, Columns};
 use crate::index::field_infos::FieldInfos;
+use crate::index::points::{self, PointFields};
 use crate::index::segment::{
     DOC_CODEC, FieldStats, NRM_CODEC, POS_CODEC, SegmentInfo, TIM_CODEC, VERSION,
 };
@@ -32,6 +33,7 @@ use std::path::Path;
 /// Writes a segment field by field, term by term, doc by doc (all in sorted order).
 pub struct SegmentWriter {
     columns: Columns,
+    points: PointFields,
     name: String,
     max_doc: u32,
     fields: FieldInfos,
@@ -64,6 +66,7 @@ impl SegmentWriter {
         write_header(&mut nrm, NRM_CODEC, VERSION);
         Self {
             columns: Columns::new(),
+            points: PointFields::new(),
             name,
             max_doc,
             fields,
@@ -210,9 +213,14 @@ impl SegmentWriter {
         self.columns = columns;
     }
 
+    pub fn set_points(&mut self, points: PointFields) {
+        self.points = points;
+    }
+
     pub fn finish(self, dir: &Path) -> Result<SegmentInfo> {
         let Self {
             columns,
+            points,
             name,
             max_doc,
             fields,
@@ -239,7 +247,7 @@ impl SegmentWriter {
         };
         let (fdt, fdx) = stored.finish()?;
         let info = SegmentInfo {
-            format_version: 3,
+            format_version: 4,
             name,
             max_doc,
             fields,
@@ -255,6 +263,7 @@ impl SegmentWriter {
         write("fdt", &fdt)?;
         write("fdx", &fdx)?;
         write("dvm", &doc_values::encode(&columns, max_doc)?)?;
+        write("pts", &points::encode(&points, max_doc)?)?;
         write("si", &info.encode()?)?; // last: a segment is complete once its .si exists
         Ok(info)
     }

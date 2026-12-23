@@ -143,16 +143,16 @@ const ENC_TABLE: u8 = 0;
 const ENC_BLOCKS: u8 = 1;
 
 #[derive(Clone, Debug)]
-struct SeqLayout {
+pub(crate) struct SeqLayout {
     enc: u8,
     /// Number of logical values.
-    n: u32,
+    pub(crate) n: u32,
     /// Table values (`ENC_TABLE`): length byte plus u64 entries.
-    table: Range<usize>,
+    pub(crate) table: Range<usize>,
     /// Per-block payload starts (`ENC_BLOCKS`): u32 offsets into the file.
-    starts: Range<usize>,
+    pub(crate) starts: Range<usize>,
     /// Packed payload bytes.
-    data: Range<usize>,
+    pub(crate) data: Range<usize>,
 }
 
 const fn mask(bpv: u8) -> u64 {
@@ -208,7 +208,7 @@ const fn ceil_div(a: usize, b: usize) -> usize {
 }
 
 /// Appends one packed sequence (header, optional table, optional starts array, payload).
-fn encode_seq(out: &mut Out, values: &[u64]) -> Result<()> {
+pub(crate) fn encode_seq(out: &mut Out, values: &[u64]) -> Result<()> {
     let n = u32_from(values.len(), "doc values")?;
     let mut distinct: Vec<u64> = values.to_vec();
     distinct.sort_unstable();
@@ -239,7 +239,8 @@ fn encode_seq(out: &mut Out, values: &[u64]) -> Result<()> {
             let bpv = bits_for(max_delta);
             let start =
                 u32::try_from(out.buf.len()).map_err(|_| corrupt("doc values column too large"))?;
-            out.buf[starts_pos + 4 * b..starts_pos + 4 * b + 4].copy_from_slice(&start.to_le_bytes());
+            out.buf[starts_pos + 4 * b..starts_pos + 4 * b + 4]
+                .copy_from_slice(&start.to_le_bytes());
             out.write_bytes(&min.to_le_bytes());
             out.buf.push(bpv);
             let deltas: Vec<u64> = chunk.iter().map(|v| v - min).collect();
@@ -250,7 +251,7 @@ fn encode_seq(out: &mut Out, values: &[u64]) -> Result<()> {
 }
 
 /// Reads one value of a parsed sequence, or `None` when the data is damaged.
-fn seq_get(data: &[u8], seq: &SeqLayout, i: u32) -> Option<u64> {
+pub(crate) fn seq_get(data: &[u8], seq: &SeqLayout, i: u32) -> Option<u64> {
     if i >= seq.n {
         return None;
     }
@@ -277,7 +278,7 @@ fn seq_get(data: &[u8], seq: &SeqLayout, i: u32) -> Option<u64> {
 }
 
 /// Parses a sequence written by [`encode_seq`] at `*pos`, validating every byte range.
-fn parse_seq(data: &[u8], pos: &mut usize, end: usize) -> Result<SeqLayout> {
+pub(crate) fn parse_seq(data: &[u8], pos: &mut usize, end: usize) -> Result<SeqLayout> {
     let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
         let bytes = data
             .get(*pos..pos.saturating_add(n))
@@ -494,7 +495,7 @@ fn encode_numeric_column(
     total: usize,
     all_single: bool,
 ) -> Result<()> {
-if !all_single {
+    if !all_single {
         // Flat index of each block's first value, so docs seek without a scan.
         // Written as (flat, 0) u32 pairs so anchors read uniformly for both styles.
         let mut sum: u32 = 0;
@@ -524,57 +525,55 @@ fn encode_dict_column(
     total: usize,
     max_doc: u32,
 ) -> Result<()> {
-        out.write_bytes(
-            &u32::try_from(dict.len())
-                .map_err(|_| corrupt("doc values dictionary too large"))?
-                .to_le_bytes(),
-        );
-        let offsets_pos = out.len();
-        out.buf.resize(out.buf.len() + 8 * (dict.len() + 1), 0);
-        let data_pos = out.len();
-        for (i, term) in dict.iter().enumerate() {
-            let at = u64::try_from(out.len() - data_pos)
-                .map_err(|_| corrupt("doc values dictionary too large"))?;
-            out.buf[offsets_pos + 8 * i..offsets_pos + 8 * i + 8]
-                .copy_from_slice(&at.to_le_bytes());
-            out.write_bytes(term);
-        }
-        let end = u64::try_from(out.len() - data_pos)
+    out.write_bytes(
+        &u32::try_from(dict.len())
+            .map_err(|_| corrupt("doc values dictionary too large"))?
+            .to_le_bytes(),
+    );
+    let offsets_pos = out.len();
+    out.buf.resize(out.buf.len() + 8 * (dict.len() + 1), 0);
+    let data_pos = out.len();
+    for (i, term) in dict.iter().enumerate() {
+        let at = u64::try_from(out.len() - data_pos)
             .map_err(|_| corrupt("doc values dictionary too large"))?;
-        out.buf[offsets_pos + 8 * dict.len()..offsets_pos + 8 * dict.len() + 8]
-            .copy_from_slice(&end.to_le_bytes());
-        // Ordinal deltas within doc blocks anchored at the block's first ordinal.
-        // Anchors are per document block (BLOCK documents), not per value — the
-        // decoder resolves docs by doc ID. deltas[anchor] is a dummy slot.
-        let blocks = ceil_div(max_doc as usize, BLOCK as usize);
-        let starts_pos = out.len();
-        out.buf.resize(out.buf.len() + 8 * blocks, 0);
-        let mut deltas: Vec<u64> = Vec::with_capacity(total);
-        for (b, doc_chunk) in ords.chunks(BLOCK as usize).enumerate() {
-            let at =
-                u32::try_from(deltas.len()).map_err(|_| corrupt("doc values too large"))?;
-            let (anchor_at, mut anchor_ord) = (at, 0u32);
-            let mut anchored = false;
-            let mut prev: i64 = 0;
-            for row in doc_chunk {
-                for &ord in row {
-                    if anchored {
-                        deltas.push(zigzag(i64::from(ord) - prev));
-                    } else {
-                        // the block's first stored value anchors the block: its slot
-                        // is a dummy and its ordinal lives in the anchor
-                        anchor_ord = ord;
-                        anchored = true;
-                        deltas.push(0);
-                    }
-                    prev = i64::from(ord);
+        out.buf[offsets_pos + 8 * i..offsets_pos + 8 * i + 8].copy_from_slice(&at.to_le_bytes());
+        out.write_bytes(term);
+    }
+    let end = u64::try_from(out.len() - data_pos)
+        .map_err(|_| corrupt("doc values dictionary too large"))?;
+    out.buf[offsets_pos + 8 * dict.len()..offsets_pos + 8 * dict.len() + 8]
+        .copy_from_slice(&end.to_le_bytes());
+    // Ordinal deltas within doc blocks anchored at the block's first ordinal.
+    // Anchors are per document block (BLOCK documents), not per value — the
+    // decoder resolves docs by doc ID. deltas[anchor] is a dummy slot.
+    let blocks = ceil_div(max_doc as usize, BLOCK as usize);
+    let starts_pos = out.len();
+    out.buf.resize(out.buf.len() + 8 * blocks, 0);
+    let mut deltas: Vec<u64> = Vec::with_capacity(total);
+    for (b, doc_chunk) in ords.chunks(BLOCK as usize).enumerate() {
+        let at = u32::try_from(deltas.len()).map_err(|_| corrupt("doc values too large"))?;
+        let (anchor_at, mut anchor_ord) = (at, 0u32);
+        let mut anchored = false;
+        let mut prev: i64 = 0;
+        for row in doc_chunk {
+            for &ord in row {
+                if anchored {
+                    deltas.push(zigzag(i64::from(ord) - prev));
+                } else {
+                    // the block's first stored value anchors the block: its slot
+                    // is a dummy and its ordinal lives in the anchor
+                    anchor_ord = ord;
+                    anchored = true;
+                    deltas.push(0);
                 }
+                prev = i64::from(ord);
             }
-            out.buf[starts_pos + 8 * b..starts_pos + 8 * b + 4]
-                .copy_from_slice(&anchor_at.to_le_bytes());
-            out.buf[starts_pos + 8 * b + 4..starts_pos + 8 * b + 8]
-                .copy_from_slice(&anchor_ord.to_le_bytes());
         }
+        out.buf[starts_pos + 8 * b..starts_pos + 8 * b + 4]
+            .copy_from_slice(&anchor_at.to_le_bytes());
+        out.buf[starts_pos + 8 * b + 4..starts_pos + 8 * b + 8]
+            .copy_from_slice(&anchor_ord.to_le_bytes());
+    }
     encode_seq(out, &deltas)
 }
 
@@ -595,7 +594,14 @@ pub(crate) fn encode(columns: &Columns, max_doc: u32) -> Result<Vec<u8>> {
         rows.extend(values.iter().cloned());
         rows.resize(max_doc as usize, Vec::new());
         out.write_int(number);
-        encode_column(&mut out, &ColumnPlan { kind, values: &rows }, max_doc)?;
+        encode_column(
+            &mut out,
+            &ColumnPlan {
+                kind,
+                values: &rows,
+            },
+            max_doc,
+        )?;
     }
     write_footer(&mut out);
     Ok(out.buf)
@@ -651,7 +657,9 @@ pub(crate) fn parse_columns(data: &[u8], max_doc: u32, fields: &FieldInfos) -> R
     };
     let u32_at = |bytes: &[u8]| -> Result<u32> {
         Ok(u32::from_le_bytes(
-            bytes.try_into().map_err(|_| corrupt("truncated doc values"))?,
+            bytes
+                .try_into()
+                .map_err(|_| corrupt("truncated doc values"))?,
         ))
     };
     let count = u32_at(take(&mut pos, 4)?)?;
@@ -847,9 +855,11 @@ impl<'a> ColumnView<'a> {
             // Chain deltas from the block's anchor up to doc's first value; the anchor's
             // own delta slot is a dummy (the anchor holds the first ordinal).
             for k in flat + 1..=target {
-                ord = ord.wrapping_add(unzigzag(
-                    seq_get(self.data, &self.layout.values, u32::try_from(k).ok()?)?,
-                ));
+                ord = ord.wrapping_add(unzigzag(seq_get(
+                    self.data,
+                    &self.layout.values,
+                    u32::try_from(k).ok()?,
+                )?));
             }
         }
         Some((target, ord as u64))
@@ -867,9 +877,11 @@ impl<'a> ColumnView<'a> {
         for _ in 0..i {
             flat += 1;
             if dict {
-                ord = ord.wrapping_add(unzigzag(
-                    seq_get(self.data, &self.layout.values, u32::try_from(flat).ok()?)?,
-                ));
+                ord = ord.wrapping_add(unzigzag(seq_get(
+                    self.data,
+                    &self.layout.values,
+                    u32::try_from(flat).ok()?,
+                )?));
             }
         }
         if dict {
@@ -1035,7 +1047,11 @@ impl<'a> ColumnKeys<'a> {
         match self {
             Self::Ram(column) => {
                 let values = column.get(usize_from(doc))?;
-                let v = if want_max { values.last()? } else { values.first()? };
+                let v = if want_max {
+                    values.last()?
+                } else {
+                    values.first()?
+                };
                 Some(DvKey::from(v))
             }
             Self::View(view) => view.selector_key(doc, want_max),
@@ -1046,7 +1062,11 @@ impl<'a> ColumnKeys<'a> {
         match self {
             Self::Ram(column) => {
                 let values = column.get(usize_from(doc))?;
-                let v = if want_max { values.last()? } else { values.first()? };
+                let v = if want_max {
+                    values.last()?
+                } else {
+                    values.first()?
+                };
                 Some(v.clone())
             }
             Self::View(view) => view.selector_value(doc, want_max),
@@ -1074,7 +1094,6 @@ impl<'a> ColumnKeys<'a> {
             Self::Ram(_) => None,
         }
     }
-
 }
 
 /// Missing-value placement for walk keys (direction-independent, like `MissingValue`).
@@ -1107,7 +1126,11 @@ pub(crate) struct SortScanner<'a> {
 impl SortScanner<'_> {
     /// Ordinal/raw value of the next stored value, consuming its delta slot.
     fn take_value(&mut self) -> u64 {
-        let raw = seq_get(self.view.data, &self.view.layout.values, u32::try_from(self.at).unwrap_or(u32::MAX));
+        let raw = seq_get(
+            self.view.data,
+            &self.view.layout.values,
+            u32::try_from(self.at).unwrap_or(u32::MAX),
+        );
         let Some(raw) = raw else {
             self.at = self.at.saturating_add(1);
             return self.anchor_ord;
@@ -1172,13 +1195,7 @@ impl SortScanner<'_> {
     /// dictionary ordinal), inverted for descending sorts. The band split keeps a missing
     /// `search_after` boundary from re-admitting real documents (their keys would collide
     /// with the boundary's low bits otherwise).
-    pub fn walk_key(
-        &mut self,
-        doc: u32,
-        want_max: bool,
-        missing: Missing,
-        invert: bool,
-    ) -> u128 {
+    pub fn walk_key(&mut self, doc: u32, want_max: bool, missing: Missing, invert: bool) -> u128 {
         let (missing_group, real_group): (u128, u128) = if missing == Missing::First {
             (0, 1 << 64)
         } else {
@@ -1357,6 +1374,7 @@ mod tests {
                 number: 0,
                 index_options: crate::IndexOptions::None,
                 has_norms: false,
+                point_kind: None,
             })
             .expect("insert");
         fields
@@ -1396,12 +1414,7 @@ mod tests {
 
     #[test]
     fn keyword_dictionary_roundtrip() {
-        let docs = [
-            vec!["b", "a"],
-            vec![],
-            vec!["a"],
-            vec!["z", "a", "m"],
-        ];
+        let docs = [vec!["b", "a"], vec![], vec!["a"], vec!["z", "a", "m"]];
         let values: Vec<Vec<SortValue>> = docs
             .iter()
             .map(|d| d.iter().map(|s| SortValue::Keyword((*s).into())).collect())
@@ -1417,20 +1430,25 @@ mod tests {
                 (0..c).filter_map(|i| view.term_at(doc, i)).collect()
             })
             .collect();
-        assert_eq!(got, vec![vec![b"a".as_ref(), b"b".as_ref()], vec![], vec![b"a".as_ref()], vec![b"a".as_ref(), b"m".as_ref(), b"z".as_ref()]]);
         assert_eq!(
-            view.selector_key(3, false).map(|k| k.compare(&DvKey::Bytes(b"a"))),
+            got,
+            vec![
+                vec![b"a".as_ref(), b"b".as_ref()],
+                vec![],
+                vec![b"a".as_ref()],
+                vec![b"a".as_ref(), b"m".as_ref(), b"z".as_ref()]
+            ]
+        );
+        assert_eq!(
+            view.selector_key(3, false)
+                .map(|k| k.compare(&DvKey::Bytes(b"a"))),
             Some(Ordering::Equal)
         );
     }
 
     #[test]
     fn binary_and_f64_roundtrip() {
-        let docs = [
-            vec![1.5, -2.0],
-            vec![],
-            vec![0.0],
-        ];
+        let docs = [vec![1.5, -2.0], vec![], vec![0.0]];
         let values: Vec<Vec<SortValue>> = docs
             .iter()
             .map(|d| d.iter().map(|v| SortValue::F64(*v)).collect())
@@ -1442,7 +1460,11 @@ mod tests {
         let view = ColumnView::new(parsed.columns.get(&0).expect("column"), &bytes);
         assert_eq!(view.numeric_at(0, 0), Some(SortValue::F64(-2.0)));
         assert_eq!(view.numeric_at(0, 1), Some(SortValue::F64(1.5)));
-        assert_eq!(view.selector_key(2, true).map(|k| k.compare(&DvKey::F64(0.0))), Some(Ordering::Equal));
+        assert_eq!(
+            view.selector_key(2, true)
+                .map(|k| k.compare(&DvKey::F64(0.0))),
+            Some(Ordering::Equal)
+        );
 
         let bins: Vec<Vec<SortValue>> = vec![
             vec![SortValue::Binary(vec![3, 1])],
@@ -1512,6 +1534,7 @@ mod tests {
                     number: num,
                     index_options: crate::IndexOptions::None,
                     has_norms: false,
+                    point_kind: None,
                 })
                 .unwrap();
         }
@@ -1528,7 +1551,9 @@ mod tests {
         }
         let n_view = ColumnView::new(parsed.columns.get(&4).expect("n column"), &bytes);
         for d in 0..97u32 {
-            let mut want: Vec<i64> = (0..d % 3).map(|k| i64::from(d) + i64::from(k) * 7).collect();
+            let mut want: Vec<i64> = (0..d % 3)
+                .map(|k| i64::from(d) + i64::from(k) * 7)
+                .collect();
             want.sort_unstable();
             let got: Vec<i64> = (0..n_view.count(d))
                 .filter_map(|i| match n_view.numeric_at(d, i) {
@@ -1544,26 +1569,30 @@ mod tests {
     fn table_and_block_encodings_both_exercise() {
         // Fewer than 16 distinct values takes the table path; the all-i64::MAX sequence
         // below takes blocks with bpv 0. Both must roundtrip through random access.
-        let mut docs: Vec<Vec<i64>> = (0..40).map(|d| vec![i64::from(d % 10), i64::from(d)]).collect();
+        let mut docs: Vec<Vec<i64>> = (0..40)
+            .map(|d| vec![i64::from(d % 10), i64::from(d)])
+            .collect();
         docs.push(vec![i64::MAX; 3]);
         let values = i64s(&docs);
         let mut columns = Columns::new();
         columns.insert(0, values);
         let bytes = encode(&columns, u32::try_from(docs.len()).unwrap()).expect("encode");
-        let parsed =
-            parse_columns(&bytes, u32::try_from(docs.len()).unwrap(), &field_info(DocValuesType::I64))
-                .expect("parse");
+        let parsed = parse_columns(
+            &bytes,
+            u32::try_from(docs.len()).unwrap(),
+            &field_info(DocValuesType::I64),
+        )
+        .expect("parse");
         let view = ColumnView::new(parsed.columns.get(&0).expect("column"), &bytes);
         for (d, want) in docs.iter().enumerate() {
             let mut sorted = want.clone();
             sorted.sort_unstable();
             for (i, v) in sorted.iter().enumerate() {
-                assert_eq!(view.numeric_at(d as u32, i as u32), Some(SortValue::I64(*v)));
+                assert_eq!(
+                    view.numeric_at(d as u32, i as u32),
+                    Some(SortValue::I64(*v))
+                );
             }
         }
     }
 }
-
-
-
-
