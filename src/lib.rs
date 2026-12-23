@@ -52,6 +52,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod analysis;
+pub mod automaton;
 mod codec;
 pub mod document;
 mod error;

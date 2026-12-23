@@ -406,18 +406,14 @@ impl<'a> PointsView<'a> {
     }
 
     /// Distinct docs in one (partially-in-range) leaf.
-    fn count_leaf_partial(
-        &self,
-        leaf: usize,
-        lower: &Bound<u64>,
-        upper: &Bound<u64>,
-    ) -> u32 {
+    fn count_leaf_partial(&self, leaf: usize, lower: &Bound<u64>, upper: &Bound<u64>) -> u32 {
         let base = leaf * usize_from(LEAF);
         let in_leaf = usize::min(
             usize_from(self.layout.n_points).saturating_sub(base),
             usize_from(LEAF),
         );
-        let first_value = read_u64(self.data, self.layout.leaf_values.start + 8 * leaf).unwrap_or(0);
+        let first_value =
+            read_u64(self.data, self.layout.leaf_values.start + 8 * leaf).unwrap_or(0);
         let mut doc = read_u32(self.data, self.layout.leaf_docs.start + 4 * leaf).unwrap_or(0);
         let mut count = 0u32;
         let mut prev: Option<u32> = None;

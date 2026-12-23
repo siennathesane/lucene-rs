@@ -249,7 +249,13 @@ impl IndexSearcher {
         for seg in self.reader.segments() {
             // Fast path: whole-leaf counting for point ranges (O(leaves), no decoding of
             // matching documents).
-            let fast = if let Weight::Range { field, lower, upper, .. } = &weight {
+            let fast = if let Weight::Range {
+                field,
+                lower,
+                upper,
+                ..
+            } = &weight
+            {
                 seg.points_count_docs(field, lower, upper)
             } else {
                 None

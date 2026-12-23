@@ -446,12 +446,12 @@ impl SegmentReader {
         let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
             match b {
                 std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
-                std::ops::Bound::Included(SortValue::I64(v)) => {
-                    Some(std::ops::Bound::Included(crate::index::doc_values::sortable_i64(*v)))
-                }
-                std::ops::Bound::Excluded(SortValue::I64(v)) => {
-                    Some(std::ops::Bound::Excluded(crate::index::doc_values::sortable_i64(*v)))
-                }
+                std::ops::Bound::Included(SortValue::I64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Excluded(SortValue::I64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
                 std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
                     crate::index::doc_values::sortable_f64_bits(v.to_bits()),
                 )),
