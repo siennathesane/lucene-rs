@@ -26,7 +26,7 @@ actually runs, check the answers are identical, then time both.
 
 [Get started](#quick-start) · [Benchmarks](#performance) · [API docs](https://docs.rs/lucene-rs) · [Scope](#what-is-ported)
 
-## New in 0.2.0
+## New in 10.6.1
 
 Typed numeric ranges, single-value and multi-valued doc values, field sorting and stateless
 `search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, HNSW vector search,
@@ -43,7 +43,7 @@ different machine.
 
 ```toml
 [dependencies]
-lucene-rs = "0.2"
+lucene-rs = "10.6.1"
 ```
 
 ```rust
