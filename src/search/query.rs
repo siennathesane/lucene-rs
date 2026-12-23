@@ -58,6 +58,13 @@ pub enum Query {
         field: String,
         prefix: String,
     },
+    /// Approximate nearest neighbors over a knn vector field (Lucene's
+    /// `KnnFloatVectorQuery`): the top `k` documents by vector similarity.
+    Knn {
+        field: String,
+        vector: Vec<f32>,
+        k: u32,
+    },
     Boolean(BooleanQuery),
     /// Documents containing the terms at the given relative positions (exact phrase).
     Phrase(PhraseQuery),
@@ -144,6 +151,26 @@ impl PartialEq for Query {
                     max_edits: eb,
                 },
             ) => fa == fb && ta == tb && ea == eb,
+            (
+                Self::Knn {
+                    field: fa,
+                    vector: va,
+                    k: ka,
+                },
+                Self::Knn {
+                    field: fb,
+                    vector: vb,
+                    k: kb,
+                },
+            ) => {
+                fa == fb
+                    && ka == kb
+                    && va.len() == vb.len()
+                    && va
+                        .iter()
+                        .zip(vb.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            }
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
             (Self::Boost(a, ab), Self::Boost(b, bb)) => a == b && ab.to_bits() == bb.to_bits(),
@@ -193,6 +220,17 @@ impl Query {
         Self::Regexp {
             field: field.into(),
             pattern: pattern.as_ref().to_string(),
+        }
+    }
+
+    /// Approximate nearest neighbors over a knn vector field (Lucene's
+    /// `KnnFloatVectorQuery`).
+    #[must_use]
+    pub fn knn(field: impl Into<String>, vector: Vec<f32>, k: u32) -> Self {
+        Self::Knn {
+            field: field.into(),
+            vector,
+            k,
         }
     }
 

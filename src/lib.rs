@@ -64,7 +64,7 @@ pub mod search;
 pub mod sim;
 
 pub use analysis::{Analyzer, StandardAnalyzer};
-pub use document::{Document, Field, FieldType, FieldValue, IndexOptions, Store};
+pub use document::{Document, Field, FieldType, FieldValue, IndexOptions, Store, VectorSim};
 pub use error::{Error, Result};
 pub use index::doc_values::SortValue;
 pub use index::{DirectoryReader, IndexWriter, IndexWriterConfig, OpenMode, Term};

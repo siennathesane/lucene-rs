@@ -55,6 +55,7 @@ struct FieldAcc {
 pub struct DocumentsBuffer {
     columns: Columns,
     points: PointFields,
+    vectors: std::collections::BTreeMap<u32, Vec<f32>>,
     fields: Vec<Option<FieldBuffer>>,
     stored: StoredFieldsWriter,
     pub max_doc: u32,
@@ -95,10 +96,29 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
                     f.name
                 )));
             }
+            if let Some((dim, _)) = f.field_type.vector {
+                let ok = matches!(&f.value, crate::document::FieldValue::Bytes(bytes)
+                    if bytes.len() % 4 == 0
+                        && bytes.len() / 4 == usize::try_from(dim).unwrap_or(usize::MAX)
+                        && crate::document::f32_from_bytes(bytes).iter().all(|v| v.is_finite()));
+                if !ok {
+                    return Err(Error::IllegalArgument(format!(
+                        "vector value has the wrong dimension or non-finite components: {}",
+                        f.name
+                    )));
+                }
+                if f.field_type.stored {
+                    return Err(Error::IllegalArgument(format!(
+                        "vector field cannot be stored: {}",
+                        f.name
+                    )));
+                }
+            }
             if !f.field_type.is_indexed()
                 && !f.field_type.stored
                 && f.field_type.doc_values.is_none()
                 && f.field_type.point_kind.is_none()
+                && f.field_type.vector.is_none()
             {
                 return Err(Error::IllegalArgument(format!(
                     "field \"{}\" is neither indexed nor stored",
@@ -115,6 +135,7 @@ impl DocumentsBuffer {
         Self {
             columns: Columns::new(),
             points: PointFields::new(),
+            vectors: std::collections::BTreeMap::new(),
             fields: Vec::new(),
             stored: StoredFieldsWriter::new(),
             max_doc: 0,
@@ -141,7 +162,35 @@ impl DocumentsBuffer {
         let numbers = validate(doc, &mut validated)?;
         *infos = validated;
         let doc_id = self.max_doc;
+        let mut vector_fields: Vec<u32> = Vec::new();
         for (field, &number) in doc.fields().iter().zip(&numbers) {
+            if let Some((dim, _)) = field.field_type.vector {
+                if vector_fields.contains(&number) {
+                    return Err(Error::IllegalArgument(format!(
+                        "only one vector per document per field: {}",
+                        field.name
+                    )));
+                }
+                vector_fields.push(number);
+                let dim = usize::try_from(dim).unwrap_or(0);
+                let row = match &field.value {
+                    crate::document::FieldValue::Bytes(bytes) => {
+                        crate::document::f32_from_bytes(bytes)
+                    }
+                    _ => Vec::new(), // excluded by validation above
+                };
+                debug_assert_eq!(row.len(), dim);
+                let flat = self.vectors.entry(number).or_default();
+                // dense: the row lands exactly at doc_id * dim
+                if flat.len() != doc_id as usize * dim {
+                    return Err(Error::IllegalArgument(format!(
+                        "vector field must have a value for every document: {}",
+                        field.name
+                    )));
+                }
+                flat.extend_from_slice(&row);
+                self.bytes_used += dim * 4;
+            }
             if let Some(kind) = field.field_type.point_kind {
                 let Some(bits) = crate::index::points::point_bits(kind, &field.value) else {
                     return Err(Error::IllegalArgument(format!(
@@ -300,9 +349,10 @@ impl DocumentsBuffer {
     }
 
     /// Writes the buffered documents as segment `name`.
-    pub fn flush(self, dir: &Path, name: String, infos: &FieldInfos) -> Result<SegmentInfo> {
+    pub fn flush(mut self, dir: &Path, name: String, infos: &FieldInfos) -> Result<SegmentInfo> {
         let max_doc = self.max_doc;
         let mut w = SegmentWriter::new(name, max_doc, infos.clone());
+        w.set_vectors(std::mem::take(&mut self.vectors));
         for (number, fb) in self.fields.into_iter().enumerate() {
             let Some(mut fb) = fb else { continue };
             if fb.terms.is_empty() {

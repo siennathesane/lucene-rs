@@ -14,6 +14,7 @@ pub mod segment;
 mod segment_writer;
 mod stored;
 pub(crate) mod terms;
+pub mod vector;
 pub mod writer;
 
 pub use field_infos::{FieldInfo, FieldInfos};

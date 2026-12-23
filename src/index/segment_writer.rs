@@ -34,6 +34,7 @@ use std::path::Path;
 pub struct SegmentWriter {
     columns: Columns,
     points: PointFields,
+    vectors: std::collections::BTreeMap<u32, Vec<f32>>,
     name: String,
     max_doc: u32,
     fields: FieldInfos,
@@ -67,6 +68,7 @@ impl SegmentWriter {
         Self {
             columns: Columns::new(),
             points: PointFields::new(),
+            vectors: std::collections::BTreeMap::new(),
             name,
             max_doc,
             fields,
@@ -217,7 +219,14 @@ impl SegmentWriter {
         self.points = points;
     }
 
-    pub fn finish(self, dir: &Path) -> Result<SegmentInfo> {
+    /// The segment's knn vector fields (dense, row-major by doc); graphs are built here
+    /// at flush time.
+    pub fn set_vectors(&mut self, vectors: std::collections::BTreeMap<u32, Vec<f32>>) {
+        self.vectors = vectors;
+    }
+
+    pub fn finish(mut self, dir: &Path) -> Result<SegmentInfo> {
+        let vectors = std::mem::take(&mut self.vectors);
         let Self {
             columns,
             points,
@@ -231,6 +240,7 @@ impl SegmentWriter {
             stored,
             ..
         } = self;
+        let vector_fields = fields.clone();
         pw.doc_out.write_bytes(&[0u8; 64]); // slack so fixed-width reads never run off the end
         write_footer(&mut pw.doc_out);
         write_footer(&mut pw.pos_out);
@@ -247,7 +257,7 @@ impl SegmentWriter {
         };
         let (fdt, fdx) = stored.finish()?;
         let info = SegmentInfo {
-            format_version: 4,
+            format_version: 5,
             name,
             max_doc,
             fields,
@@ -264,6 +274,11 @@ impl SegmentWriter {
         write("fdx", &fdx)?;
         write("dvm", &doc_values::encode(&columns, max_doc)?)?;
         write("pts", &points::encode(&points, max_doc)?)?;
+        if !vectors.is_empty() {
+            let mut vec_out = crate::codec::store::Out::new();
+            crate::index::vector::encode_all(vectors, &vector_fields, &mut vec_out);
+            write("vec", &vec_out.buf)?;
+        }
         write("si", &info.encode()?)?; // last: a segment is complete once its .si exists
         Ok(info)
     }

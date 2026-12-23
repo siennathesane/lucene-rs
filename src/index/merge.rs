@@ -267,9 +267,49 @@ pub(crate) fn merge_segments(
         columns.insert(info.number, values);
     }
     w.set_points(merge_points(infos, readers, &maps));
+    w.set_vectors(merge_vectors(readers, &maps)?);
     w.set_doc_values(columns);
     w.set_stored(stored);
     Ok(Some(w.finish(dir)?))
+}
+
+/// Rebuilds knn vector fields for a merged segment (v1: the graph is rebuilt from the
+/// merged vectors, Lucene's incremental graph merge is a follow-up). Fields must be dense
+/// in every source segment.
+fn merge_vectors(
+    readers: &[&SegmentReader],
+    maps: &[Vec<Option<u32>>],
+) -> Result<std::collections::BTreeMap<u32, Vec<f32>>> {
+    let mut out = std::collections::BTreeMap::new();
+    // union of vector fields across sources; every reader must carry every one of them
+    let mut wanted: Vec<(u32, String)> = Vec::new();
+    for reader in readers {
+        for info in reader.info.fields.iter().filter(|f| f.vector.is_some()) {
+            if !wanted.iter().any(|(n, _)| *n == info.number) {
+                wanted.push((info.number, info.name.clone()));
+            }
+        }
+    }
+    for (number, name) in wanted {
+        let mut flat = Vec::new();
+        for (reader, map) in readers.iter().zip(maps) {
+            let Some(field) = reader.vector_field(&name) else {
+                return Err(crate::error::Error::IllegalArgument(format!(
+                    "vector field must be dense across merged segments: {name}"
+                )));
+            };
+            for (doc, new) in (0..reader.max_doc()).zip(map) {
+                if new.is_some() {
+                    let Some(d) = usize::try_from(doc).ok() else {
+                        continue;
+                    };
+                    flat.extend_from_slice(field.vector(d));
+                }
+            }
+        }
+        out.insert(number, flat);
+    }
+    Ok(out)
 }
 
 /// Rebuilds point fields for a merged segment: rows re-read per source document, values

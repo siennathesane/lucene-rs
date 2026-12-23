@@ -1375,6 +1375,7 @@ mod tests {
                 index_options: crate::IndexOptions::None,
                 has_norms: false,
                 point_kind: None,
+                vector: None,
             })
             .expect("insert");
         fields
@@ -1535,6 +1536,7 @@ mod tests {
                     index_options: crate::IndexOptions::None,
                     has_norms: false,
                     point_kind: None,
+                    vector: None,
                 })
                 .unwrap();
         }

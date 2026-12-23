@@ -100,6 +100,9 @@ pub struct FieldType {
     /// variant selects the value type (`Some(I64)` for `point_i64`, `Some(F64)` for
     /// `point_f64`, `None` for no points).
     pub point_kind: Option<DocValuesType>,
+    /// The field carries a dense knn vector of this dimension with this similarity
+    /// (Lucene's `KnnFloatVectorField`).
+    pub vector: Option<(u32, VectorSim)>,
 }
 
 impl FieldType {
@@ -111,6 +114,7 @@ impl FieldType {
         stored: false,
         omit_norms: false,
         point_kind: None,
+        vector: None,
     };
     /// Lucene's `StringField.TYPE_NOT_STORED`: the exact value as a single token, docs only.
     pub const STRING: Self = Self {
@@ -120,6 +124,7 @@ impl FieldType {
         stored: false,
         omit_norms: true,
         point_kind: None,
+        vector: None,
     };
     /// Lucene's `StoredField.TYPE`: stored, not indexed.
     pub const STORED_ONLY: Self = Self {
@@ -129,6 +134,7 @@ impl FieldType {
         stored: true,
         omit_norms: true,
         point_kind: None,
+        vector: None,
     };
 
     #[must_use]
@@ -157,6 +163,38 @@ impl FieldType {
 pub enum Store {
     Yes,
     No,
+}
+
+/// Similarity function for knn vector fields (Lucene's `VectorSimilarityFunction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorSim {
+    /// `1 / (1 + euclidean distance)` (Lucene's `EUCLIDEAN`).
+    Euclidean,
+    /// `(1 + dot) / 2`, for unit-length vectors (Lucene's `DOT_PRODUCT`).
+    DotProduct,
+    /// `(1 + cosine) / 2` (Lucene's `COSINE`).
+    Cosine,
+}
+
+impl VectorSim {
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Euclidean => 0,
+            Self::DotProduct => 1,
+            Self::Cosine => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Euclidean),
+            1 => Some(Self::DotProduct),
+            2 => Some(Self::Cosine),
+            _ => None,
+        }
+    }
 }
 
 /// A field value. Only `Text` can be indexed; all variants can be stored.
@@ -225,6 +263,25 @@ impl From<f64> for FieldValue {
     }
 }
 
+/// Little-endian f32 bytes (the stored form of a knn vector value).
+#[must_use]
+pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// Decodes little-endian f32 bytes ( [`Field::knn_vector`] values).
+#[must_use]
+#[allow(clippy::chunks_exact_to_as_chunks)] // array_chunks is still unstable
+pub fn f32_from_bytes(b: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(b.len() / 4);
+    for chunk in b.chunks_exact(4) {
+        if let Ok(arr) = <[u8; 4]>::try_from(chunk) {
+            out.push(f32::from_le_bytes(arr));
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -241,6 +298,27 @@ impl Field {
         let mut ft = FieldType::STORED_ONLY.stored(false);
         ft.point_kind = Some(DocValuesType::I64);
         Self::new(name, value, ft)
+    }
+
+    /// Dense knn vector (Lucene's `KnnFloatVectorField`): approximate nearest-neighbor
+    /// search over `vector` with `sim`. Not stored; one vector per document per field
+    /// (dense in this version, ordinal = document id).
+    #[must_use]
+    pub fn knn_vector(name: impl Into<String>, vector: &[f32], sim: VectorSim) -> Self {
+        let dim = u32::try_from(vector.len()).unwrap_or(u32::MAX);
+        Self {
+            name: name.into(),
+            value: FieldValue::Bytes(f32_bytes(vector)),
+            field_type: FieldType {
+                doc_values: None,
+                index_options: IndexOptions::None,
+                tokenized: false,
+                stored: false,
+                omit_norms: true,
+                point_kind: None,
+                vector: Some((dim, sim)),
+            },
+        }
     }
 
     /// Indexed double point (Lucene's `DoublePoint`); see [`Field::point_i64`].

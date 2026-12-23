@@ -66,6 +66,12 @@ pub(super) enum Weight {
         automaton: crate::automaton::Automaton,
         score: f32,
     },
+    /// Approximate nearest neighbors of `vector` in the field's HNSW graph.
+    Knn {
+        field: String,
+        vector: Vec<f32>,
+        k: u32,
+    },
     /// `sim` is `None` when the term occurs nowhere in the index.
     Term {
         term: Term,
@@ -111,6 +117,16 @@ impl IndexSearcher {
     /// As for [`DirectoryReader::document`].
     pub fn doc(&self, doc: u32) -> Result<Document> {
         self.reader.document(doc)
+    }
+
+    /// The segment's knn vector field, for brute-force scoring in tools
+    /// ([`lucene_rs::index::vector::VectorField::search`] is the graph search).
+    #[must_use]
+    pub fn vector_field(&self, field: &str) -> Option<&crate::index::vector::VectorField> {
+        self.reader
+            .segments()
+            .first()
+            .and_then(|seg| seg.vector_field(field))
     }
 
     /// All doc values of `field` for a document, ascending — empty when the document has
@@ -159,6 +175,11 @@ impl IndexSearcher {
                     score: boost,
                 }
             }
+            Query::Knn { field, vector, k } => Weight::Knn {
+                field: field.clone(),
+                vector: vector.clone(),
+                k: *k,
+            },
             Query::Term(term) => {
                 let field = term.field.as_str();
                 let sim = match (
@@ -388,6 +409,18 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
                 return Ok(());
             }
         }
+        Weight::Knn { field, vector, k } => {
+            let Some(field) = seg.vector_field(field) else {
+                return Ok(());
+            };
+            // vector node ordinals are segment doc ids (dense fields)
+            for (ord, score) in field.search(vector, usize::try_from(*k).unwrap_or(1)) {
+                if is_live(live, i32::try_from(ord).unwrap_or(i32::MAX)) {
+                    c.collect(i32::try_from(ord).unwrap_or(i32::MAX), score);
+                }
+            }
+            return Ok(());
+        }
         _ => {}
     }
     if let Some(mut s) = scorer(w, seg)? {
@@ -563,7 +596,9 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             automaton,
             score,
         } => multi_term_scorer(seg, field, automaton, *score),
-        Weight::MatchNone => None,
+        // knn scores are per-document similarities and feed the collector directly in
+        // `score_segment`; a knn clause nested in a boolean query is not supported.
+        Weight::Knn { .. } | Weight::MatchNone => None,
         Weight::Term { term, sim } => sim
             .as_ref()
             .and_then(|sim| term_scorer(seg, term, sim, false))

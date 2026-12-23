@@ -1,7 +1,7 @@
 //! Per-index field metadata (Lucene's `FieldInfos`). Field numbers are global to an index so
 //! segments can be merged without renumbering.
 
-use crate::document::{DocValuesType, FieldType, IndexOptions};
+use crate::document::{DocValuesType, FieldType, IndexOptions, VectorSim};
 use crate::error::{Error, Result};
 use crate::num::{u32_from, usize_from};
 use std::collections::HashMap;
@@ -15,6 +15,8 @@ pub struct FieldInfo {
     pub has_norms: bool,
     /// The field carries indexed numeric points of this value type (range filters).
     pub point_kind: Option<DocValuesType>,
+    /// The field carries a dense knn vector: dimension and similarity.
+    pub vector: Option<(u32, VectorSim)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +87,7 @@ impl FieldInfos {
             index_options: ft.index_options,
             has_norms: ft.is_indexed() && !ft.omit_norms,
             point_kind: ft.point_kind,
+            vector: ft.vector,
         })?;
         Ok(number)
     }
@@ -116,6 +119,14 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
             a.name
         )));
     }
+    if let (Some((ad, asim)), Some((bd, bsim))) = (a.vector, b.vector)
+        && (ad != bd || asim != bsim)
+    {
+        return Err(Error::IllegalArgument(format!(
+            "cannot change vector dimension or similarity of {}",
+            a.name
+        )));
+    }
     let mut merged = if a.index_options == IndexOptions::None {
         b.clone()
     } else {
@@ -123,5 +134,6 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
     };
     merged.doc_values = a.doc_values.or(b.doc_values);
     merged.point_kind = a.point_kind.or(b.point_kind);
+    merged.vector = a.vector.or(b.vector);
     Ok(merged)
 }

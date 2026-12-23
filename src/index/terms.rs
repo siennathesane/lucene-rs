@@ -221,23 +221,23 @@ impl FieldTerms {
         // 0x39 + 1), so the block pointer itself must advance.
         let mut next_block: Option<usize> = None;
         loop {
-            let block = next_block.map_or_else(
-                || {
-                    // last block whose first term is <= key (block 0 before the first term)
-                    let mut lo = 0usize;
-                    let mut hi = self.index_entries.len();
-                    while lo < hi {
-                        let mid = usize::midpoint(lo, hi);
-                        if self.index_term(mid) <= key.as_slice() {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
+            #[allow(clippy::option_if_let_else)] // the else branch is a whole binary search
+            let block = if let Some(b) = next_block {
+                b
+            } else {
+                // last block whose first term is <= key (block 0 before the first term)
+                let mut lo = 0usize;
+                let mut hi = self.index_entries.len();
+                while lo < hi {
+                    let mid = usize::midpoint(lo, hi);
+                    if self.index_term(mid) <= key.as_slice() {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
-                    lo.saturating_sub(1)
-                },
-                |b| b,
-            );
+                }
+                lo.saturating_sub(1)
+            };
             let Some(&(_, _, fp)) = self.index_entries.get(block) else {
                 return out;
             };

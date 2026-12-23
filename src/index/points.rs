@@ -523,6 +523,7 @@ mod tests {
                 index_options: crate::IndexOptions::None,
                 has_norms: false,
                 point_kind: Some(DocValuesType::I64),
+                vector: None,
             })
             .unwrap();
         fields
@@ -590,6 +591,7 @@ mod narrow_probe {
                 index_options: crate::IndexOptions::None,
                 has_norms: false,
                 point_kind: Some(DocValuesType::I64),
+                vector: None,
             })
             .unwrap();
         let parsed = parse(&bytes, &fields_meta).unwrap();

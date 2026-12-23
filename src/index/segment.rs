@@ -26,8 +26,9 @@ pub const POS_CODEC: &str = "LuceneRsPostingsPos";
 pub const TIM_CODEC: &str = "LuceneRsTerms";
 pub const NRM_CODEC: &str = "LuceneRsNorms";
 pub const VERSION: u32 = 1;
-pub(crate) const EXTENSIONS: &[&str] =
-    &["si", "doc", "pos", "tim", "nrm", "fdt", "fdx", "dvm", "pts"];
+pub(crate) const EXTENSIONS: &[&str] = &[
+    "si", "doc", "pos", "tim", "nrm", "fdt", "fdx", "dvm", "pts", "vec",
+];
 
 /// Index-wide statistics of one field in one segment (inputs to BM25).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,6 +95,16 @@ impl SegmentInfo {
             if self.format_version >= 4 {
                 out.write_byte(f.point_kind.map_or(0, DocValuesType::to_byte));
             }
+            if self.format_version >= 5 {
+                match f.vector {
+                    None => out.write_byte(0),
+                    Some((dim, sim)) => {
+                        out.write_byte(1);
+                        out.write_vint(dim);
+                        out.write_byte(sim.to_byte());
+                    }
+                }
+            }
             if let Some(s) = self.field_stats(f.number) {
                 out.write_byte(1);
                 out.write_vlong(s.doc_count);
@@ -112,13 +123,16 @@ impl SegmentInfo {
 
     fn decode(data: &[u8], file: &str) -> Result<Self> {
         verify_checksum(data, file)?;
-        let (start, format_version) = match check_header(data, SI_CODEC, 4, file) {
-            Ok(start) => (start, 4),
-            Err(_) => match check_header(data, SI_CODEC, 3, file) {
-                Ok(start) => (start, 3),
-                Err(_) => match check_header(data, SI_CODEC, 2, file) {
-                    Ok(start) => (start, 2),
-                    Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+        let (start, format_version) = match check_header(data, SI_CODEC, 5, file) {
+            Ok(start) => (start, 5),
+            Err(_) => match check_header(data, SI_CODEC, 4, file) {
+                Ok(start) => (start, 4),
+                Err(_) => match check_header(data, SI_CODEC, 3, file) {
+                    Ok(start) => (start, 3),
+                    Err(_) => match check_header(data, SI_CODEC, 2, file) {
+                        Ok(start) => (start, 2),
+                        Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+                    },
                 },
             },
         };
@@ -161,6 +175,20 @@ impl SegmentInfo {
             } else {
                 None
             };
+            let vector = if format_version >= 5 {
+                match i.read_byte() {
+                    0 => None,
+                    1 => {
+                        let dim = i.read_vint();
+                        let sim = crate::document::VectorSim::from_byte(i.read_byte())
+                            .ok_or_else(|| corrupt("invalid vector similarity"))?;
+                        Some((dim, sim))
+                    }
+                    _ => return Err(corrupt("invalid vector metadata")),
+                }
+            } else {
+                None
+            };
             info.fields.insert(FieldInfo {
                 doc_values,
                 name,
@@ -168,6 +196,7 @@ impl SegmentInfo {
                 index_options,
                 has_norms,
                 point_kind,
+                vector,
             })?;
             if i.read_byte() == 1 {
                 let stats = FieldStats {
@@ -220,6 +249,7 @@ pub struct SegmentReader {
     dvm: Option<Mmap>,
     dv: DvStore,
     pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
+    vec: Option<(Mmap, BTreeMap<u32, crate::index::vector::VectorField>)>,
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -256,6 +286,13 @@ impl SegmentReader {
             Some(data) => {
                 let parsed = crate::index::points::parse(&data, &info.fields)?;
                 Some((data, parsed.fields))
+            }
+            None => None,
+        };
+        let vec = match map_opt(dir, &format!("{name}.vec"))? {
+            Some(data) => {
+                let parsed = crate::index::vector::parse_all(&data)?;
+                Some((data, parsed))
             }
             None => None,
         };
@@ -308,6 +345,7 @@ impl SegmentReader {
             dvm,
             dv,
             pts,
+            vec,
             numeric,
             info,
             del_gen,
@@ -430,6 +468,12 @@ impl SegmentReader {
         let lower = bound_u64(lower)?;
         let upper = bound_u64(upper)?;
         Some(view.range_docs(&lower, &upper))
+    }
+
+    /// The segment's HNSW vector field of `name`, for knn search.
+    pub(crate) fn vector_field(&self, name: &str) -> Option<&crate::index::vector::VectorField> {
+        let number = self.info.fields.get(name)?.number;
+        self.vec.as_ref()?.1.get(&number)
     }
 
     /// Distinct document count with a point of `field` inside the bounds (sortable bits),
