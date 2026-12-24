@@ -92,6 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
+    let config = if lucene_mode {
+        config.write_format(lucene_rs::index::lucene_writer::WriteFormat::Lucene104)
+    } else {
+        config
+    };
     let config = if sort_key {
         config
             .index_sort(vec![lucene_rs::SortField::new(
@@ -192,13 +197,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let added = t.elapsed().as_secs_f64();
-    if !lucene_mode || force_merge {
+    if !lucene_mode {
         w.force_merge(1)?;
-    }
-    if let Some(term) = delete_term {
-        // persist a deletions generation (Lucene90 .liv for --lucene-format)
-        w.delete_documents(&lucene_rs::Term::new("body", term.as_str()));
-        w.commit()?;
     }
     w.close()?;
     println!(
