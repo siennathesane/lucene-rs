@@ -597,6 +597,7 @@ const META_CODEC: &str = "Lucene104PostingsWriterMeta";
 pub(crate) const TERMS_CODEC: &str = "Lucene104PostingsWriterTerms";
 pub(crate) const P_BLOCK: usize = 256;
 const P_LEVEL1_MASK: u32 = (32 * P_BLOCK as u32) - 1;
+const P_MAX_EXCEPTIONS: usize = 7;
 
 /// `Lucene104PostingsWriter.encodeTerm` for docs-only fields: docStartFP delta
 /// (<<1), singleton-run zigzag delta (<<1|1), optional raw singleton doc id.
@@ -625,6 +626,8 @@ pub(crate) struct TermMeta {
     /// `df == 1` terms pulse their doc id into the terms dict instead of a block.
     pub singleton_doc_id: Option<i32>,
     pub doc_freq: u32,
+    /// Total term freq (== `doc_freq` for docs-only fields).
+    pub total_term_freq: u64,
 }
 
 /// `Lucene104PostingsWriter.writeVInt15/writeVLong15`: two bytes when the value fits
@@ -667,6 +670,88 @@ fn write_group_vints(out: &mut LuceneOut, values: &[i32]) {
     }
 }
 
+/// `PForUtil.encode`: 256 freqs as patched FOR — at most 7 exceptions carry their
+/// high bits in trailing (index, value) byte pairs; an all-equal low block collapses
+/// to a vInt.
+fn pfor_util_encode(freqs: &mut [u32; P_BLOCK], out: &mut LuceneOut) {
+    let mut histogram = [0usize; 32];
+    let mut max_bits = 0u32;
+    for v in freqs.iter() {
+        let bits = 32 - v.leading_zeros();
+        histogram[bits as usize] += 1;
+        max_bits = max_bits.max(bits);
+    }
+    let min_bits = max_bits.saturating_sub(8);
+    let mut cumulative = 0usize;
+    let mut patched_bits = max_bits;
+    let mut num_exceptions = 0usize;
+    let mut b = max_bits;
+    while b >= min_bits && b > 0 {
+        if cumulative > P_MAX_EXCEPTIONS {
+            break;
+        }
+        patched_bits = b;
+        num_exceptions = cumulative;
+        cumulative += histogram[b as usize];
+        b -= 1;
+    }
+    let max_unpatched = (1u32 << patched_bits).wrapping_sub(1);
+    let mut exceptions = Vec::with_capacity(num_exceptions * 2);
+    if num_exceptions > 0 {
+        for (i, v) in freqs.iter_mut().enumerate() {
+            if *v > max_unpatched {
+                exceptions.push(i as u8);
+                exceptions.push((*v >> patched_bits) as u8);
+                *v &= max_unpatched;
+            }
+        }
+    }
+    let all_equal = freqs[1..].iter().all(|v| *v == freqs[0]);
+    if all_equal && max_bits <= 8 {
+        // all-equal blocks drop the bit width entirely; exception high bits are
+        // pre-shifted so the decoder can add them onto the collapsed value
+        if !exceptions.is_empty() {
+            for e in exceptions[1..].iter_mut().step_by(2) {
+                *e = e.checked_shl(patched_bits).unwrap_or(0);
+            }
+        }
+        out.write_byte((num_exceptions as u8) << 5);
+        out.write_vint(freqs[0]);
+    } else {
+        out.write_byte(((num_exceptions as u8) << 5) | patched_bits as u8);
+        let mut packed = Out::new();
+        crate::codec::forutil::encode(freqs, patched_bits, &mut packed);
+        out.append_out(&packed);
+    }
+    out.write_bytes(&exceptions);
+}
+
+/// `Lucene104PostingsWriter.writeImpacts` (no norms: every impact carries norm 1,
+/// so normDelta folds away and each entry is a single vInt).
+fn write_impacts_no_norms(impacts: &[u32], out: &mut LuceneOut) {
+    let mut previous = 0u32;
+    for freq in impacts {
+        let freq_delta = freq - previous - 1;
+        out.write_vint(freq_delta << 1);
+        previous = *freq;
+    }
+}
+
+/// `PostingsUtil.writeVIntBlock`: combined (docDelta<<1 | freq==1) group-vints, then
+/// the freqs > 1 as plain vints.
+fn write_vint_block(out: &mut LuceneOut, deltas: &[i32], freqs: &[u32]) {
+    let mut combined: Vec<i32> = Vec::with_capacity(deltas.len());
+    for (d, f) in deltas.iter().zip(freqs) {
+        combined.push(d << 1 | i32::from(*f == 1));
+    }
+    write_group_vints(out, &combined);
+    for f in freqs {
+        if *f != 1 {
+            out.write_vint(*f);
+        }
+    }
+}
+
 /// Docs-only Lucene104 postings: one `.doc` stream plus the `.psm` meta file.
 /// Terms arrive in dictionary order with ascending, unique doc ids.
 pub(crate) struct LucenePostingsWriter {
@@ -676,6 +761,17 @@ pub(crate) struct LucenePostingsWriter {
     level1: LuceneOut,
     scratch: LuceneOut,
     deltas: Vec<i32>,
+    freqs: Vec<u32>,
+    /// Per-field mode (`Lucene104PostingsWriter.setField`): freqs fields write
+    /// packed freq blocks and impact-carrying skip data.
+    write_freqs: bool,
+    /// The four `.psm` impact stats (max over the segment, LE writeInts at close).
+    max_impacts_l0: u32,
+    max_impact_bytes_l0: u32,
+    max_impacts_l1: u32,
+    max_impact_bytes_l1: u32,
+    /// Running max freq across the current level-1 span (impacts for its skip entry).
+    level1_max_freq: Option<u32>,
     doc_count: u32,
     last_doc_id: i32,
     level0_last_doc: i32,
@@ -696,12 +792,24 @@ impl LucenePostingsWriter {
             level1: LuceneOut::new(),
             scratch: LuceneOut::new(),
             deltas: Vec::with_capacity(P_BLOCK),
+            freqs: Vec::with_capacity(P_BLOCK),
+            write_freqs: false,
+            max_impacts_l0: 0,
+            max_impact_bytes_l0: 0,
+            max_impacts_l1: 0,
+            max_impact_bytes_l1: 0,
+            level1_max_freq: None,
             doc_count: 0,
             last_doc_id: -1,
             level0_last_doc: -1,
             level1_last_doc: -1,
             doc_start_fp: 0,
         }
+    }
+
+    /// `Lucene104PostingsWriter.setField`: whether this field carries freqs.
+    pub(crate) const fn set_field(&mut self, write_freqs: bool) {
+        self.write_freqs = write_freqs;
     }
 
     pub(crate) fn start_term(&mut self) {
@@ -711,26 +819,54 @@ impl LucenePostingsWriter {
         self.level1_last_doc = -1;
         self.doc_count = 0;
         self.deltas.clear();
+        self.freqs.clear();
+        self.level1_max_freq = None;
     }
 
-    pub(crate) fn write_doc(&mut self, doc_id: u32) {
+    pub(crate) fn write_doc(&mut self, doc_id: u32, freq: u32) {
         if self.deltas.len() == P_BLOCK {
             self.flush_block(false);
         }
         let delta = i32::try_from(doc_id).unwrap_or(i32::MAX) - self.last_doc_id;
         self.deltas.push(delta);
+        if self.write_freqs {
+            self.freqs.push(freq);
+            self.level1_max_freq = Some(self.level1_max_freq.unwrap_or(1).max(freq));
+        }
         self.last_doc_id = i32::try_from(doc_id).unwrap_or(i32::MAX);
         self.doc_count += 1; // Lucene's finishDoc
     }
 
-    /// `Lucene104PostingsWriter.finishDoc` + `flushDocBlock` (docs-only: no impacts).
+    /// `Lucene104PostingsWriter.finishDoc` + `flushDocBlock`. Freq fields lead each
+    /// skip entry with the block's competitive impacts (norm-less fields emit a
+    /// single `(maxFreq, 1)` impact).
     fn flush_block(&mut self, finish_term: bool) {
         if self.deltas.len() < P_BLOCK {
-            write_group_vints(&mut self.level0, &self.deltas);
+            if self.write_freqs {
+                write_vint_block(&mut self.level0, &self.deltas, &self.freqs);
+            } else {
+                write_group_vints(&mut self.level0, &self.deltas);
+            }
         } else {
-            // per-block skip entry: vlong(numSkipBytes = the vint15 pair) precedes
-            // the pair and the block bytes in the level-1 buffer
+            if self.write_freqs {
+                // impacts precede the block in the level-0 skip entry
+                let max_freq = self.freqs.iter().copied().max().unwrap_or(1);
+                let impacts = [max_freq];
+                write_impacts_no_norms(&impacts, &mut self.scratch);
+                let num_impact_bytes = self.scratch.buf.len() as u64;
+                self.max_impacts_l0 = self.max_impacts_l0.max(1);
+                self.max_impact_bytes_l0 = self.max_impact_bytes_l0.max(num_impact_bytes as u32);
+                self.level0.write_vlong(num_impact_bytes);
+                let scratch = std::mem::take(&mut self.scratch);
+                self.level0.append_from(&scratch);
+            }
+            let num_skip_bytes = self.level0.buf.len();
             self.encode_doc_block();
+            if self.write_freqs {
+                let mut freq_block = [0u32; P_BLOCK];
+                freq_block[..self.freqs.len()].copy_from_slice(&self.freqs);
+                pfor_util_encode(&mut freq_block, &mut self.level0);
+            }
             write_vint15(
                 &mut self.scratch,
                 u32::try_from(self.last_doc_id - self.level0_last_doc).unwrap_or(u32::MAX),
@@ -739,7 +875,7 @@ impl LucenePostingsWriter {
                 &mut self.scratch,
                 u32::try_from(self.level0.buf.len()).unwrap_or(u32::MAX),
             );
-            let num_skip_bytes = self.scratch.buf.len();
+            let num_skip_bytes = num_skip_bytes + self.scratch.buf.len();
             self.level1
                 .write_vlong(u64::try_from(num_skip_bytes).unwrap_or(u64::MAX));
             let scratch = std::mem::take(&mut self.scratch);
@@ -748,6 +884,7 @@ impl LucenePostingsWriter {
         let block = std::mem::take(&mut self.level0);
         self.level1.append_from(&block);
         self.deltas.clear();
+        self.freqs.clear();
         self.level0_last_doc = self.last_doc_id;
         if self.doc_count & P_LEVEL1_MASK == 0 {
             self.write_level1_skip();
@@ -798,8 +935,26 @@ impl LucenePostingsWriter {
     fn write_level1_skip(&mut self) {
         self.doc
             .write_vint(u32::try_from(self.last_doc_id - self.level1_last_doc).unwrap_or(u32::MAX));
-        self.doc
-            .write_vlong(u64::try_from(self.level1.buf.len()).unwrap_or(u64::MAX));
+        if self.write_freqs {
+            // level-1 entry: [vlong level1Len][short skipBytes][short numImpactBytes]
+            // [impacts][the accumulated level-0 entries]
+            let max_freq = self.level1_max_freq.take().unwrap_or(1);
+            let impacts = [max_freq];
+            write_impacts_no_norms(&impacts, &mut self.scratch);
+            let num_impact_bytes = self.scratch.buf.len() as u64;
+            self.max_impacts_l1 = self.max_impacts_l1.max(1);
+            self.max_impact_bytes_l1 = self.max_impact_bytes_l1.max(num_impact_bytes as u32);
+            let level1_len = 2 * 2 + self.scratch.buf.len() + self.level1.buf.len();
+            self.doc
+                .write_vlong(u64::try_from(level1_len).unwrap_or(u64::MAX));
+            self.doc.write_short((self.scratch.buf.len() + 2) as u16);
+            self.doc.write_short(num_impact_bytes as u16);
+            let scratch = std::mem::take(&mut self.scratch);
+            self.doc.append_from(&scratch);
+        } else {
+            self.doc
+                .write_vlong(u64::try_from(self.level1.buf.len()).unwrap_or(u64::MAX));
+        }
         let level1 = std::mem::take(&mut self.level1);
         self.doc.append_from(&level1);
         self.level1_last_doc = self.last_doc_id;
@@ -818,6 +973,7 @@ impl LucenePostingsWriter {
             doc_start_fp: self.doc_start_fp,
             singleton_doc_id: singleton,
             doc_freq,
+            total_term_freq: u64::from(doc_freq),
         }
     }
 
@@ -826,10 +982,10 @@ impl LucenePostingsWriter {
         // Lucene footers .doc first and stamps the POST-footer length into .psm
         footer(&mut self.doc);
         let doc_end = u64::try_from(self.doc.buf().len()).unwrap_or(u64::MAX);
-        self.psm.write_int(0);
-        self.psm.write_int(0);
-        self.psm.write_int(0);
-        self.psm.write_int(0);
+        self.psm.write_int(self.max_impacts_l0);
+        self.psm.write_int(self.max_impact_bytes_l0);
+        self.psm.write_int(self.max_impacts_l1);
+        self.psm.write_int(self.max_impact_bytes_l1);
         self.psm.write_long(doc_end);
         footer(&mut self.psm);
         write_synced_lucene(&dir.join(format!("{name}.psm")), self.psm.buf())?;
@@ -1056,14 +1212,14 @@ mod postings_tests {
         let id = [3u8; 16];
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
-        w.write_doc(5);
+        w.write_doc(5, 1);
         let meta1 = w.finish_term(1);
         // delta 5-(-1)=6 pulses singletonDocID = 6-1 = 5 (the doc id itself)
         assert_eq!(meta1.singleton_doc_id, Some(5));
 
         w.start_term();
         for d in [2u32, 7, 9] {
-            w.write_doc(d);
+            w.write_doc(d, 1);
         }
         let meta2 = w.finish_term(3);
         assert_eq!(meta2.singleton_doc_id, None);
@@ -1106,7 +1262,7 @@ mod postings_tests {
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..600u32 {
-            w.write_doc(d);
+            w.write_doc(d, 1);
         }
         let meta = w.finish_term(600);
         w.close(dir.path(), "_0").unwrap();
@@ -1123,7 +1279,7 @@ mod postings_tests {
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..9000u32 {
-            w.write_doc(d);
+            w.write_doc(d, 1);
         }
         let meta = w.finish_term(9000);
         w.close(dir.path(), "_0").unwrap();
@@ -1157,7 +1313,7 @@ mod postings_tests {
         // 256-doc span with 10 sparse hits -> bit set encoding, not FOR
         let hits = [0u32, 5, 30, 61, 62, 63, 64, 130, 200, 255];
         for d in hits {
-            w.write_doc(d);
+            w.write_doc(d, 1);
         }
         let meta = w.finish_term(10);
         w.close(dir.path(), "_0").unwrap();
@@ -1639,6 +1795,9 @@ pub(crate) struct LuceneFieldTermsWriter {
     prefix_starts: Vec<usize>,
     num_terms: u64,
     sum_doc_freq: u64,
+    sum_total_term_freq: u64,
+    /// Whether the field carries freqs (stats blob gains the ttf-delta vlong).
+    has_freqs: bool,
     docs_seen: u32,
     first_term: Option<Vec<u8>>,
     last_term_written: Option<Vec<u8>>,
@@ -1655,7 +1814,7 @@ impl LuceneFieldTermsWriter {
         footer(&mut self.terms_out);
     }
 
-    pub(crate) fn new(field_number: u32, id: &[u8; 16], suffix: &str) -> Self {
+    pub(crate) fn new(field_number: u32, id: &[u8; 16], suffix: &str, has_freqs: bool) -> Self {
         let mut terms_out = LuceneOut::new();
         index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, id, suffix);
         Self {
@@ -1663,11 +1822,13 @@ impl LuceneFieldTermsWriter {
             index_out: LuceneOut::new(),
             meta: Vec::new(),
             field_number,
+            has_freqs,
             pending: Vec::new(),
             last_term: Vec::new(),
             prefix_starts: Vec::new(),
             num_terms: 0,
             sum_doc_freq: 0,
+            sum_total_term_freq: 0,
             docs_seen: 0,
             first_term: None,
             last_term_written: None,
@@ -1689,6 +1850,7 @@ impl LuceneFieldTermsWriter {
             }));
             self.num_terms += 1;
             self.sum_doc_freq += u64::from(term_meta.doc_freq);
+            self.sum_total_term_freq += term_meta.total_term_freq;
             self.docs_seen = self.docs_seen.max(docs_seen);
             if self.first_term.is_none() {
                 self.first_term = Some(bytes.clone());
@@ -1703,7 +1865,9 @@ impl LuceneFieldTermsWriter {
         let mut meta = std::mem::take(&mut self.meta);
         push_vint(&mut meta, self.field_number);
         push_vlong(&mut meta, self.num_terms);
-        // docs-only: sumTotalTermFreq omitted (== sumDocFreq implied)
+        if self.has_freqs {
+            push_vlong(&mut meta, self.sum_total_term_freq);
+        }
         push_vlong(&mut meta, self.sum_doc_freq);
         push_vint(&mut meta, self.docs_seen);
         let min_term = self.first_term.clone().unwrap_or_default();
@@ -1947,14 +2111,16 @@ impl LuceneFieldTermsWriter {
             match &self.pending[i] {
                 PendingEntry::Term(t) => {
                     let suffix = t.bytes.len() - prefix_len;
+                    let ttf = t.meta.total_term_freq;
                     if is_leaf_block {
                         suffix_lengths.write_vint(suffix as u32);
                     } else {
                         suffix_lengths.write_vint((suffix as u32) << 1);
                     }
                     suffix_bytes.write_bytes(&t.bytes[prefix_len..]);
-                    // StatsWriter docs-only: df==1 singletons run-length encoded
-                    if t.meta.doc_freq == 1 {
+                    // StatsWriter: df==1 singletons run-length encoded (docs-only
+                    // fields, or freq fields whose only doc has freq 1)
+                    if t.meta.doc_freq == 1 && (!self.has_freqs || ttf == 1) {
                         singleton_count += 1;
                     } else {
                         if singleton_count > 0 {
@@ -1962,6 +2128,9 @@ impl LuceneFieldTermsWriter {
                             singleton_count = 0;
                         }
                         stats.write_vint(t.meta.doc_freq << 1);
+                        if self.has_freqs {
+                            stats.write_vlong(ttf - u64::from(t.meta.doc_freq));
+                        }
                     }
                     encode_term_docs_only(&mut meta, last_state.as_ref(), &t.meta);
                     last_state = Some(t.meta.clone());
@@ -2026,6 +2195,7 @@ mod terms_tests {
             doc_start_fp: fp,
             singleton_doc_id: singleton,
             doc_freq: df,
+            total_term_freq: u64::from(df),
         }
     }
 
@@ -2055,7 +2225,7 @@ mod terms_tests {
             ));
         }
         let docs_seen = 12u32;
-        let mut writer = LuceneFieldTermsWriter::new(0, &id, "");
+        let mut writer = LuceneFieldTermsWriter::new(0, &id, "", false);
         let field_meta = writer.write_field(&terms, docs_seen, &mut index_out);
         // close(): vint(fields=1) + field meta + footer(.tip) + BE .tip len
         //          + footer(.tim) len ref + footer(.tmd)

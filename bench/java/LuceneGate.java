@@ -53,6 +53,8 @@ public class LuceneGate {
       }
       System.out.println("matchAll=" + all.length);
 
+      org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);
+      org.apache.lucene.index.TermsEnum te = terms.iterator();
       for (String expect : expects) {
         if (expect.isBlank()) continue;
         String[] parts = expect.split("\t");
@@ -63,6 +65,20 @@ public class LuceneGate {
         if (hits.length != count) {
           throw new AssertionError(
               "term '" + term + "' hits " + hits.length + " expected " + count);
+        }
+        if (parts.length > 2) {
+          long ttf = Long.parseLong(parts[2]);
+          if (!te.seekExact(new org.apache.lucene.util.BytesRef(term))) {
+            throw new AssertionError("term '" + term + "' missing from the terms enum");
+          }
+          if (te.docFreq() != count) {
+            throw new AssertionError(
+                "term '" + term + "' docFreq " + te.docFreq() + " expected " + count);
+          }
+          if (te.totalTermFreq() != ttf) {
+            throw new AssertionError(
+                "term '" + term + "' totalTermFreq " + te.totalTermFreq() + " expected " + ttf);
+          }
         }
       }
       System.out.println("terms=" + expects.size());
