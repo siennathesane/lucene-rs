@@ -238,13 +238,18 @@ public class FormatReader {
     }
     if (latest == null) throw new IOException("no segments_N");
     byte[] segBytes = Files.readAllBytes(Paths.get(idx, latest));
-    boolean v2;
+    int segVersion;
     try {
-      checkHeader(segBytes, "LuceneRsSegments", 2, latest);
-      v2 = true; // v2 adds per-segment soft-delete fields
-    } catch (IOException v1) {
-      checkHeader(segBytes, "LuceneRsSegments", 1, latest);
-      v2 = false;
+      checkHeader(segBytes, "LuceneRsSegments", 3, latest);
+      segVersion = 3; // v3 adds commit user data
+    } catch (IOException older) {
+      try {
+        checkHeader(segBytes, "LuceneRsSegments", 2, latest);
+        segVersion = 2; // v2 adds per-segment soft-delete fields
+      } catch (IOException v1) {
+        checkHeader(segBytes, "LuceneRsSegments", 1, latest);
+        segVersion = 1;
+      }
     }
     Cursor seg = new Cursor(segBytes, 0);
     // skip magic + string + version
@@ -263,9 +268,18 @@ public class FormatReader {
       maxDocs.add(seg.vint());
       seg.vlong(); // del_gen
       seg.vint(); // del_count
-      if (v2) {
+      if (segVersion >= 2) {
         seg.vlong(); // soft_del_gen
         seg.vint(); // soft_del_count
+      }
+    }
+    if (segVersion >= 3) {
+      int userDataCount = seg.vint(); // commit user data (skipped)
+      for (int i = 0; i < userDataCount; i++) {
+        int klen = seg.vint();
+        seg.pos += klen;
+        int vlen = seg.vint();
+        seg.pos += vlen;
       }
     }
     System.out.printf(

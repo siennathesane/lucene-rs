@@ -35,7 +35,7 @@ footer:  int32be !0x3FD76C17         -- FOOTER_MAGIC
 The header is 4 + string + 4 bytes; the footer is 16 bytes. All file offsets stored in
 other files are absolute (header included).
 
-## `segments_N` (codec `LuceneRsSegments`, version 2)
+## `segments_N` (codec `LuceneRsSegments`, version 3)
 
 `N` is the commit generation in decimal. Atomic replace: written as `pending_segments_N`,
 fsynced, renamed.
@@ -53,10 +53,15 @@ per segment:
   vint  del_count
   vlong soft_del_gen           -- 0 = no soft deletions, else _{name}_soft{gen}.sdel   [v2+]
   vint  soft_del_count         -- documents marked soft-deleted in that .sdel             [v2+]
+vint   user data count                                                                 [v3+]
+per entry: string key, string value                                            [v3+]
 footer
 ```
 
-v1 files read with the soft-delete fields zeroed; readers accept 1 and 2.
+The user data is the commit's key/value map (Lucene's `SegmentInfos.userData`), written
+from `IndexWriterConfig::commit_user_data` / `IndexWriter::set_commit_user_data` and read
+back from `IndexCommit::user_data`. v1 files read with the soft-delete fields zeroed, v2
+with empty user data; readers accept 1, 2 and 3.
 
 ## `{name}_soft{gen}.sdel` (codec `LuceneRsSoftDeletes`, version 1)
 

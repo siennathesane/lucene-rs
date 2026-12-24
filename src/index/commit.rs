@@ -6,13 +6,16 @@ use crate::error::{Error, Result, corrupt};
 use crate::index::codec_util::{
     check_header, read_string, verify_checksum, write_footer, write_header, write_string,
 };
+use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
 use crate::num::{u32_from, usize_from};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 const CODEC: &str = "LuceneRsSegments";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 pub const PREFIX: &str = "segments_";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub struct SegmentInfos {
     /// Source of new `.liv` generations.
     pub next_del_gen: u64,
     pub segments: Vec<SegmentCommitInfo>,
+    /// Commit user data (Lucene's `SegmentInfos.userData`), carried with every commit.
+    pub user_data: BTreeMap<String, String>,
 }
 
 pub fn segments_file(generation: u64) -> String {
@@ -94,10 +99,14 @@ impl SegmentInfos {
         let file = segments_file(generation);
         let data = fs::read(dir.join(&file))?;
         verify_checksum(&data, &file)?;
-        // v2 adds per-segment soft-delete fields; v1 files read with them zeroed
+        // v2 adds per-segment soft-delete fields, v3 adds commit user data; older files
+        // read with the missing fields empty/zeroed
         let (version, start) = match check_header(&data, CODEC, VERSION, &file) {
             Ok(start) => (VERSION, start),
-            Err(_) => (1, check_header(&data, CODEC, 1, &file)?),
+            Err(_) => match check_header(&data, CODEC, 2, &file) {
+                Ok(start) => (2, start),
+                Err(_) => (1, check_header(&data, CODEC, 1, &file)?),
+            },
         };
         let mut i = In::new(&data, start);
         let g = i.read_vlong();
@@ -118,11 +127,26 @@ impl SegmentInfos {
                 soft_del_count: if version >= 2 { i.read_vint() } else { 0 },
             });
         }
+        let user_data = if version >= 3 {
+            let count = i.read_vint();
+            let mut user_data = BTreeMap::new();
+            for _ in 0..count {
+                let key = read_string(&mut i, &file)?;
+                let value = read_string(&mut i, &file)?;
+                if user_data.insert(key, value).is_some() {
+                    return Err(corrupt(format!("{file}: duplicate commit user data key")));
+                }
+            }
+            user_data
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             generation,
             counter,
             next_del_gen,
             segments,
+            user_data,
         })
     }
 
@@ -141,6 +165,11 @@ impl SegmentInfos {
             out.write_vint(s.del_count);
             out.write_vlong(s.soft_del_gen);
             out.write_vint(s.soft_del_count);
+        }
+        out.write_vint(u32_from(self.user_data.len(), "commit user data")?);
+        for (key, value) in &self.user_data {
+            write_string(&mut out, key);
+            write_string(&mut out, value);
         }
         write_footer(&mut out);
         let file = segments_file(self.generation);
@@ -163,6 +192,182 @@ impl SegmentInfos {
             })
             .sum()
     }
+}
+
+/// Every file one committed segment occupies (its data files plus any deletions files).
+pub fn segment_files(s: &SegmentCommitInfo) -> Vec<String> {
+    let mut files: Vec<String> = EXTENSIONS
+        .iter()
+        .map(|ext| format!("{}.{ext}", s.name))
+        .collect();
+    if s.del_gen > 0 {
+        files.push(live_docs_file(&s.name, s.del_gen));
+    }
+    if s.soft_del_gen > 0 {
+        files.push(soft_deletes_file(&s.name, s.soft_del_gen));
+    }
+    files
+}
+
+/// A point-in-time view of the index at one `segments_N` generation (Lucene's
+/// `IndexCommit`).
+///
+/// Deletion policies mark commits with [`IndexCommit::delete`]; the writer removes the
+/// files of deleted commits at its next cleanup. Two commits compare equal when they
+/// share directory and generation, and commits order by generation.
+#[derive(Debug)]
+pub struct IndexCommit {
+    dir: PathBuf,
+    generation: u64,
+    segment_names: Vec<String>,
+    files: Vec<String>,
+    user_data: BTreeMap<String, String>,
+    deleted: AtomicBool,
+}
+
+impl Clone for IndexCommit {
+    fn clone(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            generation: self.generation,
+            segment_names: self.segment_names.clone(),
+            files: self.files.clone(),
+            user_data: self.user_data.clone(),
+            deleted: AtomicBool::new(self.deleted.load(AtomicOrdering::Relaxed)),
+        }
+    }
+}
+
+impl PartialEq for IndexCommit {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir && self.generation == other.generation
+    }
+}
+
+impl Eq for IndexCommit {}
+
+impl PartialOrd for IndexCommit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IndexCommit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.generation.cmp(&other.generation)
+    }
+}
+
+impl IndexCommit {
+    /// Parses commit `generation` from `dir`.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if the commit's `segments_N` cannot be read.
+    pub fn open(dir: impl AsRef<Path>, generation: u64) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let infos = SegmentInfos::read(&dir, generation)?;
+        Ok(Self::from_infos(&dir, generation, &infos))
+    }
+
+    pub(crate) fn from_infos(dir: &Path, generation: u64, infos: &SegmentInfos) -> Self {
+        let mut files = vec![segments_file(generation)];
+        for s in &infos.segments {
+            files.extend(segment_files(s));
+        }
+        Self {
+            dir: dir.to_path_buf(),
+            generation,
+            segment_names: infos.segments.iter().map(|s| s.name.clone()).collect(),
+            files,
+            user_data: infos.user_data.clone(),
+            deleted: AtomicBool::new(false),
+        }
+    }
+
+    /// A copy with the same identity but its own (clear) deleted flag — deletion
+    /// policies wrap commits to suppress deletions (Lucene's `SnapshotCommitPoint`).
+    pub(crate) fn shadow(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            generation: self.generation,
+            segment_names: self.segment_names.clone(),
+            files: self.files.clone(),
+            user_data: self.user_data.clone(),
+            deleted: AtomicBool::new(false),
+        }
+    }
+
+    /// The commit's `segments_N` generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The directory the index lives in.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The commit's `segments_N` file name.
+    #[must_use]
+    pub fn segments_file_name(&self) -> String {
+        segments_file(self.generation)
+    }
+
+    /// How many segments the commit references.
+    #[must_use]
+    pub const fn segment_count(&self) -> usize {
+        self.segment_names.len()
+    }
+
+    /// The commit's user data (Lucene's `getUserData`): key/value pairs carried with the
+    /// commit, written from `IndexWriterConfig::commit_user_data`.
+    #[must_use]
+    pub const fn user_data(&self) -> &BTreeMap<String, String> {
+        &self.user_data
+    }
+
+    /// Marks this commit deletable: the writer's next cleanup removes its files
+    /// (deletion policies call this; see [`crate::index::IndexDeletionPolicy`]).
+    pub fn delete(&self) {
+        self.deleted.store(true, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether [`IndexCommit::delete`] has been called on this commit.
+    #[must_use]
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Parses the commit's `segments_N`.
+    pub(crate) fn infos(&self) -> Result<SegmentInfos> {
+        SegmentInfos::read(&self.dir, self.generation)
+    }
+
+    /// Every file this commit references: its `segments_N`, each segment's data files,
+    /// and the deletions files of the exact generations the commit pins.
+    #[must_use]
+    pub fn file_names(&self) -> &[String] {
+        &self.files
+    }
+}
+
+/// Generations of every `segments_N` in `dir`, ascending.
+pub fn all_commit_generations(dir: &Path) -> Result<Vec<u64>> {
+    let mut gens = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let name = e?.file_name();
+        if let Some(g) = name
+            .to_string_lossy()
+            .strip_prefix(PREFIX)
+            .and_then(|g| g.parse::<u64>().ok())
+        {
+            gens.push(g);
+        }
+    }
+    gens.sort_unstable();
+    Ok(gens)
 }
 
 /// Writes `data` to `path` and fsyncs it through the same handle. Reopening the file read-only

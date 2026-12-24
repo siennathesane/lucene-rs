@@ -812,9 +812,9 @@ public class FormatWriter {
     }
     writeFooter(si);
 
-    // ---- segments_1 ----
+    // ---- segments_1 (v3: empty commit user data) ----
     Out seg = new Out();
-    writeHeader(seg, "LuceneRsSegments", 2);
+    writeHeader(seg, "LuceneRsSegments", 3);
     seg.writeVlong(1); // generation
     seg.writeVlong(1); // counter
     seg.writeVlong(0); // next del gen
@@ -825,6 +825,7 @@ public class FormatWriter {
     seg.writeVint(0); // del count
     seg.writeVlong(0); // soft del gen
     seg.writeVint(0); // soft del count
+    seg.writeVint(0); // user data: none
     writeFooter(seg);
 
     // ---- empty files: .pos v3, .nrm v1, .dvm v3, .pts v1 ----
