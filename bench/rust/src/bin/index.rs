@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: index <corpus.txt> <index-dir> [--positions] [--doc-values]".into());
     };
     let positions = args.iter().any(|a| a == "--positions");
+    let offsets = args.iter().any(|a| a == "--offsets");
     let doc_values = args.iter().any(|a| a == "--doc-values");
     let points = args.iter().any(|a| a == "--points");
     let stored_body = args.iter().any(|a| a == "--stored-body");
@@ -36,7 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|a| a == "--vectors")
         .and_then(|p| args.get(p + 1))
         .and_then(|v| v.parse().ok());
-    let options = if positions {
+    let options = if offsets {
+        IndexOptions::DocsAndFreqsAndPositionsAndOffsets
+    } else if positions {
         IndexOptions::DocsAndFreqsAndPositions
     } else {
         IndexOptions::DocsAndFreqs
