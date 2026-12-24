@@ -2,8 +2,9 @@
 //! Lucene104 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based
 //! indexing with deletes and merges, BKD-style 1-D points, HNSW vector search, automaton
 //! queries (wildcard/fuzzy/regexp/prefix), sloppy phrases, LZ4-compressed stored fields,
-//! highlighting, soft deletes with a recovery reader, index-time sorting, doc values,
-//! analyzers and the classic query parser. Indexing is thread-safe
+//! highlighting, soft deletes with a recovery reader, index-time sorting, commit
+//! snapshots with deletion policies, doc values, analyzers and the classic query parser.
+//! Indexing is thread-safe
 //! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
 //! near-real-time readers, and search can run across segments concurrently.
 //!
@@ -78,7 +79,11 @@ pub use analysis::{Analyzer, StandardAnalyzer};
 pub use document::{Document, Field, FieldType, FieldValue, IndexOptions, Store, VectorSim};
 pub use error::{Error, Result};
 pub use index::doc_values::SortValue;
-pub use index::{DirectoryReader, IndexWriter, IndexWriterConfig, OpenMode, Term};
+pub use index::{
+    DirectoryReader, IndexCommit, IndexDeletionPolicy, IndexWriter, IndexWriterConfig,
+    KeepOnlyLastCommitDeletionPolicy, OpenMode, PersistentSnapshotDeletionPolicy,
+    SnapshotDeletionPolicy, Term,
+};
 pub use queryparser::QueryParser;
 pub use search::{
     BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,

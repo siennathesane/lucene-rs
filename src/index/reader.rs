@@ -31,6 +31,7 @@ pub struct DirectoryReader {
     segments: Vec<Arc<SegmentReader>>,
     doc_bases: Vec<u32>,
     max_doc: u32,
+    commit: crate::index::commit::IndexCommit,
 }
 
 impl DirectoryReader {
@@ -56,6 +57,31 @@ impl DirectoryReader {
         let dir = dir.as_ref().to_path_buf();
         let infos = SegmentInfos::read_latest(&dir)?;
         Self::from_infos_inner(dir, &infos, &[], true)
+    }
+
+    /// Opens a specific commit point (Lucene's `DirectoryReader::open(IndexCommit)`):
+    /// the returned reader sees exactly the segments of that `segments_N`, whatever later
+    /// commits have changed. Snapshotted commits (see
+    /// [`SnapshotDeletionPolicy`](crate::index::SnapshotDeletionPolicy)) keep their files
+    /// on disk; unsnapshotted ones may be cleaned away at any commit.
+    ///
+    /// # Errors
+    /// As for [`DirectoryReader::open`], plus [`Error::IndexNotFound`] if the commit's
+    /// `segments_N` (or its files) no longer exist.
+    pub fn open_commit(commit: &crate::index::commit::IndexCommit) -> Result<Self> {
+        let infos = commit.infos()?;
+        Self::from_infos_inner(commit.dir().to_path_buf(), &infos, &[], false)
+    }
+
+    /// Opens the commit with generation `generation` in `dir` (the same as
+    /// [`DirectoryReader::open_commit`] without holding an [`IndexCommit`]).
+    ///
+    /// # Errors
+    /// As for [`DirectoryReader::open`].
+    pub fn open_at(dir: impl AsRef<Path>, generation: u64) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let infos = SegmentInfos::read(&dir, generation)?;
+        Self::from_infos_inner(dir, &infos, &[], false)
     }
 
     pub(crate) fn from_infos(
@@ -95,12 +121,14 @@ impl DirectoryReader {
                 .ok_or_else(too_big)?;
             segments.push(r);
         }
+        let commit = crate::index::commit::IndexCommit::from_infos(&dir, infos.generation, infos);
         Ok(Self {
             dir,
             generation: infos.generation,
             segments,
             doc_bases,
             max_doc: base,
+            commit,
         })
     }
 
@@ -126,6 +154,13 @@ impl DirectoryReader {
     pub const fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// This reader's commit point (Lucene's `DirectoryReader.getIndexCommit`).
+    #[must_use]
+    pub fn index_commit(&self) -> crate::index::commit::IndexCommit {
+        self.commit.clone()
+    }
+
     #[must_use]
     pub fn segments(&self) -> &[Arc<SegmentReader>] {
         &self.segments

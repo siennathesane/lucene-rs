@@ -7,13 +7,13 @@ use crate::error::{Error, Result};
 use crate::index::Term;
 use crate::index::buffer::DocumentsBuffer;
 use crate::index::commit::{
-    PREFIX, SegmentCommitInfo, SegmentInfos, sync_dir, sync_file, write_unsynced,
+    PREFIX, SegmentCommitInfo, SegmentInfos, segment_files, sync_dir, sync_file, write_unsynced,
 };
 use crate::index::field_infos::FieldInfos;
 use crate::index::live_docs::LiveDocs;
 use crate::index::live_docs::SoftDeletes;
 use crate::index::merge::{LogMergePolicy, merge_segments};
-use crate::index::segment::{EXTENSIONS, SegmentReader, live_docs_file};
+use crate::index::segment::{SegmentReader, live_docs_file};
 use crate::num::usize_from;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,14 @@ pub struct IndexWriterConfig {
     /// The index sort (Lucene's `IndexSortConfig`): every segment this writer produces
     /// stores its documents in this order.
     pub index_sort: Option<Vec<crate::search::SortField>>,
+    /// Which commits survive file cleanup (Lucene's `IndexDeletionPolicy`). The default
+    /// keeps only the newest commit; wrap a `SnapshotDeletionPolicy` to pin commits.
+    pub index_deletion_policy: Arc<dyn crate::index::deletion::IndexDeletionPolicy>,
+    /// A specific commit to open from (Lucene's `IndexWriterConfig.setIndexCommit`);
+    /// `None` opens the latest. Only valid with `OpenMode::CreateOrAppend`.
+    pub index_commit: Option<crate::index::commit::IndexCommit>,
+    /// User data carried into the next commit (Lucene's live commit data).
+    pub commit_user_data: std::collections::BTreeMap<String, String>,
 }
 
 /// What a merge does with soft-deleted documents (Lucene's retention policy).
@@ -74,6 +82,11 @@ impl Default for IndexWriterConfig {
             soft_deletes: false,
             soft_retention: SoftDeletesPolicy::default(),
             index_sort: None,
+            index_deletion_policy: Arc::new(
+                crate::index::deletion::KeepOnlyLastCommitDeletionPolicy,
+            ),
+            index_commit: None,
+            commit_user_data: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -132,6 +145,32 @@ impl IndexWriterConfig {
         self.index_sort = Some(fields);
         Ok(self)
     }
+    /// Sets the deletion policy that decides which commits survive cleanup (Lucene's
+    /// `IndexWriterConfig.setIndexDeletionPolicy`). Keep a handle on the concrete policy
+    /// (e.g. [`SnapshotDeletionPolicy`](crate::index::SnapshotDeletionPolicy)) to call
+    /// its methods.
+    #[must_use]
+    pub fn index_deletion_policy(
+        mut self,
+        policy: Arc<dyn crate::index::deletion::IndexDeletionPolicy>,
+    ) -> Self {
+        self.index_deletion_policy = policy;
+        self
+    }
+    /// Opens the writer from a specific commit instead of the latest one (Lucene's
+    /// `IndexWriterConfig.setIndexCommit`); requires `OpenMode::CreateOrAppend`.
+    #[must_use]
+    pub fn index_commit(mut self, commit: crate::index::commit::IndexCommit) -> Self {
+        self.index_commit = Some(commit);
+        self
+    }
+    /// Sets the user data carried into the next commit (Lucene's live commit data);
+    /// readable afterwards via [`IndexCommit::user_data`](crate::index::IndexCommit).
+    #[must_use]
+    pub fn commit_user_data(mut self, data: std::collections::BTreeMap<String, String>) -> Self {
+        self.commit_user_data = data;
+        self
+    }
 }
 
 /// The writer's mutable state, mutex-guarded so [`IndexWriter`] is callable from
@@ -160,6 +199,12 @@ struct WriterState {
     pending_segments: Vec<String>,
     /// `.liv` files written since the last commit; synced with `pending_segments`.
     pending_liv: Vec<String>,
+    /// Every on-disk commit point, oldest first, with the deletion policy's flags
+    /// (Lucene's `IndexFileDeleter` commit points): cleanup keeps the files of commits
+    /// that are not deleted.
+    commits: Vec<crate::index::commit::IndexCommit>,
+    /// User data carried into the next commit (Lucene's live commit data).
+    commit_user_data: std::collections::BTreeMap<String, String>,
     changed: bool,
 }
 
@@ -224,8 +269,20 @@ impl IndexWriter {
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
+        if config.index_commit.is_some() && config.open_mode == OpenMode::Create {
+            return Err(Error::IllegalArgument(
+                "opening from an index_commit requires OpenMode::CreateOrAppend".into(),
+            ));
+        }
         let (infos, changed) = match (SegmentInfos::latest_generation(&dir)?, config.open_mode) {
-            (Some(g), OpenMode::CreateOrAppend) => (SegmentInfos::read(&dir, g)?, false),
+            (Some(g), OpenMode::CreateOrAppend) => {
+                let infos = match &config.index_commit {
+                    // open from the configured commit point, not the latest one
+                    Some(commit) if commit.generation() != g => commit.infos()?,
+                    _ => SegmentInfos::read(&dir, g)?,
+                };
+                (infos, false)
+            }
             (Some(g), OpenMode::Create) => {
                 let old = SegmentInfos::read(&dir, g)?;
                 (
@@ -234,6 +291,7 @@ impl IndexWriter {
                         counter: old.counter,
                         next_del_gen: old.next_del_gen,
                         segments: vec![],
+                        user_data: old.user_data,
                     },
                     true,
                 )
@@ -245,6 +303,7 @@ impl IndexWriter {
                 "index sort needs at least one field".into(),
             ));
         }
+        let commit_user_data = config.commit_user_data.clone();
         let w = Self {
             dir,
             config,
@@ -259,6 +318,8 @@ impl IndexWriter {
                 dirty_soft: HashSet::new(),
                 pending_segments: Vec::new(),
                 pending_liv: Vec::new(),
+                commits: Vec::new(),
+                commit_user_data,
                 changed,
             }),
             buffers: Mutex::new(HashMap::new()),
@@ -266,10 +327,21 @@ impl IndexWriter {
         };
         w.load_field_infos()?;
         {
-            let state = w
+            let mut state = w
                 .state
                 .lock()
                 .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+            // every on-disk commit point becomes a policy-managed commit (Lucene's
+            // IndexFileDeleter + onInit); cleanup then honors the policy's flags
+            for g in crate::index::commit::all_commit_generations(&w.dir)? {
+                let infos = SegmentInfos::read(&w.dir, g)?;
+                state
+                    .commits
+                    .push(crate::index::commit::IndexCommit::from_infos(
+                        &w.dir, g, &infos,
+                    ));
+            }
+            w.config.index_deletion_policy.on_init(&state.commits);
             Self::delete_unreferenced_files(&state, &w.dir)?;
         }
         Ok(w)
@@ -298,6 +370,83 @@ impl IndexWriter {
     #[must_use]
     pub const fn config(&self) -> &IndexWriterConfig {
         &self.config
+    }
+
+    /// Sets the user data carried into the NEXT commit (Lucene's
+    /// `setLiveCommitData`); readable afterwards via
+    /// [`IndexCommit::user_data`](crate::index::IndexCommit).
+    pub fn set_commit_user_data(&self, data: std::collections::BTreeMap<String, String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.commit_user_data = data;
+        }
+    }
+
+    /// The user data the next commit will carry (Lucene's `getLiveCommitData`).
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if the writer state is poisoned.
+    pub fn commit_user_data(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Ok(state.commit_user_data.clone())
+    }
+
+    /// Removes files that no commit point references (Lucene's
+    /// `deleteUnusedFiles`): leftover temporary files and files of commits the deletion
+    /// policy has marked deleted. Runs automatically after every commit and at open.
+    ///
+    /// # Errors
+    /// I/O errors while listing or removing files.
+    pub fn delete_unused_files(&self) -> Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        Self::delete_unreferenced_files(&state, &self.dir)
+    }
+
+    /// Closes the writer WITHOUT committing, discarding everything since the last commit
+    /// (Lucene's `rollback`): buffered documents, pending deletes, flushed-but-
+    /// uncommitted segments and merges are dropped, their files removed, and the write
+    /// lock released. The index is left exactly as [`IndexWriter::commit`] last left it.
+    ///
+    /// # Errors
+    /// I/O errors while restoring the last commit or cleaning files.
+    pub fn rollback(self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
+        let reg = self
+            .buffers
+            .lock()
+            .map_err(|_| Error::Corrupt("buffer registry poisoned".into()))?;
+        let (infos, _) = match SegmentInfos::latest_generation(&self.dir)? {
+            Some(g) => (SegmentInfos::read(&self.dir, g)?, false),
+            None => (SegmentInfos::default(), true),
+        };
+        state.infos = infos;
+        state.readers.clear();
+        state.live.clear();
+        state.dirty_live.clear();
+        state.soft.clear();
+        state.dirty_soft.clear();
+        state.pending_deletes.clear();
+        state.pending_segments.clear();
+        state.pending_liv.clear();
+        state.changed = false;
+        for buf in reg.values() {
+            if let Ok(mut tb) = buf.lock() {
+                tb.buffer = DocumentsBuffer::new();
+                tb.pending_deletes.clear();
+            }
+        }
+        Self::delete_unreferenced_files(&state, &self.dir)?;
+        drop(state);
+        drop(reg);
+        Ok(())
     }
 
     /// Live documents, including buffered ones (buffered deletes are not yet applied).
@@ -857,8 +1006,16 @@ impl IndexWriter {
         if !state.changed {
             return Ok(());
         }
+        state.infos.user_data = std::mem::take(&mut state.commit_user_data);
         state.infos.generation = state.infos.generation.saturating_add(1);
         state.infos.write(&self.dir)?;
+        let commit = crate::index::commit::IndexCommit::from_infos(
+            &self.dir,
+            state.infos.generation,
+            &state.infos,
+        );
+        state.commits.push(commit);
+        self.config.index_deletion_policy.on_commit(&state.commits);
         state.changed = false;
         Self::delete_unreferenced_files(&state, &self.dir)
     }
@@ -895,17 +1052,16 @@ impl IndexWriter {
     fn delete_unreferenced_files(state: &WriterState, dir: &Path) -> Result<()> {
         let mut keep: HashSet<String> = HashSet::new();
         keep.insert(WRITE_LOCK.to_string());
-        if let Some(g) = SegmentInfos::latest_generation(dir)? {
-            keep.insert(crate::index::commit::segments_file(g));
-            if g != state.infos.generation {
-                // keep what the newest on-disk commit references
-                for s in SegmentInfos::read(dir, g)?.segments {
-                    keep_segment(&mut keep, &s);
-                }
+        // Non-deleted commit points keep their files; a deleted commit's files go at
+        // this cleanup (Lucene's IndexFileDeleter drops deleted commit points).
+        for commit in &state.commits {
+            if !commit.is_deleted() {
+                keep.insert(commit.segments_file_name());
+                keep.extend(commit.file_names().iter().cloned());
             }
         }
         for s in &state.infos.segments {
-            keep_segment(&mut keep, s);
+            keep.extend(segment_files(s));
         }
         for e in fs::read_dir(dir)? {
             let name = e?.file_name().to_string_lossy().into_owned();
@@ -917,20 +1073,5 @@ impl IndexWriter {
         }
         sync_dir(dir);
         Ok(())
-    }
-}
-
-fn keep_segment(keep: &mut HashSet<String>, s: &SegmentCommitInfo) {
-    for ext in EXTENSIONS {
-        keep.insert(format!("{}.{ext}", s.name));
-    }
-    if s.del_gen > 0 {
-        keep.insert(live_docs_file(&s.name, s.del_gen));
-    }
-    if s.soft_del_gen > 0 {
-        keep.insert(crate::index::segment::soft_deletes_file(
-            &s.name,
-            s.soft_del_gen,
-        ));
     }
 }

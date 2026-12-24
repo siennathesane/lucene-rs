@@ -4,6 +4,7 @@
 mod buffer;
 mod codec_util;
 mod commit;
+pub mod deletion;
 pub mod doc_values;
 pub mod field_infos;
 pub mod live_docs;
@@ -17,6 +18,11 @@ pub(crate) mod terms;
 pub mod vector;
 pub mod writer;
 
+pub use commit::IndexCommit;
+pub use deletion::{
+    IndexDeletionPolicy, KeepOnlyLastCommitDeletionPolicy, PersistentSnapshotDeletionPolicy,
+    SnapshotDeletionPolicy,
+};
 pub use field_infos::{FieldInfo, FieldInfos};
 pub use live_docs::LiveDocs;
 pub use merge::LogMergePolicy;
