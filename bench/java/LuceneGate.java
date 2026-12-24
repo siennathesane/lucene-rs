@@ -37,6 +37,17 @@ public class LuceneGate {
     String field = args[2];
     List<String> expects = Files.readAllLines(Paths.get(args[3]));
 
+    java.util.Map<String, String> positions = java.util.Collections.emptyMap();
+    if (args.length > 4) {
+        positions = new java.util.HashMap<>();
+        for (String line : Files.readAllLines(Paths.get(args[4]))) {
+            if (!line.isBlank()) {
+                int tab = line.indexOf('\t');
+                positions.put(line.substring(0, tab), line.substring(tab + 1));
+            }
+        }
+    }
+
     try (Directory dir = FSDirectory.open(idx);
         IndexReader reader = DirectoryReader.open(dir)) {
       IndexSearcher searcher = new IndexSearcher(reader);
@@ -80,6 +91,58 @@ public class LuceneGate {
                 "term '" + term + "' totalTermFreq " + te.totalTermFreq() + " expected " + ttf);
           }
         }
+      }
+      if (!positions.isEmpty() && !(args.length > 5 && args[5].equals("docs"))) {
+        // exact position lists per term: "doc:pos,pos,..;doc:pos,.."
+        org.apache.lucene.index.Terms pterms =
+            searcher.getIndexReader().leaves().get(0).reader().terms(field);
+        org.apache.lucene.index.TermsEnum pte = pterms.iterator();
+        for (java.util.Map.Entry<String, String> e : positions.entrySet()) {
+          if (!pte.seekExact(new org.apache.lucene.util.BytesRef(e.getKey()))) {
+            throw new AssertionError("positions: term '" + e.getKey() + "' missing");
+          }
+          boolean wantOffsets = args.length > 5 && args[5].equals("offsets");
+          org.apache.lucene.index.PostingsEnum pe =
+              pte.postings(null, wantOffsets
+                  ? org.apache.lucene.index.PostingsEnum.OFFSETS
+                  : org.apache.lucene.index.PostingsEnum.POSITIONS);
+          String[] docBlocks = e.getValue().split(";");
+          int block = 0;
+          while (pe.nextDoc() != org.apache.lucene.index.PostingsEnum.NO_MORE_DOCS) {
+            String[] parts = docBlocks[block].split(":", 2);
+            if (Integer.parseInt(parts[0]) != pe.docID()) {
+              throw new AssertionError(
+                  "positions: term '" + e.getKey() + "' doc " + pe.docID() + " expected "
+                      + parts[0]);
+            }
+            String[] want = parts[1].isEmpty() ? new String[0] : parts[1].split("\\|");
+            for (String w : want) {
+              int got = pe.nextPosition();
+              if (wantOffsets) {
+                String[] triple = w.split(":");
+                String[] offs = triple[1].split(",");
+                if (got != Integer.parseInt(triple[0])
+                    || pe.startOffset() != Integer.parseInt(offs[0])
+                    || pe.endOffset() != Integer.parseInt(offs[1])) {
+                  throw new AssertionError("offsets: term '" + e.getKey() + "' doc "
+                      + pe.docID() + " pos=" + got + " offs=" + pe.startOffset() + ","
+                      + pe.endOffset() + " expected " + w);
+                }
+              } else if (got != Integer.parseInt(w)) {
+                throw new AssertionError("positions: term '" + e.getKey() + "' doc "
+                    + pe.docID() + " freq=" + pe.freq() + " position " + got
+                    + " expected " + w);
+              }
+            }
+            block++;
+          }
+          if (block != docBlocks.length) {
+            throw new AssertionError(
+                "positions: term '" + e.getKey() + "' doc count " + block + " expected "
+                    + docBlocks.length);
+          }
+        }
+        System.out.println("positions=" + positions.size());
       }
       System.out.println("terms=" + expects.size());
       System.out.println("LuceneGate OK");

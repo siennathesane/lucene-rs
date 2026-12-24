@@ -172,6 +172,88 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
         .collect()
 }
 
+/// Decodes each field's native postings chains into Lucene term states: docs,
+/// freqs and (when present) positions/offsets stream into the shared postings
+/// writer; terms come back in dictionary order.
+fn encode_lucene_postings(
+    postings: &mut crate::index::lucene_writer::LucenePostingsWriter,
+    fields: &[Option<FieldBuffer>],
+) -> FieldTerms {
+    let mut field_terms: FieldTerms = Vec::new();
+    for (field_number, field_buffer) in fields.iter().enumerate() {
+        let Some(fb) = field_buffer else { continue };
+        postings.set_field(fb.has_freqs, fb.has_positions, fb.has_offsets);
+        let mut order: Vec<(Box<[u8]>, u32)> =
+            fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        order.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut rows: Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)> = Vec::new();
+        for (term, term_slot) in order {
+            let tb = &fb.terms[term_slot as usize];
+            // native chains are interleaved per doc: delta, freq, positions...
+            let mut input = crate::codec::store::In::new(&tb.buf, 0);
+            let mut docs: Vec<u32> = Vec::new();
+            let mut freqs: Vec<u32> = Vec::new();
+            let mut positions: Vec<Vec<u32>> = Vec::new();
+            let mut offsets: Vec<Vec<(u32, u32)>> = Vec::new();
+            let mut doc: i64 = -1;
+            while input.pos < tb.buf.len() {
+                doc += i64::from(input.read_vint());
+                docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
+                let freq = if fb.has_freqs { input.read_vint() } else { 1 };
+                freqs.push(freq);
+                if fb.has_positions {
+                    // native chains delta from 0 (Lucene's own chains use -1)
+                    let mut pos: Vec<u32> = Vec::with_capacity(freq as usize);
+                    let mut offs: Vec<(u32, u32)> = Vec::with_capacity(freq as usize);
+                    let mut p: i64 = 0;
+                    let mut s_start: i64 = 0;
+                    for _ in 0..freq {
+                        p += i64::from(input.read_vint());
+                        pos.push(u32::try_from(p).unwrap_or(u32::MAX));
+                        if fb.has_offsets {
+                            s_start += i64::from(input.read_vint());
+                            let start = u32::try_from(s_start).unwrap_or(u32::MAX);
+                            let len = u64::from(input.read_vint());
+                            offs.push((start, start + u32::try_from(len).unwrap_or(u32::MAX)));
+                        }
+                    }
+                    positions.push(pos);
+                    offsets.push(offs);
+                }
+            }
+            postings.start_term();
+            if fb.has_positions {
+                for ((d, f), (pos, offs)) in
+                    docs.iter().zip(&freqs).zip(positions.iter().zip(&offsets))
+                {
+                    postings.write_doc(*d, *f);
+                    if fb.has_offsets {
+                        for (p, (start, end)) in pos.iter().zip(offs) {
+                            postings.write_position(*p, *start, *end);
+                        }
+                    } else {
+                        for p in pos {
+                            postings.write_position(*p, 0, 0);
+                        }
+                    }
+                }
+            } else {
+                for (d, f) in docs.iter().zip(&freqs) {
+                    postings.write_doc(*d, *f);
+                }
+            }
+            let df = u32::try_from(docs.len()).unwrap_or(0);
+            let ttf = if fb.has_freqs {
+                freqs.iter().map(|f| u64::from(*f)).sum()
+            } else {
+                u64::from(df)
+            };
+            rows.push((term.to_vec(), postings.finish_term(df, ttf)));
+        }
+        field_terms.push((u32::try_from(field_number).unwrap_or(u32::MAX), rows));
+    }
+    field_terms
+}
 /// One field's terms in dictionary order with their Lucene postings term states.
 type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)>)>;
 
@@ -626,15 +708,18 @@ impl DocumentsBuffer {
     ) -> Result<[u8; 16]> {
         for info in infos.iter() {
             let supported = (info.index_options == crate::document::IndexOptions::Docs
-                || info.index_options == crate::document::IndexOptions::DocsAndFreqs)
+                || info.index_options == crate::document::IndexOptions::DocsAndFreqs
+                || info.index_options == crate::document::IndexOptions::DocsAndFreqsAndPositions
+                || info.index_options
+                    == crate::document::IndexOptions::DocsAndFreqsAndPositionsAndOffsets)
                 && info.doc_values.is_none()
                 && info.point_kind.is_none()
                 && info.vector.is_none()
                 && !info.has_norms;
             if !supported {
                 return Err(Error::IllegalArgument(format!(
-                    "Lucene104 write format currently supports docs/docs+freqs, \
-                     norms-free fields only: {}",
+                    "Lucene104 write format currently supports docs, docs+freqs and \
+                     docs+freqs+positions (norms-free) fields only: {}",
                     info.name
                 )));
             }
@@ -644,44 +729,8 @@ impl DocumentsBuffer {
         // so the postings/terms files carry the `Lucene104_0` segment suffix
         let suffix = crate::index::lucene_writer::postings_suffix(0);
         let postings_base = format!("{name}_{suffix}");
-
-        // one .doc stream per segment; per field, terms in dictionary order each
-        // carrying its postings term state (docStartFP / singleton / docFreq)
         let mut postings = crate::index::lucene_writer::LucenePostingsWriter::new(id, &suffix);
-        let mut field_terms: FieldTerms = Vec::new();
-        for (field_number, field_buffer) in self.fields.iter().enumerate() {
-            let Some(fb) = field_buffer else { continue };
-            postings.set_field(fb.has_freqs);
-            let mut order: Vec<(Box<[u8]>, u32)> =
-                fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            order.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut rows: Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)> = Vec::new();
-            for (term, term_slot) in order {
-                let tb = &fb.terms[term_slot as usize];
-                // native doc-delta chain: first delta = doc id + 1 (last = -1)
-                let mut input = crate::codec::store::In::new(&tb.buf, 0);
-                let mut docs: Vec<u32> = Vec::new();
-                let mut freqs: Vec<u32> = Vec::new();
-                let mut doc: i64 = -1;
-                while input.pos < tb.buf.len() {
-                    doc += i64::from(input.read_vint());
-                    docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
-                    freqs.push(if fb.has_freqs { input.read_vint() } else { 1 });
-                }
-                postings.start_term();
-                for (d, f) in docs.iter().zip(&freqs) {
-                    postings.write_doc(*d, *f);
-                }
-                let df = u32::try_from(docs.len()).unwrap_or(0);
-                let mut meta = postings.finish_term(df);
-                meta.total_term_freq = u64::from(df);
-                if fb.has_freqs {
-                    meta.total_term_freq = freqs.iter().map(|f| u64::from(*f)).sum();
-                }
-                rows.push((term.to_vec(), meta));
-            }
-            field_terms.push((u32::try_from(field_number).unwrap_or(u32::MAX), rows));
-        }
+        let field_terms = encode_lucene_postings(&mut postings, &self.fields);
         postings.close(dir, &postings_base)?;
 
         // terms dict: single field for the skeleton (multi-field follows)
@@ -714,7 +763,10 @@ impl DocumentsBuffer {
         stored.close(dir, name)?;
 
         // .si (Lucene99SegmentInfoFormat) with the stored-format mode attribute
-        let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(name, &suffix);
+        let positions = infos.iter().any(|f| f.index_options.has_positions());
+        let offsets = infos.iter().any(|f| f.index_options.has_offsets());
+        let files: Vec<String> =
+            crate::index::lucene_writer::lucene_segment_files(name, &suffix, positions, offsets);
         crate::index::lucene_writer::write_si_with_attributes(
             dir,
             name,
