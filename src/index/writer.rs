@@ -552,6 +552,11 @@ impl IndexWriter {
                     .pending_deletes
                     .push((term, upto, Some(name.clone()), Vec::new()));
             }
+            // the shared schema must learn this buffer's fields (positions/freqs
+            // flags drive the segment file lists at commit + cleanup)
+            for f in infos.iter() {
+                state.field_infos.insert(f.clone())?;
+            }
             b.field_infos = Some(state.field_infos.clone());
             let _ = id;
             return Ok(());
@@ -1059,9 +1064,19 @@ impl IndexWriter {
                 .iter()
                 .map(|seg| {
                     let id = crate::index::lucene_writer::segment_id(&seg.name);
+                    let positions = state
+                        .field_infos
+                        .iter()
+                        .any(|f| f.index_options.has_positions());
+                    let offsets = state
+                        .field_infos
+                        .iter()
+                        .any(|f| f.index_options.has_offsets());
                     let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
                         &seg.name,
                         &crate::index::lucene_writer::postings_suffix(0),
+                        positions,
+                        offsets,
                     );
                     crate::index::lucene_writer::LuceneSegmentRef {
                         name: &seg.name,
@@ -1145,9 +1160,19 @@ impl IndexWriter {
                 keep.insert(commit.segments_file_name());
                 if lucene {
                     for seg in &state.infos.segments {
+                        let positions = state
+                            .field_infos
+                            .iter()
+                            .any(|f| f.index_options.has_positions());
+                        let offsets = state
+                            .field_infos
+                            .iter()
+                            .any(|f| f.index_options.has_offsets());
                         keep.extend(crate::index::lucene_writer::lucene_segment_files(
                             &seg.name,
                             &crate::index::lucene_writer::postings_suffix(0),
+                            positions,
+                            offsets,
                         ));
                     }
                 } else {
@@ -1157,9 +1182,19 @@ impl IndexWriter {
         }
         for s in &state.infos.segments {
             if lucene {
+                let positions = state
+                    .field_infos
+                    .iter()
+                    .any(|f| f.index_options.has_positions());
+                let offsets = state
+                    .field_infos
+                    .iter()
+                    .any(|f| f.index_options.has_offsets());
                 keep.extend(crate::index::lucene_writer::lucene_segment_files(
                     &s.name,
                     &crate::index::lucene_writer::postings_suffix(0),
+                    positions,
+                    offsets,
                 ));
             } else {
                 keep.extend(segment_files(s));
