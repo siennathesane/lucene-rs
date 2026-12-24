@@ -172,6 +172,66 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
         .collect()
 }
 
+/// One field's terms in dictionary order with their Lucene postings term states.
+type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)>)>;
+
+/// Builds the terms-dictionary trio for one field: `.tip`/`.tmd` headers, the
+/// postings TERMS header + block size in `.tmd`, the field's blocks, and the
+/// blocktree close sequence; then persists all three files.
+fn write_lucene_terms(
+    dir: &Path,
+    postings_base: &str,
+    suffix: &str,
+    id: &[u8; 16],
+    field_number: u32,
+    rows: &[(Vec<u8>, crate::index::lucene_writer::TermMeta)],
+    docs_seen: u32,
+) -> Result<()> {
+    let mut index_out = crate::index::lucene_writer::LuceneOut::new();
+    let mut meta_out = crate::index::lucene_writer::LuceneOut::new();
+    crate::index::lucene_writer::index_header(
+        &mut index_out,
+        crate::index::lucene_writer::TERMS_INDEX_CODEC,
+        crate::index::lucene_writer::TERMS_VERSION,
+        id,
+        suffix,
+    );
+    crate::index::lucene_writer::index_header(
+        &mut meta_out,
+        crate::index::lucene_writer::TERMS_META_CODEC,
+        crate::index::lucene_writer::TERMS_VERSION,
+        id,
+        suffix,
+    );
+    // postings TERMS header + block size live in .tmd
+    crate::index::lucene_writer::index_header(
+        &mut meta_out,
+        crate::index::lucene_writer::TERMS_CODEC,
+        crate::index::lucene_writer::POSTINGS_VERSION,
+        id,
+        suffix,
+    );
+    meta_out.write_vint(crate::index::lucene_writer::P_BLOCK as u32);
+
+    let mut field_writer =
+        crate::index::lucene_writer::LuceneFieldTermsWriter::new(field_number, id, suffix);
+    let field_meta = field_writer.write_field(rows, docs_seen, &mut index_out);
+    field_writer.finish_tim();
+    meta_out.write_vint(1); // field count
+    meta_out.write_bytes(&field_meta);
+    crate::index::lucene_writer::finish_terms_close(
+        &mut index_out,
+        &mut meta_out,
+        field_writer.tim_buf(),
+    );
+    crate::index::lucene_writer::write_terms_files(
+        dir,
+        postings_base,
+        field_writer.tim_buf(),
+        &index_out,
+        &meta_out,
+    )
+}
 impl DocumentsBuffer {
     pub fn new() -> Self {
         Self {
@@ -192,6 +252,12 @@ impl DocumentsBuffer {
 
     pub const fn is_empty(&self) -> bool {
         self.max_doc == 0
+    }
+
+    /// Docs buffered (the Lucene flush consumes the buffer, so the count is needed
+    /// after the move).
+    pub(crate) const fn max_doc_snapshot(&self) -> u32 {
+        self.max_doc
     }
 
     pub fn add_document(
@@ -535,6 +601,111 @@ impl DocumentsBuffer {
         w.set_doc_values(self.columns);
         w.set_points(self.points);
         w.finish(dir)
+    }
+
+    /// Lucene104-mode flush: docs-only fields (`IndexOptions::Docs`, no norms, no
+    /// stored values, no dv/points/vectors) into the Apache Lucene 10.6.1 formats.
+    /// Returns the segment's 16-byte Lucene id. Multi-field segments and
+    /// content-bearing stored fields are later tiers (#48/#49).
+    pub fn flush_lucene(
+        self,
+        dir: &Path,
+        name: &str,
+        infos: &FieldInfos,
+        id: &[u8; 16],
+    ) -> Result<[u8; 16]> {
+        for info in infos.iter() {
+            let supported = info.index_options == crate::document::IndexOptions::Docs
+                && info.doc_values.is_none()
+                && info.point_kind.is_none()
+                && info.vector.is_none()
+                && !info.has_norms;
+            if !supported {
+                return Err(Error::IllegalArgument(format!(
+                    "Lucene104 write format currently supports docs-only, norms-free \
+                         fields only: {}",
+                    info.name
+                )));
+            }
+        }
+
+        // per-field postings dispatch: every field joins the first Lucene104 group,
+        // so the postings/terms files carry the `Lucene104_0` segment suffix
+        let suffix = crate::index::lucene_writer::postings_suffix(0);
+        let postings_base = format!("{name}_{suffix}");
+
+        // one .doc stream per segment; per field, terms in dictionary order each
+        // carrying its postings term state (docStartFP / singleton / docFreq)
+        let mut postings = crate::index::lucene_writer::LucenePostingsWriter::new(id, &suffix);
+        let mut field_terms: FieldTerms = Vec::new();
+        for (field_number, field_buffer) in self.fields.iter().enumerate() {
+            let Some(fb) = field_buffer else { continue };
+            let mut order: Vec<(Box<[u8]>, u32)> =
+                fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            order.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut rows: Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)> = Vec::new();
+            for (term, term_slot) in order {
+                let tb = &fb.terms[term_slot as usize];
+                // native doc-delta chain: first delta = doc id + 1 (last = -1)
+                let mut input = crate::codec::store::In::new(&tb.buf, 0);
+                let mut docs: Vec<u32> = Vec::new();
+                let mut doc: i64 = -1;
+                while input.pos < tb.buf.len() {
+                    doc += i64::from(input.read_vint());
+                    docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
+                }
+                postings.start_term();
+                for d in &docs {
+                    postings.write_doc(*d);
+                }
+                rows.push((
+                    term.to_vec(),
+                    postings.finish_term(u32::try_from(docs.len()).unwrap_or(0)),
+                ));
+            }
+            field_terms.push((u32::try_from(field_number).unwrap_or(u32::MAX), rows));
+        }
+        postings.close(dir, &postings_base)?;
+
+        // terms dict: single field for the skeleton (multi-field follows)
+        let Some((field_number, rows)) = field_terms.first() else {
+            return Err(Error::IllegalArgument(
+                "Lucene104 write format needs at least one indexed field".into(),
+            ));
+        };
+        write_lucene_terms(
+            dir,
+            &postings_base,
+            &suffix,
+            id,
+            *field_number,
+            rows,
+            self.max_doc,
+        )?;
+
+        // stored fields: empty-doc chunks (docs-only corpus)
+        let mut stored = crate::index::lucene_writer::LuceneStoredFieldsWriter::new(name, id);
+        for _ in 0..self.max_doc {
+            stored.start_empty_document();
+        }
+        stored.close(dir, name)?;
+
+        // .si (Lucene99SegmentInfoFormat) with the stored-format mode attribute
+        let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(name, &suffix);
+        crate::index::lucene_writer::write_si_with_attributes(
+            dir,
+            name,
+            id,
+            self.max_doc,
+            &files,
+            &[(
+                "Lucene90StoredFieldsFormat.mode".to_string(),
+                "BEST_SPEED".to_string(),
+            )],
+        )?;
+        crate::index::lucene_writer::write_fnm(dir, name, id, infos)?;
+
+        Ok(crate::index::lucene_writer::segment_id(name))
     }
 }
 
