@@ -30,8 +30,9 @@ actually runs, check the answers are identical, then time both.
 
 Typed numeric ranges, single-value and multi-valued doc values, field sorting and stateless
 `search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, HNSW vector search,
-sloppy phrases, LZ4-compressed stored fields, highlighting, per-thread concurrent indexing
-with NRT readers, and concurrent segment search. [Strata](https://github.com/pc-style/strata),
+sloppy phrases, LZ4-compressed stored fields, highlighting, soft deletes with recovery
+reads, per-thread concurrent indexing with NRT readers, and concurrent segment search.
+[Strata](https://github.com/pc-style/strata),
 a separate search-server repository, consumes the published crate; no HTTP server or web
 framework is included in this workspace.
 
@@ -124,7 +125,7 @@ lucene-rs check  ./idx                                          # verify every c
 | `index::points` | BKD-style 1-D numeric points with whole-leaf counting |
 | `index::vector` | HNSW graph search (Lucene's diversity heuristic) |
 | `search::highlight` | passage highlighting over matched offset spans |
-| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, concurrent segment search |
+| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, soft deletes with a recovery reader, concurrent segment search |
 | `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
@@ -169,7 +170,9 @@ before upgrading; downgrade requires restoring the backup.
   Rust writers' segments and cross-reads both indexes.
 - **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
   merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
-  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility.
+  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;
+  `tests/soft_deletes.rs` covers soft-deleted documents: invisibility, recovery reads,
+  reopen, and merge retention.
 
 ## Performance
 

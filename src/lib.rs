@@ -2,7 +2,8 @@
 //! Lucene104 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based
 //! indexing with deletes and merges, BKD-style 1-D points, HNSW vector search, automaton
 //! queries (wildcard/fuzzy/regexp/prefix), sloppy phrases, LZ4-compressed stored fields,
-//! highlighting, doc values, analyzers and the classic query parser. Indexing is thread-safe
+//! highlighting, soft deletes with a recovery reader, doc values, analyzers and the classic
+//! query parser. Indexing is thread-safe
 //! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
 //! near-real-time readers, and search can run across segments concurrently.
 //!
