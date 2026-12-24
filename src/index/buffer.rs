@@ -18,12 +18,13 @@ use crate::analysis::Analyzer;
 use crate::codec::store::In;
 use crate::document::{Document, FieldValue};
 use crate::error::{Error, Result};
-use crate::index::doc_values::{Columns, SortValue};
+use crate::index::doc_values::{Columns, DvKey, SortValue, compare_keys};
 use crate::index::field_infos::FieldInfos;
 use crate::index::points::{Point, PointFields};
 use crate::index::segment::SegmentInfo;
 use crate::index::segment_writer::SegmentWriter;
 use crate::index::stored::StoredFieldsWriter;
+use crate::search::{Selector, SortField};
 use crate::sim::int_to_byte4;
 use rustc_hash::FxHashMap;
 use std::path::Path;
@@ -185,8 +186,8 @@ impl DocumentsBuffer {
         }
     }
 
-    pub const fn ram_bytes_used(&self) -> usize {
-        self.bytes_used + self.stored.ram_bytes()
+    pub fn ram_bytes_used(&self) -> usize {
+        self.bytes_used.saturating_add(self.stored.ram_bytes())
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -392,10 +393,100 @@ impl DocumentsBuffer {
         }
     }
 
-    /// Writes the buffered documents as segment `name`.
-    pub fn flush(mut self, dir: &Path, name: String, infos: &FieldInfos) -> Result<SegmentInfo> {
+    /// The document order (new -> old) that puts documents in `fields` order, computed
+    /// from the buffered doc values. Stable: equal keys keep insertion order (Lucene's
+    /// index sort tie-break by doc ID). Fields without a column in this buffer leave
+    /// every key missing.
+    fn sort_order(&self, fields: &[SortField], infos: &FieldInfos) -> Vec<u32> {
+        let cols: Vec<Option<&Vec<Vec<SortValue>>>> = fields
+            .iter()
+            .map(|f| {
+                infos
+                    .get(&f.field)
+                    .map(|info| info.number)
+                    .and_then(|n| self.columns.get(&n))
+            })
+            .collect();
+        let mut keys: Vec<Vec<Option<DvKey<'_>>>> = Vec::with_capacity(self.max_doc as usize);
+        for doc in 0..self.max_doc as usize {
+            keys.push(
+                cols.iter()
+                    .zip(fields)
+                    .map(|(c, f)| {
+                        c.and_then(|col| col.get(doc))
+                            .and_then(|row| {
+                                if f.selector == Selector::Max {
+                                    row.last()
+                                } else {
+                                    row.first()
+                                }
+                            })
+                            .map(DvKey::from)
+                    })
+                    .collect(),
+            );
+        }
+        let mut order: Vec<u32> = (0..self.max_doc).collect();
+        order.sort_by(|&a, &b| compare_keys(&keys[a as usize], &keys[b as usize], fields));
+        order
+    }
+
+    /// Writes the buffered documents as segment `name`. With `index_sort`, documents are
+    /// first reordered into sort order (Lucene's `IndexSortConfig`): postings, stored
+    /// fields, doc values, points, vectors and norms all take the new document IDs.
+    pub fn flush(
+        mut self,
+        dir: &Path,
+        name: String,
+        infos: &FieldInfos,
+        index_sort: Option<&[SortField]>,
+    ) -> Result<SegmentInfo> {
         let max_doc = self.max_doc;
+        if let Some(fields) = index_sort {
+            let order = self.sort_order(fields, infos);
+            let mut inv = vec![0u32; max_doc as usize];
+            for (new, &old) in order.iter().enumerate() {
+                inv[old as usize] = new as u32;
+            }
+            self.stored.set_order(&order);
+            for col in self.columns.values_mut() {
+                let mut reordered = vec![Vec::new(); max_doc as usize];
+                for (old, row) in col.iter_mut().enumerate() {
+                    reordered[inv[old] as usize] = std::mem::take(row);
+                }
+                *col = reordered;
+            }
+            for rows in self.points.values_mut() {
+                for p in rows.iter_mut() {
+                    p.doc = inv[p.doc as usize];
+                }
+            }
+            let mut reordered_vectors = std::collections::BTreeMap::new();
+            for (number, flat) in self.vectors {
+                let dim = flat.len().checked_div(max_doc as usize).unwrap_or(0);
+                let mut out = Vec::with_capacity(flat.len());
+                for &old in &order {
+                    let at = old as usize * dim;
+                    out.extend_from_slice(&flat[at..at.saturating_add(dim)]);
+                }
+                reordered_vectors.insert(number, out);
+            }
+            self.vectors = reordered_vectors;
+            for fb in self.fields.iter_mut().flatten() {
+                if fb.has_norms {
+                    fb.norms.resize(max_doc as usize, 0);
+                    let old_norms = std::mem::take(&mut fb.norms);
+                    let mut reordered = vec![0u8; max_doc as usize];
+                    for (old, &norm) in old_norms.iter().enumerate() {
+                        reordered[inv[old] as usize] = norm;
+                    }
+                    fb.norms = reordered;
+                }
+                reorder_term_docs(fb, &inv);
+            }
+        }
         let mut w = SegmentWriter::new(name, max_doc, infos.clone());
+        w.set_index_sort(index_sort);
         w.set_vectors(std::mem::take(&mut self.vectors));
         for (number, fb) in self.fields.into_iter().enumerate() {
             let Some(mut fb) = fb else { continue };
@@ -444,5 +535,44 @@ impl DocumentsBuffer {
         w.set_doc_values(self.columns);
         w.set_points(self.points);
         w.finish(dir)
+    }
+}
+
+/// Re-encodes every term's postings in the new document order: entries decode from the
+/// delta stream, remap through `inv` (old -> new doc ID), and re-delta. Position and
+/// offset deltas never reference document IDs, so their bytes are copied verbatim.
+fn reorder_term_docs(fb: &mut FieldBuffer, inv: &[u32]) {
+    for tb in &mut fb.terms {
+        let mut entries: Vec<(u32, u32, usize, usize)> = Vec::new(); // (old doc, freq, pos span)
+        let mut input = In::new(&tb.buf, 0);
+        let mut doc: i32 = -1;
+        while input.pos < tb.buf.len() {
+            doc += input.read_vint() as i32;
+            let freq = if fb.has_freqs { input.read_vint() } else { 1 };
+            let start = input.pos;
+            if fb.has_positions {
+                for _ in 0..freq {
+                    let _ = input.read_vint();
+                    if fb.has_offsets {
+                        let _ = input.read_vint();
+                        let _ = input.read_vint();
+                    }
+                }
+            }
+            entries.push((doc as u32, freq, start, input.pos));
+        }
+        entries.sort_by_key(|e| inv[e.0 as usize]);
+        let mut out = Vec::with_capacity(tb.buf.len());
+        let mut last: i32 = -1;
+        for (old, freq, start, end) in entries {
+            let new = inv[old as usize] as i32;
+            push_vint(&mut out, (new - last) as u32);
+            if fb.has_freqs {
+                push_vint(&mut out, freq);
+            }
+            out.extend_from_slice(&tb.buf[start..end]);
+            last = new;
+        }
+        tb.buf = out;
     }
 }

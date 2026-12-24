@@ -38,6 +38,7 @@ use crate::index::codec_util::{
 };
 use crate::index::field_infos::FieldInfos;
 use crate::num::{u32_from, usize_from};
+use crate::search::{MissingValue, SortField, SortOrder};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -128,6 +129,47 @@ impl<'a> From<&'a SortValue> for DvKey<'a> {
             SortValue::Binary(b) => Self::Bytes(b),
         }
     }
+}
+
+/// The field-sort ordering of two documents' keys (Lucene's `IndexSorter` comparators):
+/// per field, direction-aware value compare with missing-value placement
+/// (`MissingValue::First` sorts missing before present values whatever the direction).
+/// Equal keys keep the caller's tie-break (stable sorts preserve document order).
+pub(crate) fn compare_keys(
+    a: &[Option<DvKey<'_>>],
+    b: &[Option<DvKey<'_>>],
+    fields: &[SortField],
+) -> Ordering {
+    for (f, (x, y)) in fields.iter().zip(a.iter().zip(b.iter())) {
+        let ord = match (x, y) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => {
+                if f.missing == MissingValue::First {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Some(_), None) => {
+                if f.missing == MissingValue::First {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Some(x), Some(y)) => {
+                if f.order == SortOrder::Asc {
+                    x.compare(y)
+                } else {
+                    y.compare(x)
+                }
+            }
+        };
+        if !ord.is_eq() {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 /// Writer-side accumulation: per field number, the values of each document in field order.

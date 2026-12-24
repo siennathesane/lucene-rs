@@ -276,18 +276,22 @@ public class FormatReader {
       String name = names.get(s);
       int maxDoc = maxDocs.get(s);
 
-      // ---- .si v5 ----
+      // ---- .si v5/v6 ----
       byte[] si = Files.readAllBytes(Paths.get(idx, name + ".si"));
-      checkHeader(si, "LuceneRsSegmentInfo", 5, name + ".si");
+      int siVersion;
+      try {
+        checkHeader(si, "LuceneRsSegmentInfo", 6, name + ".si");
+        siVersion = 6;
+      } catch (IOException e) {
+        checkHeader(si, "LuceneRsSegmentInfo", 5, name + ".si");
+        siVersion = 5;
+      }
       Cursor c = new Cursor(si, 0);
       c.pos = 4;
-      String codecName = c.string();
-      int version = c.u32le();
+      String codecName = c.string(); // matches the header checked above
+      int siVersionRead = c.u32le();
       String segName = c.string();
       int siMaxDoc = c.vint();
-      System.out.println(
-          "DBG si codec=" + codecName + " v=" + version + " name=" + segName
-              + " pos=" + c.pos + " siMaxDoc=" + siMaxDoc + " segMaxDoc=" + maxDoc);
       if (siMaxDoc != maxDoc) throw new IOException(".si maxDoc mismatch");
       int nFields = c.vint();
       int bodyFieldNumber = -1;
@@ -319,6 +323,15 @@ public class FormatReader {
             bodyHasNorms = normsOff1 != 0;
             termsIndexFp = indexFp; // every indexed field has a terms index, any options tier
           }
+        }
+      }
+      if (siVersion >= 6) {
+        int sortFields = c.vint(); // index sort record (0 = insertion order)
+        for (int sf = 0; sf < sortFields; sf++) {
+          c.string(); // field name
+          c.u8(); // order
+          c.u8(); // missing
+          c.u8(); // selector
         }
       }
       System.out.printf("%s.si: maxDoc=%d fields=%d bodyField=%d indexFp=%d%n",

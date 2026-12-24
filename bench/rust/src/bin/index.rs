@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stored_body = args.iter().any(|a| a == "--stored-body");
     let docs_only = args.iter().any(|a| a == "--docs-only");
     let omit_norms = args.iter().any(|a| a == "--omit-norms");
+    let sort_key = args.iter().any(|a| a == "--sort-key");
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -52,11 +53,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
+    let config = if sort_key {
+        config
+            .index_sort(vec![lucene_rs::SortField::new(
+                "key",
+                lucene_rs::SortOrder::Asc,
+                lucene_rs::MissingValue::First,
+            )])
+            .map_err(|e| format!("{e}"))?
+    } else {
+        config
+    };
     let t = Instant::now();
     let w = IndexWriter::open(dir, config)?;
     let mut docs = 0u64;
     for line in std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(corpus)?).lines() {
         let mut doc = Document::new().with(Field::new(FIELD, line?, field_type));
+        if sort_key {
+            // deterministic key scatter (both reference writers compute the same value);
+            // wrapping arithmetic keeps the hash identical on both sides
+            let key = docs
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407)
+                >> 33;
+            doc.add(Field::numeric_i64(
+                "key",
+                i64::try_from(key % 1_000_003)?,
+                Store::No,
+            ));
+        }
         if doc_values {
             doc.add(Field::numeric_i64("n", i64::try_from(docs)?, Store::No));
             doc.add(Field::sorted_keyword(

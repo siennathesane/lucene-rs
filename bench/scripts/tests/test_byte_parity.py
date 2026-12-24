@@ -4,8 +4,10 @@ and each side's reference reader verifies the other side's output.
 Per FORMAT.md (Reference codecs):
 1. `bench/java/FormatWriter.java` and `cargo`'s `index --docs-only --omit-norms
    --stored-body` index the same corpus; every segment file must compare equal.
-2. `FormatReader` walks the Rust-written index (stored bodies + terms + norms + points).
-3. `fmtgate` opens the Java-written index with the Rust reader: doc count, every stored
+2. Same, with an index sort: Rust inserts in corpus order and sorts at flush, Java
+   writes pre-sorted documents; every segment file must compare equal.
+3. `FormatReader` walks the Rust-written index (stored bodies + terms + norms + points).
+4. `fmtgate` opens the Java-written index with the Rust reader: doc count, every stored
    body, and term-search counts against corpus-side expectations.
 
 Corpus: the first 50 lines of `data/corpus.txt` when run-all.sh has prepared it,
@@ -63,6 +65,7 @@ class ByteParityTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         base = Path(cls.tmp.name)
+        cls.base = base
         prepared = BENCH / "data" / "corpus.txt"
         if prepared.exists():
             corpus = base / "corpus.txt"
@@ -112,6 +115,24 @@ class ByteParityTests(unittest.TestCase):
                 rust = (self.idx_rust / name).read_bytes()
                 java = (self.idx_java / name).read_bytes()
                 self.assertEqual(rust, java, f"{name} differs between writers")
+
+    def test_sorted_segments_are_byte_identical(self):
+        """Index sort: Rust sorts at flush, Java writes pre-sorted docs — same bytes."""
+        idx_rust = self.base / "idx-rust-sorted"
+        idx_java = self.base / "idx-java-sorted"
+        write = sh("./target/release/index", str(self.corpus), str(idx_rust),
+                   "--docs-only", "--omit-norms", "--stored-body", "--sort-key", cwd=REPO)
+        if write.returncode != 0:
+            raise AssertionError(f"rust sorted index failed:\n{write.stderr}")
+        fw = sh("java", "-cp", str(BENCH / "java" / "classes"), "FormatWriter",
+                str(self.corpus), str(idx_java), "--sorted")
+        if fw.returncode != 0:
+            raise AssertionError(f"FormatWriter sorted failed:\n{fw.stderr}")
+        for name in SEGMENT_FILES:
+            with self.subTest(file=name):
+                rust = (idx_rust / name).read_bytes()
+                java = (idx_java / name).read_bytes()
+                self.assertEqual(rust, java, f"{name} differs between sorted writers")
 
     def test_format_reader_verifies_rust_index(self):
         result = sh("java", "-cp", str(BENCH / "java" / "classes"), "FormatReader",

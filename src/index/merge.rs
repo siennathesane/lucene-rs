@@ -1,11 +1,14 @@
-//! Merge selection (port of Lucene's `LogMergePolicy` level logic, counting documents) and
-//! segment merging. Merges combine adjacent segments, so document order is preserved.
+//! Merge selection (port of Lucene's `LogMergePolicy` level logic, counting documents)
+//! and segment merging.
+//!
+//! Merges combine adjacent segments, so document order is preserved — unless an index
+//! sort is configured, in which case documents interleave across sources in sort order.
 
 use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::codec::postings_writer::TermMeta;
 use crate::document::IndexOptions;
 use crate::error::{Error, Result};
-use crate::index::doc_values::Columns;
+use crate::index::doc_values::{Columns, DvKey, SortValue, compare_keys};
 use crate::index::field_infos::{FieldInfo, FieldInfos};
 use crate::index::live_docs::SoftDeletes;
 use crate::index::segment::{SegmentInfo, SegmentReader};
@@ -13,6 +16,7 @@ use crate::index::segment_writer::SegmentWriter;
 use crate::index::stored::StoredFieldsWriter;
 use crate::index::terms::TermsIter;
 use crate::num::usize_from;
+use crate::search::{Selector, SortField};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
@@ -111,11 +115,13 @@ impl TermCursor<'_> {
 
 /// For each segment, old doc ID -> new doc ID (`None` if deleted); plus the merged doc
 /// count and, with `retain_soft`, the carried soft-delete marks of the merged segment.
-/// Old doc ID -> new doc ID per segment (`None` if dropped), the merged doc count,
-/// and the carried soft-delete marks.
 type DocMaps = (Vec<Vec<Option<u32>>>, u32, SoftDeletes);
 
-fn doc_maps(readers: &[&SegmentReader], retain_soft: bool) -> Result<DocMaps> {
+fn doc_maps(
+    readers: &[&SegmentReader],
+    retain_soft: bool,
+    index_sort: Option<&[SortField]>,
+) -> Result<DocMaps> {
     let mut next = 0u32;
     let mut maps = Vec::with_capacity(readers.len());
     let mut marks = SoftDeletes::all_clear(
@@ -125,6 +131,56 @@ fn doc_maps(readers: &[&SegmentReader], retain_soft: bool) -> Result<DocMaps> {
             .sum::<u32>()
             .min(u32::MAX - 1),
     );
+    if let Some(fields) = index_sort {
+        // The merged segment stores documents in sort order: collect the surviving
+        // documents with their keys, order them across all sources (stable: equal keys
+        // keep source order, then doc ID — Lucene's merge tie-break), then assign IDs.
+        let mut candidates: Vec<(usize, u32, bool, Vec<Option<SortValue>>)> = Vec::new();
+        for (ri, r) in readers.iter().enumerate() {
+            for d in 0..r.max_doc() {
+                let hard_live = r.live_docs().is_none_or(|l| l.get(d));
+                let soft = r.soft_docs().is_some_and(|s| s.get(d));
+                if hard_live || (retain_soft && soft) {
+                    let keys = fields
+                        .iter()
+                        .map(|f| {
+                            r.column_keys(&f.field)
+                                .and_then(|k| k.selector_value(d, f.selector == Selector::Max))
+                        })
+                        .collect();
+                    candidates.push((ri, d, soft, keys));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            let ka: Vec<Option<DvKey>> = a.3.iter().map(|v| v.as_ref().map(DvKey::from)).collect();
+            let kb: Vec<Option<DvKey>> = b.3.iter().map(|v| v.as_ref().map(DvKey::from)).collect();
+            compare_keys(&ka, &kb, fields)
+                .then(a.0.cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+        });
+        let mut by_reader: Vec<Vec<Option<u32>>> = readers
+            .iter()
+            .map(|r| vec![None; usize_from(r.max_doc())])
+            .collect();
+        let count = u32::try_from(candidates.len())
+            .map_err(|_| Error::IllegalArgument("merged segment too large".into()))?;
+        for (new, c) in candidates.iter().enumerate() {
+            let new = u32::try_from(new)
+                .map_err(|_| Error::IllegalArgument("merged segment too large".into()))?;
+            if let Some(slot) = by_reader
+                .get_mut(c.0)
+                .and_then(|m| m.get_mut(usize_from(c.1)))
+            {
+                *slot = Some(new);
+            }
+            if retain_soft && c.2 {
+                marks.mark(new);
+            }
+        }
+        marks.truncate(count);
+        return Ok((by_reader, count, marks));
+    }
     for r in readers {
         let mut m = Vec::with_capacity(usize_from(r.max_doc()));
         for d in 0..r.max_doc() {
@@ -167,9 +223,18 @@ fn merged_norms(
     norms
 }
 
-/// Copies one term's postings from one segment, remapping docs and skipping deleted ones.
-fn copy_postings(
-    w: &mut SegmentWriter,
+/// One surviving document's postings of one term: the new doc ID with its positions.
+struct MergedDoc {
+    new: u32,
+    freq: u32,
+    /// (position, start offset, end offset); empty without positions.
+    positions: Vec<(u32, u32, u32)>,
+}
+
+/// Collects one term's postings from one segment, remapping docs and skipping deleted
+/// ones. The caller emits them in new-doc-ID order (a sorted merge interleaves sources).
+fn collect_postings(
+    out: &mut Vec<MergedDoc>,
     reader: &SegmentReader,
     info: &FieldInfo,
     meta: &TermMeta,
@@ -183,12 +248,14 @@ fn copy_postings(
         if d == NO_MORE_DOCS {
             break;
         }
-        let new = u32::try_from(d)
+        let Some(new) = u32::try_from(d)
             .ok()
-            .and_then(|d| map.get(usize_from(d)).copied().flatten());
-        let Some(new) = new else { continue };
+            .and_then(|d| map.get(usize_from(d)).copied().flatten())
+        else {
+            continue;
+        };
         let freq = pe.freq();
-        w.start_doc(new, freq);
+        let mut positions = Vec::new();
         if has_pos {
             for _ in 0..freq {
                 let pos = pe.next_position();
@@ -197,14 +264,19 @@ fn copy_postings(
                 } else {
                     (0, 0)
                 };
-                w.add_position(pos, s, e);
+                positions.push((pos, s, e));
             }
         }
-        w.finish_doc();
+        out.push(MergedDoc {
+            new,
+            freq,
+            positions,
+        });
     }
 }
 
-/// Merges `readers` (in order, skipping deleted docs) into segment `name`. Returns `None` if
+/// Merges `readers` (in order, skipping deleted docs) into segment `name`. With
+/// `index_sort`, documents interleave across sources in sort order. Returns `None` if
 /// every document was deleted.
 pub(crate) fn merge_segments(
     dir: &Path,
@@ -212,13 +284,15 @@ pub(crate) fn merge_segments(
     name: String,
     infos: &FieldInfos,
     retain_soft: bool,
+    index_sort: Option<&[SortField]>,
 ) -> Result<Option<(SegmentInfo, Option<SoftDeletes>)>> {
-    let (maps, max_doc, merged_soft) = doc_maps(readers, retain_soft)?;
+    let (maps, max_doc, merged_soft) = doc_maps(readers, retain_soft, index_sort)?;
     let merged_soft = (retain_soft && merged_soft.num_marked() > 0).then_some(merged_soft);
     if max_doc == 0 {
         return Ok(None);
     }
     let mut w = SegmentWriter::new(name, max_doc, infos.clone());
+    w.set_index_sort(index_sort);
     for info in infos.iter() {
         if info.index_options == IndexOptions::None {
             continue;
@@ -255,12 +329,21 @@ pub(crate) fn merge_segments(
             }
             same.sort_unstable();
             w.start_term();
+            let mut docs: Vec<MergedDoc> = Vec::new();
             for &seg in &same {
                 if let (Some(Some(cur)), Some(r), Some(map)) =
                     (cursors.get(seg), readers.get(seg), maps.get(seg))
                 {
-                    copy_postings(&mut w, r, info, &cur.meta, map);
+                    collect_postings(&mut docs, r, info, &cur.meta, map);
                 }
+            }
+            docs.sort_by_key(|d| d.new);
+            for d in docs {
+                w.start_doc(d.new, d.freq);
+                for (pos, s, e) in d.positions {
+                    w.add_position(pos, s, e);
+                }
+                w.finish_doc();
             }
             w.finish_term(&term);
             for &seg in &same {
@@ -275,33 +358,60 @@ pub(crate) fn merge_segments(
         }
         w.finish_field();
     }
-    let mut stored = StoredFieldsWriter::new();
-    for (r, map) in readers.iter().zip(&maps) {
-        for (d, new) in (0..r.max_doc()).zip(map) {
-            if new.is_some() {
-                let rec = r.stored_raw(d)?;
-                stored.add_raw(&rec);
-            }
-        }
-    }
-    let mut columns = Columns::new();
-    for info in infos.iter().filter(|f| f.doc_values.is_some()) {
-        let mut values = Vec::new();
-        for (reader, map) in readers.iter().zip(&maps) {
-            for (doc, new) in (0..reader.max_doc()).zip(map) {
-                if new.is_some() {
-                    values.push(reader.all_values(&info.name, doc));
-                }
-            }
-        }
-        columns.insert(info.number, values);
-    }
+    let (stored, columns) = merged_stored_columns(readers, &maps, infos, max_doc)?;
     w.set_points(merge_points(infos, readers, &maps));
     w.set_vectors(merge_vectors(readers, &maps)?);
     w.set_doc_values(columns);
     w.set_stored(stored);
     let info = w.finish(dir)?;
     Ok(Some((info, merged_soft)))
+}
+
+/// The merged segment's stored fields and doc-value columns, placed by NEW doc ID: a
+/// sorted merge interleaves sources, so source iteration order is not the merged
+/// document order.
+fn merged_stored_columns(
+    readers: &[&SegmentReader],
+    maps: &[Vec<Option<u32>>],
+    infos: &FieldInfos,
+    max_doc: u32,
+) -> Result<(StoredFieldsWriter, Columns)> {
+    let corrupt_slot =
+        |new: u32| Error::Corrupt(format!("merge: doc id {new} out of range {max_doc}"));
+    let mut by_new: Vec<Option<(usize, u32)>> = vec![None; usize_from(max_doc)];
+    for (ri, (r, map)) in readers.iter().zip(maps).enumerate() {
+        for (d, new) in (0..r.max_doc()).zip(map) {
+            if let Some(new) = new {
+                let slot = by_new
+                    .get_mut(usize_from(*new))
+                    .ok_or_else(|| corrupt_slot(*new))?;
+                *slot = Some((ri, d));
+            }
+        }
+    }
+    let mut stored = StoredFieldsWriter::new();
+    for (ri, d) in by_new.iter().flatten() {
+        let rec = readers
+            .get(*ri)
+            .ok_or_else(|| Error::Corrupt("merge: source reader out of range".into()))?
+            .stored_raw(*d)?;
+        stored.add_raw(&rec);
+    }
+    let mut columns = Columns::new();
+    for info in infos.iter().filter(|f| f.doc_values.is_some()) {
+        let mut values: Vec<Vec<SortValue>> = vec![Vec::new(); usize_from(max_doc)];
+        for (reader, map) in readers.iter().zip(maps) {
+            for (doc, new) in (0..reader.max_doc()).zip(map) {
+                if let Some(new) = new
+                    && let Some(slot) = values.get_mut(usize_from(*new))
+                {
+                    *slot = reader.all_values(&info.name, doc);
+                }
+            }
+        }
+        columns.insert(info.number, values);
+    }
+    Ok((stored, columns))
 }
 
 /// Rebuilds knn vector fields for a merged segment (v1: the graph is rebuilt from the
@@ -322,7 +432,12 @@ fn merge_vectors(
         }
     }
     for (number, name) in wanted {
-        let mut flat = Vec::new();
+        let dim = readers
+            .iter()
+            .find_map(|r| r.vector_field(&name))
+            .map_or(0, |f| f.vector(0).len());
+        let total = usize_from(readers.iter().map(|r| r.max_doc()).sum::<u32>());
+        let mut flat = vec![0f32; total.saturating_mul(dim)];
         for (reader, map) in readers.iter().zip(maps) {
             let Some(field) = reader.vector_field(&name) else {
                 return Err(crate::error::Error::IllegalArgument(format!(
@@ -330,11 +445,16 @@ fn merge_vectors(
                 )));
             };
             for (doc, new) in (0..reader.max_doc()).zip(map) {
-                if new.is_some() {
-                    let Some(d) = usize::try_from(doc).ok() else {
-                        continue;
+                if let Some(new) = new {
+                    let d = usize::try_from(doc)
+                        .map_err(|_| crate::error::Error::Corrupt("negative doc ID".into()))?;
+                    let at = usize_from(*new).saturating_mul(dim);
+                    let Some(row) = flat.get_mut(at..at.saturating_add(dim)) else {
+                        return Err(crate::error::Error::Corrupt(
+                            "merge: vector row out of range".into(),
+                        ));
                     };
-                    flat.extend_from_slice(field.vector(d));
+                    row.copy_from_slice(field.vector(d));
                 }
             }
         }

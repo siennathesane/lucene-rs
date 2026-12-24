@@ -47,6 +47,9 @@ pub struct IndexWriterConfig {
     pub soft_deletes: bool,
     /// What a merge does with soft-deleted documents.
     pub soft_retention: SoftDeletesPolicy,
+    /// The index sort (Lucene's `IndexSortConfig`): every segment this writer produces
+    /// stores its documents in this order.
+    pub index_sort: Option<Vec<crate::search::SortField>>,
 }
 
 /// What a merge does with soft-deleted documents (Lucene's retention policy).
@@ -70,6 +73,7 @@ impl Default for IndexWriterConfig {
             open_mode: OpenMode::CreateOrAppend,
             soft_deletes: false,
             soft_retention: SoftDeletesPolicy::default(),
+            index_sort: None,
         }
     }
 }
@@ -113,6 +117,20 @@ impl IndexWriterConfig {
     pub const fn soft_retention(mut self, policy: SoftDeletesPolicy) -> Self {
         self.soft_retention = policy;
         self
+    }
+    /// Sets the index sort: every segment stores its documents in this order (Lucene's
+    /// `IndexWriterConfig::setIndexSort`). Documents missing a sort field sort first.
+    ///
+    /// # Errors
+    /// [`Error::IllegalArgument`] for an empty sort.
+    pub fn index_sort(mut self, fields: Vec<crate::search::SortField>) -> Result<Self> {
+        if fields.is_empty() {
+            return Err(Error::IllegalArgument(
+                "index sort needs at least one field".into(),
+            ));
+        }
+        self.index_sort = Some(fields);
+        Ok(self)
     }
 }
 
@@ -222,6 +240,11 @@ impl IndexWriter {
             }
             (None, _) => (SegmentInfos::default(), true),
         };
+        if config.index_sort.as_ref().is_some_and(Vec::is_empty) {
+            return Err(Error::IllegalArgument(
+                "index sort needs at least one field".into(),
+            ));
+        }
         let w = Self {
             dir,
             config,
@@ -332,6 +355,7 @@ impl IndexWriter {
         state: &mut WriterState,
         dir: &Path,
         tb: &Arc<Mutex<ThreadBuffer>>,
+        index_sort: Option<&[crate::search::SortField]>,
     ) -> Result<()> {
         let Ok(mut b) = tb.lock() else {
             return Err(Error::Corrupt("thread buffer poisoned".into()));
@@ -346,7 +370,7 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
-        let info = buffer.flush(dir, name.clone(), &infos)?;
+        let info = buffer.flush(dir, name.clone(), &infos, index_sort)?;
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;
         }
@@ -408,7 +432,12 @@ impl IndexWriter {
                 .state
                 .lock()
                 .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-            Self::flush_one_buffer(&mut state, &self.dir, &buf)?;
+            Self::flush_one_buffer(
+                &mut state,
+                &self.dir,
+                &buf,
+                self.config.index_sort.as_deref(),
+            )?;
             Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         }
         Ok(())
@@ -550,7 +579,14 @@ impl IndexWriter {
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
         let soft_deletes = self.config.soft_deletes;
-        Self::flush_state(&mut state, Some(&mut reg), &self.dir, soft_deletes)
+        let index_sort = self.config.index_sort.as_deref();
+        Self::flush_state(
+            &mut state,
+            Some(&mut reg),
+            &self.dir,
+            soft_deletes,
+            index_sort,
+        )
     }
 
     /// Drains every registered thread buffer (one segment each), then applies buffered
@@ -561,13 +597,14 @@ impl IndexWriter {
         buffers: Option<&mut HashMap<thread::ThreadId, Arc<Mutex<ThreadBuffer>>>>,
         dir: &Path,
         soft_deletes: bool,
+        index_sort: Option<&[crate::search::SortField]>,
     ) -> Result<()> {
         // segments flushed by this pass; their docs are covered by their buffers' bound
         // deletes, so unbound deletes skip them
         if let Some(reg) = buffers {
             let all: Vec<Arc<Mutex<ThreadBuffer>>> = reg.values().cloned().collect();
             for tb in &all {
-                Self::flush_one_buffer(state, dir, tb)?;
+                Self::flush_one_buffer(state, dir, tb, index_sort)?;
             }
         }
         let deletes = std::mem::take(&mut state.pending_deletes);
@@ -686,7 +723,14 @@ impl IndexWriter {
         let name = state.infos.new_segment_name();
         let refs: Vec<&SegmentReader> = readers.iter().collect();
         let retain = config.soft_retention == SoftDeletesPolicy::Retain;
-        let merged = merge_segments(dir, &refs, name.clone(), &state.field_infos, retain)?;
+        let merged = merge_segments(
+            dir,
+            &refs,
+            name.clone(),
+            &state.field_infos,
+            retain,
+            config.index_sort.as_deref(),
+        )?;
         let soft = merged.as_ref().and_then(|(_, soft)| soft.clone());
         state.infos.segments.splice(
             range,
@@ -759,6 +803,7 @@ impl IndexWriter {
             Some(&mut reg),
             &self.dir,
             self.config.soft_deletes,
+            self.config.index_sort.as_deref(),
         )?;
         let n = state.infos.segments.len();
         if max_segments == 1 {
@@ -805,6 +850,7 @@ impl IndexWriter {
             Some(&mut reg),
             &self.dir,
             self.config.soft_deletes,
+            self.config.index_sort.as_deref(),
         )?;
         Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         Self::sync_pending(&mut state, &self.dir)?;
