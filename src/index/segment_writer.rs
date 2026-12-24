@@ -43,6 +43,7 @@ pub struct SegmentWriter {
     tim: Out,
     nrm: Out,
     stored: Option<StoredFieldsWriter>,
+    index_sort: Option<Vec<crate::search::SortField>>,
     // current field
     field: Option<(u32, FieldTermsWriter, IndexOptions)>,
     norms: Vec<u8>,
@@ -77,6 +78,7 @@ impl SegmentWriter {
             tim,
             nrm,
             stored: None,
+            index_sort: None,
             field: None,
             norms: Vec::new(),
             has_norms: false,
@@ -226,6 +228,12 @@ impl SegmentWriter {
         self.vectors = vectors;
     }
 
+    /// Records the index sort written into the `.si` (the caller must present the
+    /// documents to `start_doc`/`add_position` in that order).
+    pub fn set_index_sort(&mut self, sort: Option<&[crate::search::SortField]>) {
+        self.index_sort = sort.map(<[crate::search::SortField]>::to_vec);
+    }
+
     pub fn finish(mut self, dir: &Path) -> Result<SegmentInfo> {
         let vectors = std::mem::take(&mut self.vectors);
         let Self {
@@ -239,6 +247,7 @@ impl SegmentWriter {
             mut tim,
             mut nrm,
             stored,
+            index_sort,
             ..
         } = self;
         let vector_fields = fields.clone();
@@ -258,11 +267,12 @@ impl SegmentWriter {
         };
         let (fdt, fdx) = stored.finish()?;
         let info = SegmentInfo {
-            format_version: 5,
+            format_version: 6,
             name,
             max_doc,
             fields,
             stats,
+            index_sort,
         };
         // Unsynced: visibility comes with the .si below, durability with the writer's
         // commit() (which fsyncs pending files before publishing segments_N — the NRT

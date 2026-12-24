@@ -53,6 +53,17 @@ pub struct SegmentInfo {
     pub fields: FieldInfos,
     /// Indexed by field number; `None` for fields without terms in this segment.
     pub stats: Vec<Option<FieldStats>>,
+    /// The index sort (v6, `.si`): documents are stored in this order. `None` for
+    /// insertion order.
+    pub(crate) index_sort: Option<Vec<crate::search::SortField>>,
+}
+
+impl SegmentInfo {
+    /// The index sort of this segment, if any (documents are stored in that order).
+    #[must_use]
+    pub fn index_sort(&self) -> Option<&[crate::search::SortField]> {
+        self.index_sort.as_deref()
+    }
 }
 
 impl SegmentInfo {
@@ -119,21 +130,43 @@ impl SegmentInfo {
                 out.write_byte(0);
             }
         }
+        if self.format_version >= 6 {
+            let fields = self.index_sort.as_deref().unwrap_or(&[]);
+            out.write_vint(u32::try_from(fields.len()).unwrap_or(u32::MAX));
+            for f in fields {
+                write_string(&mut out, &f.field);
+                out.write_byte(match f.order {
+                    crate::search::SortOrder::Asc => 0,
+                    crate::search::SortOrder::Desc => 1,
+                });
+                out.write_byte(match f.missing {
+                    crate::search::MissingValue::First => 0,
+                    crate::search::MissingValue::Last => 1,
+                });
+                out.write_byte(match f.selector {
+                    crate::search::Selector::Min => 0,
+                    crate::search::Selector::Max => 1,
+                });
+            }
+        }
         write_footer(&mut out);
         Ok(out.buf)
     }
 
     fn decode(data: &[u8], file: &str) -> Result<Self> {
         verify_checksum(data, file)?;
-        let (start, format_version) = match check_header(data, SI_CODEC, 5, file) {
-            Ok(start) => (start, 5),
-            Err(_) => match check_header(data, SI_CODEC, 4, file) {
-                Ok(start) => (start, 4),
-                Err(_) => match check_header(data, SI_CODEC, 3, file) {
-                    Ok(start) => (start, 3),
-                    Err(_) => match check_header(data, SI_CODEC, 2, file) {
-                        Ok(start) => (start, 2),
-                        Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+        let (start, format_version) = match check_header(data, SI_CODEC, 6, file) {
+            Ok(start) => (start, 6),
+            Err(_) => match check_header(data, SI_CODEC, 5, file) {
+                Ok(start) => (start, 5),
+                Err(_) => match check_header(data, SI_CODEC, 4, file) {
+                    Ok(start) => (start, 4),
+                    Err(_) => match check_header(data, SI_CODEC, 3, file) {
+                        Ok(start) => (start, 3),
+                        Err(_) => match check_header(data, SI_CODEC, 2, file) {
+                            Ok(start) => (start, 2),
+                            Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+                        },
                     },
                 },
             },
@@ -148,6 +181,7 @@ impl SegmentInfo {
             max_doc,
             fields: FieldInfos::default(),
             stats: Vec::new(),
+            index_sort: None,
         };
         for _ in 0..n {
             let name = read_string(&mut i, file)?;
@@ -212,8 +246,46 @@ impl SegmentInfo {
                 info.set_field_stats(number, stats);
             }
         }
+        if format_version >= 6 {
+            info.index_sort = decode_sort_record(&mut i, file)?;
+        }
         Ok(info)
     }
+}
+
+/// The v6 index-sort record: `None` for insertion order, otherwise one entry per sort
+/// field (name, direction, missing placement, multi-value selector).
+fn decode_sort_record(i: &mut In<'_>, file: &str) -> Result<Option<Vec<crate::search::SortField>>> {
+    let count = i.read_vint();
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(usize_from(count));
+    for _ in 0..count {
+        let field = read_string(i, file)?;
+        let order = match i.read_byte() {
+            0 => crate::search::SortOrder::Asc,
+            1 => crate::search::SortOrder::Desc,
+            _ => return Err(corrupt(format!("{file}: bad sort order"))),
+        };
+        let missing = match i.read_byte() {
+            0 => crate::search::MissingValue::First,
+            1 => crate::search::MissingValue::Last,
+            _ => return Err(corrupt(format!("{file}: bad sort missing flag"))),
+        };
+        let selector = match i.read_byte() {
+            0 => crate::search::Selector::Min,
+            1 => crate::search::Selector::Max,
+            _ => return Err(corrupt(format!("{file}: bad sort selector"))),
+        };
+        fields.push(crate::search::SortField {
+            field,
+            order,
+            missing,
+            selector,
+        });
+    }
+    Ok(Some(fields))
 }
 
 /// Byte range of a field's norms in the `.nrm` file.
@@ -429,6 +501,14 @@ impl SegmentReader {
     pub fn name(&self) -> &str {
         &self.info.name
     }
+
+    /// The index sort of this segment, if any: documents are stored in that order
+    /// (`None` = insertion order).
+    #[must_use]
+    pub fn index_sort(&self) -> Option<&[crate::search::SortField]> {
+        self.info.index_sort()
+    }
+
     /// Hard live docs, soft-delete marks, and the effective live docs the reader sees:
     /// hard-deleted docs are always gone; soft-deleted docs are gone too unless the
     /// reader runs in recovery mode (`include_soft`).

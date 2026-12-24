@@ -68,7 +68,7 @@ excludes these documents (effective live docs = `.liv` minus `.sdel`); recovery 
 `Query::SoftDeleted` matches exactly the marked documents. Merges retain or drop them per
 the writer's `SoftDeletesPolicy`.
 
-## `{name}.si` (codec `LuceneRsSegmentInfo`, version 5)
+## `{name}.si` (codec `LuceneRsSegmentInfo`, version 6)
 
 ```
 header
@@ -90,8 +90,20 @@ per field:
     vlong doc_count, vlong sum_total_term_freq, vlong sum_doc_freq,
     vlong num_terms, vlong terms_index_fp,
     vlong norms_offset + 1 (0 = none)
+index sort [v6+]:
+  vint  field count (0 = insertion order)
+  per field:
+    string field name
+    byte   order    (0 asc, 1 desc)
+    byte   missing  (0 first, 1 last)
+    byte   selector (0 min, 1 max)
 footer
 ```
+
+The index sort is the order the segment stores its documents in (Lucene's
+`IndexSortConfig`): a writer configured with a sort permutes postings, stored fields, doc
+values, points, vectors and norms into that order at flush, and merges interleave their
+sources by it (equal keys keep source order, then doc ID). Readers accept versions 1–6.
 
 ## `{name}.liv` (codec `LuceneRsLiveDocs`, version 1)
 

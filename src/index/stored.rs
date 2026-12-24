@@ -45,6 +45,10 @@ struct ChunkIndexEntry {
 }
 
 pub struct StoredFieldsWriter {
+    /// Encoded record per document (leading field-count vInt included), in document
+    /// order. Chunks are only cut in `finish`, so `set_order` can permute documents
+    /// before anything is laid out.
+    records: Vec<Vec<u8>>,
     data: Out,
     /// Uncompressed bytes of the chunk being accumulated.
     current: Out,
@@ -52,7 +56,6 @@ pub struct StoredFieldsWriter {
     chunk_index: Vec<ChunkIndexEntry>,
     /// (chunk index, offset within the chunk) per document.
     locations: Vec<(u32, u32)>,
-    record: Out,
 }
 
 impl StoredFieldsWriter {
@@ -60,29 +63,34 @@ impl StoredFieldsWriter {
         let mut data = Out::new();
         write_header(&mut data, FDT_CODEC, VERSION);
         Self {
+            records: Vec::new(),
             data,
             current: Out::new(),
             docs_in_chunk: 0,
             chunk_index: Vec::new(),
             locations: Vec::new(),
-            record: Out::new(),
         }
     }
 
-    pub const fn ram_bytes(&self) -> usize {
+    pub fn ram_bytes(&self) -> usize {
         self.data
             .buf
             .capacity()
             .saturating_add(self.current.buf.capacity())
-            .saturating_add(self.locations.capacity().saturating_mul(8))
+            .saturating_add(
+                self.records
+                    .iter()
+                    .map(Vec::capacity)
+                    .sum::<usize>()
+                    .saturating_add(self.locations.capacity().saturating_mul(8)),
+            )
     }
 
     pub fn add_document<'a>(
         &mut self,
         fields: impl IntoIterator<Item = (u32, &'a FieldValue)>,
     ) -> Result<()> {
-        let mut record = std::mem::take(&mut self.record);
-        record.clear();
+        let mut record = Out::new();
         let mut count = 0u32;
         for (number, value) in fields {
             count = count.saturating_add(1);
@@ -108,31 +116,30 @@ impl StoredFieldsWriter {
                 }
             }
         }
-        self.push_record(count, &record.buf);
-        self.record = record;
+        let mut full = Out::new();
+        full.write_vint(count);
+        full.write_bytes(&record.buf);
+        self.records.push(full.buf);
         Ok(())
     }
 
-    /// Appends an already-encoded record (used by merges).
+    /// Appends an already-encoded record (used by merges); the record carries its
+    /// leading field-count vInt.
     pub fn add_raw(&mut self, record: &[u8]) {
-        self.push_record_raw(record);
+        self.records.push(record.to_vec());
     }
 
-    fn push_record(&mut self, count: u32, record: &[u8]) {
-        self.locations.push((
-            u32::try_from(self.chunk_index.len()).unwrap_or(u32::MAX),
-            u32::try_from(self.current.len()).unwrap_or(u32::MAX),
-        ));
-        self.current.write_vint(count);
-        self.current.write_bytes(record);
-        self.docs_in_chunk = self.docs_in_chunk.saturating_add(1);
-        if self.docs_in_chunk >= DOCS_PER_CHUNK || self.current.len() >= CHUNK_SIZE {
-            self.flush_chunk();
-        }
+    /// Reorders documents (`order` maps new document ID -> old document ID). Used by the
+    /// index sort at flush time, before any chunk is cut.
+    pub fn set_order(&mut self, order: &[u32]) {
+        let old = std::mem::take(&mut self.records);
+        self.records = order
+            .iter()
+            .map(|&o| old[usize::try_from(o).unwrap_or(usize::MAX)].clone())
+            .collect();
     }
 
-    /// Merge path: `record` already carries its field count.
-    fn push_record_raw(&mut self, record: &[u8]) {
+    fn push_record(&mut self, record: &[u8]) {
         self.locations.push((
             u32::try_from(self.chunk_index.len()).unwrap_or(u32::MAX),
             u32::try_from(self.current.len()).unwrap_or(u32::MAX),
@@ -166,6 +173,10 @@ impl StoredFieldsWriter {
 
     /// Returns the `.fdt` and `.fdx` file contents.
     pub fn finish(mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let records = std::mem::take(&mut self.records);
+        for record in &records {
+            self.push_record(record);
+        }
         self.flush_chunk();
         let docs = u32_from(self.locations.len(), "documents")?;
         write_footer(&mut self.data);
@@ -214,12 +225,6 @@ impl StoredIndex {
             chunk_offsets.push(prev);
             let _uncompressed_len = i.read_vint();
         }
-        #[cfg(test)]
-        eprintln!(
-            "DBG parse n_chunks {} first_offsets {:?}",
-            n_chunks,
-            &chunk_offsets[..chunk_offsets.len().min(4)]
-        );
         let mut locations = Vec::with_capacity(usize_from(max_doc));
         let mut prev_chunk = 0u32;
         for _ in 0..max_doc {

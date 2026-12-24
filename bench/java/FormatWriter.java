@@ -73,6 +73,14 @@ public class FormatWriter {
   static final class Out {
     final Buf buf = new Buf();
 
+    int size() {
+      return buf.size();
+    }
+
+    void set(int at, int v) {
+      buf.set(at, v);
+    }
+
     void writeByte(int v) {
       buf.write(v);
     }
@@ -557,13 +565,112 @@ public class FormatWriter {
     }
   }
 
+  /** The index-sort key of the document inserted at position i (deterministic scatter;
+   * must match bench/rust/src/bin/index.rs --sort-key). */
+  static long sortKey(int i) {
+    long h = i * 6364136223846793005L + 1442695040888963407L;
+    return Long.remainderUnsigned(h >>> 33, 1000003L);
+  }
+
+  /** Appends one packed sequence (Rust `encode_seq`): table of <= 16 values, else
+   * blocks of 16 compressed against their block minimum. */
+  static void writeSeq(Out out, long[] values) {
+    long[] distinct = values.clone();
+    Arrays.sort(distinct);
+    int d = 0;
+    for (long v : distinct) {
+      if (d == 0 || distinct[d - 1] != v) distinct[d++] = v;
+    }
+    int n = values.length;
+    if (d <= 16) {
+      out.writeByte(0); // ENC_TABLE
+      out.writeInt(n);
+      out.writeByte(d);
+      for (int i = 0; i < d; i++) out.writeLong(distinct[i]);
+      long[] ords = new long[n];
+      for (int i = 0; i < n; i++) {
+        int lo = 0;
+        int hi = d - 1;
+        while (lo < hi) {
+          int mid = (lo + hi) >>> 1;
+          if (distinct[mid] < values[i]) lo = mid + 1;
+          else hi = mid;
+        }
+        ords[i] = lo;
+      }
+      packBits(out, ords, 4);
+    } else {
+      out.writeByte(1); // ENC_BLOCKS
+      out.writeInt(n);
+      int blocks = (n + 15) / 16;
+      int startsPos = out.size();
+      for (int b = 0; b < blocks; b++) out.writeInt(0); // patched below
+      for (int b = 0; b < blocks; b++) {
+        int from = b * 16;
+        int to = Math.min(from + 16, n);
+        long min = Long.MAX_VALUE;
+        long maxDelta = 0;
+        for (int i = from; i < to; i++) min = Math.min(min, values[i]);
+        for (int i = from; i < to; i++) maxDelta = Math.max(maxDelta, values[i] - min);
+        // Rust bits_for: 64 - min(leading zeros, 63) — an all-zero block still gets 1 bit
+        int bpv = 64 - Math.min(Long.numberOfLeadingZeros(maxDelta), 63);
+        out.set(startsPos + 4 * b, out.size());
+        out.writeLong(min);
+        out.writeByte(bpv);
+        long[] deltas = new long[to - from];
+        for (int i = from; i < to; i++) deltas[i - from] = values[i] - min;
+        packBits(out, deltas, bpv);
+      }
+    }
+  }
+
+  /** LSB-first bit packing (Rust `pack_bits`). */
+  static void packBits(Out out, long[] values, int bpv) {
+    if (bpv == 0) return;
+    long acc = 0;
+    int bits = 0;
+    for (long v : values) {
+      long mask = bpv >= 64 ? -1L : ((1L << bpv) - 1);
+      acc |= (v & mask) << bits;
+      bits += bpv;
+      while (bits >= 8) {
+        out.writeByte((int) (acc & 0xFF));
+        acc >>>= 8;
+        bits -= 8;
+      }
+    }
+    if (bits > 0) out.writeByte((int) (acc & 0xFF));
+  }
+
   public static void main(String[] args) throws Exception {
     String corpus = args[0];
     String idx = args[1];
-    int nDocs = args.length > 2 ? Integer.parseInt(args[2]) : 50;
+    boolean sortedMode = Arrays.asList(args).contains("--sorted");
+    int nDocs = 50;
+    for (String a : args) {
+      if (!a.equals("--sorted") && a.matches("\\d+")) nDocs = Integer.parseInt(a);
+    }
 
     List<String> lines = Files.readAllLines(Paths.get(corpus), StandardCharsets.UTF_8);
     if (lines.size() > nDocs) lines = lines.subList(0, nDocs);
+    long[] sortKeys = new long[lines.size()];
+    for (int i = 0; i < lines.size(); i++) sortKeys[i] = sortKey(i);
+    if (sortedMode) {
+      // reorder the documents into key order before anything is written (the Rust side
+      // inserts in corpus order and sorts internally at flush)
+      final long[] keys = sortKeys;
+      List<Integer> order = new ArrayList<>();
+      for (int i = 0; i < lines.size(); i++) order.add(i);
+      order.sort((a, b) -> Long.compare(keys[a], keys[b]));
+      List<String> reordered = new ArrayList<>();
+      long[] reorderedKeys = new long[lines.size()];
+      for (int i = 0; i < order.size(); i++) {
+        reordered.add(lines.get(order.get(i)));
+        reorderedKeys[i] = keys[order.get(i)];
+      }
+      lines = reordered;
+      sortKeys = reorderedKeys;
+    }
 
     // term → ascending unique doc ids (docs-only postings: one entry per term+doc)
     TreeMap<String, List<Integer>> postings =
@@ -660,12 +767,12 @@ public class FormatWriter {
     }
     writeFooter(fdx);
 
-    // ---- .si v5 ----
+    // ---- .si v6 ----
     Out si = new Out();
-    writeHeader(si, "LuceneRsSegmentInfo", 5);
+    writeHeader(si, "LuceneRsSegmentInfo", 6);
     si.writeString("_0");
     si.writeVint(lines.size());
-    si.writeVint(1); // field count
+    si.writeVint(sortedMode ? 2 : 1); // field count
     si.writeString("body");
     si.writeVint(0); // field number
     si.writeByte(1); // index options: Docs
@@ -684,6 +791,25 @@ public class FormatWriter {
     si.writeVlong(postings.size()); // num terms
     si.writeVlong(termsIndexFp);
     si.writeVlong(0); // norms offset: none
+    if (sortedMode) {
+      // the key doc-value field (numeric i64, no indexing, no stats)
+      si.writeString("key");
+      si.writeVint(1); // field number
+      si.writeByte(0); // index options: none
+      si.writeByte(0); // norms
+      si.writeByte(1); // doc values: i64
+      si.writeByte(0); // point kind
+      si.writeByte(0); // no vector
+      si.writeByte(0); // no stats
+    }
+    // index sort record (v6): field count, then per field name + order + missing + selector
+    si.writeVint(sortedMode ? 1 : 0);
+    if (sortedMode) {
+      si.writeString("key");
+      si.writeByte(0); // asc
+      si.writeByte(0); // missing first
+      si.writeByte(0); // min selector
+    }
     writeFooter(si);
 
     // ---- segments_1 ----
@@ -710,8 +836,18 @@ public class FormatWriter {
     writeFooter(nrm);
     Out dvm = new Out();
     writeHeader(dvm, "LuceneRsDocValues", 3);
-    dvm.writeInt(0);
+    dvm.writeInt(sortedMode ? 1 : 0);
     dvm.writeInt(lines.size());
+    if (sortedMode) {
+      // one numeric i64 column (style numeric, every doc single-valued): kind, style,
+      // counts flag, total, then the packed flat sequence of per-doc keys
+      dvm.writeInt(1); // field number
+      dvm.writeByte(1); // kind: i64
+      dvm.writeByte(0); // style: numeric
+      dvm.writeByte(0); // counts: all single
+      dvm.writeInt(lines.size()); // total values
+      writeSeq(dvm, sortKeys);
+    }
     writeFooter(dvm);
     Out pts = new Out();
     writeHeader(pts, "LuceneRsPoints", 1);

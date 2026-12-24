@@ -8,7 +8,8 @@ use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::document::DocValuesType;
 use crate::error::{Error, Result};
 use crate::index::doc_values::{
-    ColumnKeys, DvKey, Missing, SortScanner, SortValue, sortable_f64_bits, sortable_i64,
+    ColumnKeys, DvKey, Missing, SortScanner, SortValue, compare_keys, sortable_f64_bits,
+    sortable_i64,
 };
 use crate::search::searcher::{Weight, is_live, scorer};
 use crate::{IndexSearcher, Query};
@@ -108,36 +109,7 @@ fn compare_parts(
 ) -> Ordering {
     let order = match sort {
         Sort::Score => b_score.total_cmp(&a_score),
-        Sort::Fields(fields) => fields
-            .iter()
-            .zip(a.iter())
-            .zip(b.iter())
-            .map(|((f, a), b)| match (a, b) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => {
-                    if f.missing == MissingValue::First {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (Some(_), None) => {
-                    if f.missing == MissingValue::First {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                (Some(a), Some(b)) => {
-                    if f.order == SortOrder::Asc {
-                        a.compare(b)
-                    } else {
-                        b.compare(a)
-                    }
-                }
-            })
-            .find(|o| !o.is_eq())
-            .unwrap_or(Ordering::Equal),
+        Sort::Fields(fields) => compare_keys(a, b, fields),
     };
     order.then(a_doc.cmp(&b_doc))
 }
@@ -477,6 +449,10 @@ fn collect_segment_u64(
     let Some(mut scorer) = scorer(weight, seg)? else {
         return Ok(Vec::new());
     };
+    // Lucene's early-terminating sorted collector: when the segment stores documents in
+    // exactly the queried order, keys are non-decreasing along the scan and one
+    // non-competitive document ends the segment.
+    let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
     let mut heap: BinaryHeap<KeyHit> = BinaryHeap::new();
     loop {
         let doc = scorer.next_doc();
@@ -502,6 +478,9 @@ fn collect_segment_u64(
             };
             // better means smaller (key, doc): skip anything at or after the worst entry
             if (key, base.saturating_add(local)) >= (worst.key, worst.doc) {
+                if sorted_by_query {
+                    break;
+                }
                 continue;
             }
             heap.pop();
@@ -551,6 +530,8 @@ fn collect_segment(
     if let Some(mut scanner) = scanner {
         return collect_segment_u64(weight, seg, base, ctx, &mut scanner);
     }
+    // Early termination applies here too: same queried order, keys non-decreasing.
+    let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
     let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
     loop {
         let doc = scorer.next_doc();
@@ -598,6 +579,8 @@ fn collect_segment(
         } else if heap.peek().is_some_and(|worst| hit < *worst) {
             heap.pop();
             heap.push(hit);
+        } else if sorted_by_query {
+            break;
         }
     }
     let mut out = Vec::with_capacity(heap.len());
