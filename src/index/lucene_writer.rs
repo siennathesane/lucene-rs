@@ -5,10 +5,14 @@
 //! byte-identity with Lucene's own output is NOT a goal (any layout Lucene's readers
 //! accept is valid).
 //!
-//! Conventions (vs our native formats): Lucene `writeInt`/`writeLong` are BIG-endian;
-//! the footer CRC is the IEEE CRC-32 (same value `crc32fast` produces) stored
-//! big-endian; segment ids are 16 bytes shared by every file header of a segment;
-//! vint/vlong/zlong match our native conventions.
+//! Conventions (vs our native formats): Lucene `DataOutput.writeInt`/`writeLong`/
+//! `writeShort` emit LITTLE-endian bytes; only `CodecUtil.writeBEInt`/`writeBELong`
+//! (header magic + version, footer magic + algorithm + CRC, and a handful of
+//! `segments_N` fields) are BIG-endian. The footer CRC is IEEE CRC-32 over ALL raw
+//! file bytes (both writer and reader decompose every primitive to `writeByte`/
+//! `readByte`, so the checksum stream is the file stream). Segment ids are 16 bytes
+//! shared by every file header of a segment; vint/vlong/zlong match our native
+//! conventions.
 //!
 //! Study source: bench/jars/lucene-core-10.6.1-sources.jar (durable notes in
 //! ../lucene-rs-local/GOALS.md, section "#47 study notes").
@@ -67,20 +71,124 @@ pub(crate) struct LuceneSegmentRef<'a> {
     pub files: Vec<String>,
 }
 
-fn be_int(out: &mut Out, v: i32) {
-    out.write_bytes(&v.to_be_bytes());
+/// Lucene file output. `DataOutput.writeInt`/`writeLong`/`writeShort` are LITTLE-endian
+/// (they decompose to `writeByte` low-byte-first, so the CRC — fed byte-wise on both
+/// sides — covers exactly the file bytes); use `write_be_*` for the `CodecUtil` BE
+/// sites (header magic/version, footer, a few `segments_N` fields).
+#[derive(Default)]
+pub(crate) struct LuceneOut {
+    buf: Out,
 }
 
-fn be_long(out: &mut Out, v: i64) {
-    out.write_bytes(&v.to_be_bytes());
+impl LuceneOut {
+    pub(crate) fn new() -> Self {
+        Self { buf: Out::new() }
+    }
+
+    pub(crate) fn write_byte(&mut self, b: u8) {
+        self.buf.write_byte(b);
+    }
+
+    pub(crate) fn write_vint(&mut self, v: u32) {
+        let mut value = v;
+        while value & !0x7F != 0 {
+            self.write_byte(((value & 0x7F) | 0x80) as u8);
+            value >>= 7;
+        }
+        self.write_byte(value as u8);
+    }
+
+    pub(crate) fn write_vlong(&mut self, v: u64) {
+        let mut value = v;
+        while value & !0x7F != 0 {
+            self.write_byte(((value & 0x7F) | 0x80) as u8);
+            value >>= 7;
+        }
+        self.write_byte(value as u8);
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.write_bytes(bytes);
+    }
+
+    pub(crate) fn write_string(&mut self, s: &str) {
+        self.write_vint(u32::try_from(s.len()).unwrap_or(u32::MAX));
+        self.write_bytes(s.as_bytes());
+    }
+
+    /// `DataOutput.writeInt`: LITTLE-endian in the file. Signed values are written as
+    /// their u32 bit patterns (`(-1i32) as u32`) — identical bytes either way.
+    pub(crate) fn write_int(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    /// `DataOutput.writeLong`: LITTLE-endian in the file.
+    pub(crate) fn write_long(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    /// `DataOutput.writeShort`: LITTLE-endian in the file.
+    pub(crate) fn write_short(&mut self, v: u16) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    /// `CodecUtil.writeBEInt` (header magic/version, `segments_N` numeric fields,
+    /// footer).
+    pub(crate) fn write_be_int32(&mut self, v: u32) {
+        self.write_bytes(&v.to_be_bytes());
+    }
+
+    /// `CodecUtil.writeBELong`.
+    pub(crate) fn write_be_long(&mut self, v: u64) {
+        self.write_bytes(&v.to_be_bytes());
+    }
+
+    /// Splices another buffer's bytes in.
+    pub(crate) fn append_from(&mut self, other: &Self) {
+        self.write_bytes(other.buf());
+    }
+
+    /// Splices a plain `Out` buffer in (bit-packed blocks).
+    pub(crate) fn append_out(&mut self, other: &Out) {
+        self.write_bytes(&other.buf);
+    }
+
+    /// `writeLongNBytes`: n bytes LSB-first through `writeByte`.
+    pub(crate) fn write_long_n(&mut self, v: u64, n: usize) {
+        let mut value = v;
+        for _ in 0..n {
+            self.write_byte((value & 0xFF) as u8);
+            value >>= 8;
+        }
+    }
+
+    /// The file bytes so far.
+    pub(crate) fn buf(&self) -> &[u8] {
+        &self.buf.buf
+    }
+
+    /// `CodecUtil.writeFooter`: BE ~magic + BE algorithm 0 + BE CRC-32. The reader's
+    /// checksum is captured AFTER re-reading the footer magic + algorithm (raw, through
+    /// `readByte`), so the CRC covers all file bytes PLUS those eight footer bytes —
+    /// excluding the CRC long itself.
+    pub(crate) fn footer(&mut self) {
+        let mut cs = Vec::with_capacity(self.buf().len() + 8);
+        cs.extend_from_slice(self.buf());
+        cs.extend_from_slice(&LUCENE_FOOTER_MAGIC.to_be_bytes());
+        cs.extend_from_slice(&0u32.to_be_bytes());
+        let crc = u64::from(crc32fast::hash(&cs));
+        self.write_be_int32(LUCENE_FOOTER_MAGIC);
+        self.write_be_int32(0);
+        self.write_be_long(crc);
+    }
 }
 
-fn write_string(out: &mut Out, s: &str) {
+fn write_string(out: &mut LuceneOut, s: &str) {
     out.write_vint(u32::try_from(s.len()).unwrap_or(u32::MAX));
     out.write_bytes(s.as_bytes());
 }
 
-fn write_map_of_strings(out: &mut Out, entries: &[(String, String)]) {
+fn write_map_of_strings(out: &mut LuceneOut, entries: &[(String, String)]) {
     out.write_vint(u32::try_from(entries.len()).unwrap_or(u32::MAX));
     for (k, v) in entries {
         write_string(out, k);
@@ -88,30 +196,33 @@ fn write_map_of_strings(out: &mut Out, entries: &[(String, String)]) {
     }
 }
 
-fn write_set_of_strings(out: &mut Out, files: &[String]) {
+fn write_set_of_strings(out: &mut LuceneOut, files: &[String]) {
     out.write_vint(u32::try_from(files.len()).unwrap_or(u32::MAX));
     for f in files {
         write_string(out, f);
     }
 }
 
-/// `CodecUtil.writeIndexHeader`: BE magic + codec string + vint version + 16-byte id +
-/// suffix string.
-fn index_header(out: &mut Out, codec: &str, version: u32, id: &[u8; 16], suffix: &str) {
-    out.write_bytes(&LUCENE_MAGIC.to_be_bytes());
+/// `CodecUtil.writeIndexHeader`: BE magic + codec string + BE int32 version + 16-byte
+/// id + suffix string.
+pub(crate) fn index_header(
+    out: &mut LuceneOut,
+    codec: &str,
+    version: u32,
+    id: &[u8; 16],
+    suffix: &str,
+) {
+    out.write_be_int32(LUCENE_MAGIC);
     write_string(out, codec);
-    out.write_vint(version);
+    out.write_be_int32(version);
     out.write_bytes(id);
     write_string(out, suffix);
 }
 
 /// `CodecUtil.writeFooter`: BE ~magic + BE algorithm id (0 = CRC32) + BE CRC over the
 /// whole buffer before the footer.
-fn footer(out: &mut Out) {
-    let crc = u64::from(crc32fast::hash(&out.buf));
-    out.write_bytes(&LUCENE_FOOTER_MAGIC.to_be_bytes());
-    out.write_bytes(&0u32.to_be_bytes());
-    out.write_bytes(&crc.to_be_bytes());
+fn footer(out: &mut LuceneOut) {
+    out.footer();
 }
 
 fn write_synced_lucene(path: &Path, data: &[u8]) -> Result<()> {
@@ -130,8 +241,8 @@ pub(crate) fn write_segments_n(
     segments: &[LuceneSegmentRef<'_>],
     user_data: &[(String, String)],
 ) -> Result<()> {
-    let mut out = Out::new();
-    index_header(&mut out, "segments", SEGMENTS_VERSION, &random_id(), &{
+    let mut out = LuceneOut::new();
+    let suffix = {
         let mut s = String::new();
         let mut g = generation;
         loop {
@@ -142,15 +253,22 @@ pub(crate) fn write_segments_n(
             }
         }
         s
-    });
+    };
+    index_header(
+        &mut out,
+        "segments",
+        SEGMENTS_VERSION,
+        &random_id(),
+        &suffix,
+    );
     let (major, minor, bugfix) = LUCENE_VERSION;
     out.write_vint(major);
     out.write_vint(minor);
     out.write_vint(bugfix);
     out.write_vint(major); // indexCreatedVersionMajor
-    be_long(&mut out, version_counter);
+    out.write_be_long(version_counter as u64); // CodecUtil.writeBELong
     out.write_vlong(counter);
-    be_int(&mut out, i32::try_from(segments.len()).unwrap_or(i32::MAX));
+    out.write_be_int32(u32::try_from(segments.len()).unwrap_or(u32::MAX));
     if !segments.is_empty() {
         // minSegmentVersion: the minimum version across segments (all ours: LATEST)
         out.write_vint(major);
@@ -161,20 +279,20 @@ pub(crate) fn write_segments_n(
         write_string(&mut out, s.name);
         out.write_bytes(&s.id);
         write_string(&mut out, s.codec_name);
-        be_long(&mut out, s.del_gen);
-        be_int(&mut out, i32::try_from(s.del_count).unwrap_or(i32::MAX));
-        be_long(&mut out, -1); // fieldInfosGen: none
-        be_long(&mut out, -1); // docValuesGen: none
-        be_int(&mut out, 0); // softDelCount
+        out.write_be_long(s.del_gen as u64); // CodecUtil.writeBELong
+        out.write_be_int32(s.del_count); // CodecUtil.writeBEInt
+        out.write_be_long(-1i64 as u64); // fieldInfosGen: none
+        out.write_be_long(-1i64 as u64); // docValuesGen: none
+        out.write_be_int32(0); // softDelCount
         out.write_byte(0); // sciId: absent
         write_set_of_strings(&mut out, &s.files);
-        be_int(&mut out, 0); // dvUpdatesFiles: empty
-        be_int(&mut out, 0); // dvOverlays: empty
+        out.write_be_int32(0); // dvUpdatesFiles: empty (CodecUtil.writeBEInt)
+        out.write_be_int32(0); // dvOverlays: empty
     }
     write_map_of_strings(&mut out, user_data);
     footer(&mut out);
     let file = format!("segments_{generation}");
-    write_synced_lucene(&dir.join(&file), &out.buf)?;
+    write_synced_lucene(&dir.join(&file), out.buf())?;
     Ok(())
 }
 
@@ -186,17 +304,17 @@ pub(crate) fn write_si(
     max_doc: u32,
     files: &[String],
 ) -> Result<()> {
-    let mut out = Out::new();
+    let mut out = LuceneOut::new();
     index_header(&mut out, "Lucene90SegmentInfo", 0, id, "");
     let (major, minor, bugfix) = LUCENE_VERSION;
-    out.write_bytes(&major.to_be_bytes());
-    out.write_bytes(&minor.to_be_bytes());
-    out.write_bytes(&bugfix.to_be_bytes());
+    out.write_int(major);
+    out.write_int(minor);
+    out.write_int(bugfix);
     out.write_byte(1); // hasMinVersion
-    out.write_bytes(&major.to_be_bytes());
-    out.write_bytes(&minor.to_be_bytes());
-    out.write_bytes(&bugfix.to_be_bytes());
-    out.write_bytes(&max_doc.to_be_bytes());
+    out.write_int(major);
+    out.write_int(minor);
+    out.write_int(bugfix);
+    out.write_int(max_doc);
     out.write_byte(0); // not a compound file
     out.write_byte(0); // hasBlocks: no
     write_map_of_strings(&mut out, &[]); // diagnostics: empty
@@ -204,7 +322,7 @@ pub(crate) fn write_si(
     write_map_of_strings(&mut out, &[]); // attributes: empty
     out.write_vint(0); // index sort: none
     footer(&mut out);
-    write_synced_lucene(&dir.join(format!("{name}.si")), &out.buf)
+    write_synced_lucene(&dir.join(format!("{name}.si")), out.buf())
 }
 
 /// Writes `_X.fnm` (`Lucene94FieldInfosFormat`, version 2).
@@ -214,7 +332,7 @@ pub(crate) fn write_fnm(
     id: &[u8; 16],
     infos: &crate::index::field_infos::FieldInfos,
 ) -> Result<()> {
-    let mut out = Out::new();
+    let mut out = LuceneOut::new();
     index_header(&mut out, "Lucene94FieldInfos", 2, id, "");
     out.write_vint(u32_from(infos.len(), "fields")?);
     for f in infos.iter() {
@@ -239,8 +357,24 @@ pub(crate) fn write_fnm(
             Some(crate::document::DocValuesType::Keyword) => 3,
         });
         out.write_byte(0); // dvSkipIndex: none
-        be_long(&mut out, -1); // docValuesGen: none
-        write_map_of_strings(&mut out, &[]); // attributes: empty
+        out.write_long(-1i64 as u64); // docValuesGen: none
+        // PerFieldPostingsFormat dispatch attributes: the default codec sends every
+        // field to Lucene104 group 0 (indexed fields only)
+        let attributes: Vec<(String, String)> =
+            if f.index_options == crate::document::IndexOptions::None {
+                Vec::new()
+            } else {
+                // PerFieldPostingsFormat dispatch attributes: the default codec sends
+                // every indexed field to Lucene104 group 0
+                vec![
+                    (
+                        "PerFieldPostingsFormat.format".to_string(),
+                        "Lucene104".to_string(),
+                    ),
+                    ("PerFieldPostingsFormat.suffix".to_string(), "0".to_string()),
+                ]
+            };
+        write_map_of_strings(&mut out, &attributes);
         out.write_vint(u32::from(f.point_kind.is_some()));
         if f.point_kind.is_some() {
             out.write_vint(1); // pointIndexDimensionCount
@@ -256,7 +390,17 @@ pub(crate) fn write_fnm(
         });
     }
     footer(&mut out);
-    write_synced_lucene(&dir.join(format!("{name}.fnm")), &out.buf)
+    write_synced_lucene(&dir.join(format!("{name}.fnm")), out.buf())
+}
+
+/// The deterministic 16-byte segment id every file header of a segment carries
+/// (derived from the segment name; any stable 16 bytes are valid).
+pub(crate) fn segment_id(name: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    for (slot, b) in name.bytes().enumerate() {
+        id[slot % 16] ^= b.wrapping_add(u8::try_from(slot % 16).unwrap_or(u8::MAX) << 1);
+    }
+    id
 }
 
 /// A fresh random 16-byte segment id.
@@ -298,7 +442,21 @@ pub(crate) fn read_header_codec(data: &[u8]) -> Result<(String, u32)> {
         .ok_or_else(|| Error::Corrupt("lucene header codec name truncated".into()))?;
     let codec = String::from_utf8_lossy(bytes).into_owned();
     i.pos = end;
-    let version = i.read_vint();
+    // CodecUtil writes the version as a BE int32
+    let version = u32::from_be_bytes([
+        *data
+            .get(i.pos)
+            .ok_or_else(|| Error::Corrupt("lucene header truncated".into()))?,
+        *data
+            .get(i.pos + 1)
+            .ok_or_else(|| Error::Corrupt("lucene header truncated".into()))?,
+        *data
+            .get(i.pos + 2)
+            .ok_or_else(|| Error::Corrupt("lucene header truncated".into()))?,
+        *data
+            .get(i.pos + 3)
+            .ok_or_else(|| Error::Corrupt("lucene header truncated".into()))?,
+    ]);
     Ok((codec, version))
 }
 
@@ -352,7 +510,11 @@ mod tests {
         let mut i = In::new(&data, 4);
         let name_len = i.read_vint();
         i.pos += name_len as usize;
-        assert_eq!(i.read_vint(), 11); // version
+        assert_eq!(
+            u32::from_be_bytes(data[i.pos..i.pos + 4].try_into().unwrap()),
+            11
+        ); // version: BE int32 (CodecUtil.writeBEInt)
+        i.pos += 4;
         // the segments file header carries its own random id (not the segment's)
         i.pos += 16;
         let suffix_len = i.read_vint();
@@ -429,16 +591,16 @@ mod tests {
 
 // ===== docs-only Lucene104 postings (.doc + .psm) =====
 
-const POSTINGS_VERSION: u32 = 0; // Lucene104PostingsFormat.VERSION_CURRENT
+pub(crate) const POSTINGS_VERSION: u32 = 0; // Lucene104PostingsFormat.VERSION_CURRENT
 const DOC_CODEC: &str = "Lucene104PostingsWriterDoc";
 const META_CODEC: &str = "Lucene104PostingsWriterMeta";
-const TERMS_CODEC: &str = "Lucene104PostingsWriterTerms";
-const P_BLOCK: usize = 256;
+pub(crate) const TERMS_CODEC: &str = "Lucene104PostingsWriterTerms";
+pub(crate) const P_BLOCK: usize = 256;
 const P_LEVEL1_MASK: u32 = (32 * P_BLOCK as u32) - 1;
 
 /// `Lucene104PostingsWriter.encodeTerm` for docs-only fields: docStartFP delta
 /// (<<1), singleton-run zigzag delta (<<1|1), optional raw singleton doc id.
-fn encode_term_docs_only(meta: &mut Out, prev: Option<&TermMeta>, state: &TermMeta) {
+fn encode_term_docs_only(meta: &mut LuceneOut, prev: Option<&TermMeta>, state: &TermMeta) {
     let prev_singleton = prev.and_then(|p| p.singleton_doc_id);
     let prev_fp = prev.map_or(0, |p| p.doc_start_fp);
     match (prev_singleton, state.singleton_doc_id) {
@@ -466,12 +628,13 @@ pub(crate) struct TermMeta {
 }
 
 /// `Lucene104PostingsWriter.writeVInt15/writeVLong15`: two bytes when the value fits
-/// 15 bits (BE short), else a marked BE short of the low 15 bits + a vLong extension.
-fn write_vint15(out: &mut Out, v: u32) {
+/// 15 bits (LE short — `DataOutput.writeShort`), else a marked LE short of the low 15
+/// bits + a vLong extension.
+fn write_vint15(out: &mut LuceneOut, v: u32) {
     if v & !0x7FFF == 0 {
-        out.write_bytes(&(v as u16).to_be_bytes());
+        out.write_short(v as u16);
     } else {
-        out.write_bytes(&(0x8000u16 | (v & 0x7FFF) as u16).to_be_bytes());
+        out.write_short(0x8000 | (v & 0x7FFF) as u16);
         out.write_vlong(u64::from(v >> 15));
     }
 }
@@ -483,7 +646,7 @@ fn num_group_bytes(v: i32) -> usize {
 
 /// `GroupVIntUtil.writeGroupVInts`: groups of 4 values behind one control byte
 /// (2 bits of encoded-size-minus-1 per value, values little-endian), vint tail.
-fn write_group_vints(out: &mut Out, values: &[i32]) {
+fn write_group_vints(out: &mut LuceneOut, values: &[i32]) {
     let mut at = 0;
     while values.len() - at >= 4 {
         let n = [
@@ -507,11 +670,11 @@ fn write_group_vints(out: &mut Out, values: &[i32]) {
 /// Docs-only Lucene104 postings: one `.doc` stream plus the `.psm` meta file.
 /// Terms arrive in dictionary order with ascending, unique doc ids.
 pub(crate) struct LucenePostingsWriter {
-    doc: Out,
-    psm: Out,
-    level0: Out,
-    level1: Out,
-    scratch: Out,
+    doc: LuceneOut,
+    psm: LuceneOut,
+    level0: LuceneOut,
+    level1: LuceneOut,
+    scratch: LuceneOut,
     deltas: Vec<i32>,
     doc_count: u32,
     last_doc_id: i32,
@@ -521,17 +684,17 @@ pub(crate) struct LucenePostingsWriter {
 }
 
 impl LucenePostingsWriter {
-    pub(crate) fn new(id: &[u8; 16]) -> Self {
-        let mut doc = Out::new();
-        index_header(&mut doc, DOC_CODEC, POSTINGS_VERSION, id, "");
-        let mut psm = Out::new();
-        index_header(&mut psm, META_CODEC, POSTINGS_VERSION, id, "");
+    pub(crate) fn new(id: &[u8; 16], suffix: &str) -> Self {
+        let mut doc = LuceneOut::new();
+        index_header(&mut doc, DOC_CODEC, POSTINGS_VERSION, id, suffix);
+        let mut psm = LuceneOut::new();
+        index_header(&mut psm, META_CODEC, POSTINGS_VERSION, id, suffix);
         Self {
             doc,
             psm,
-            level0: Out::new(),
-            level1: Out::new(),
-            scratch: Out::new(),
+            level0: LuceneOut::new(),
+            level1: LuceneOut::new(),
+            scratch: LuceneOut::new(),
             deltas: Vec::with_capacity(P_BLOCK),
             doc_count: 0,
             last_doc_id: -1,
@@ -542,7 +705,7 @@ impl LucenePostingsWriter {
     }
 
     pub(crate) fn start_term(&mut self) {
-        self.doc_start_fp = u64::try_from(self.doc.buf.len()).unwrap_or(u64::MAX);
+        self.doc_start_fp = u64::try_from(self.doc.buf().len()).unwrap_or(u64::MAX);
         self.last_doc_id = -1;
         self.level0_last_doc = -1;
         self.level1_last_doc = -1;
@@ -580,17 +743,17 @@ impl LucenePostingsWriter {
             self.level1
                 .write_vlong(u64::try_from(num_skip_bytes).unwrap_or(u64::MAX));
             let scratch = std::mem::take(&mut self.scratch);
-            self.level1.write_bytes(&scratch.buf);
+            self.level1.append_from(&scratch);
         }
         let block = std::mem::take(&mut self.level0);
-        self.level1.write_bytes(&block.buf);
+        self.level1.append_from(&block);
         self.deltas.clear();
         self.level0_last_doc = self.last_doc_id;
         if self.doc_count & P_LEVEL1_MASK == 0 {
             self.write_level1_skip();
         } else if finish_term {
             let level1 = std::mem::take(&mut self.level1);
-            self.doc.write_bytes(&level1.buf);
+            self.doc.append_from(&level1);
         }
     }
 
@@ -613,7 +776,9 @@ impl LucenePostingsWriter {
             for (slot, d) in deltas.iter_mut().zip(&self.deltas) {
                 *slot = u32::try_from(*d).unwrap_or(0);
             }
-            crate::codec::forutil::encode(&mut deltas, bpv, &mut self.level0);
+            let mut packed = Out::new();
+            crate::codec::forutil::encode(&mut deltas, bpv, &mut packed);
+            self.level0.append_out(&packed);
         } else {
             let num_longs = doc_range.div_ceil(64);
             self.level0.write_byte((-(i64::from(num_longs))) as u8);
@@ -625,7 +790,7 @@ impl LucenePostingsWriter {
                 bits[s / 64] |= 1 << (s % 64);
             }
             for word in bits {
-                be_long(&mut self.level0, i64::from_ne_bytes(word.to_ne_bytes()));
+                self.level0.write_long(word);
             }
         }
     }
@@ -636,7 +801,7 @@ impl LucenePostingsWriter {
         self.doc
             .write_vlong(u64::try_from(self.level1.buf.len()).unwrap_or(u64::MAX));
         let level1 = std::mem::take(&mut self.level1);
-        self.doc.write_bytes(&level1.buf);
+        self.doc.append_from(&level1);
         self.level1_last_doc = self.last_doc_id;
     }
 
@@ -658,16 +823,17 @@ impl LucenePostingsWriter {
 
     /// `.psm` meta + `.doc` footer; returns the absolute `.doc` end pointer.
     pub(crate) fn close(mut self, dir: &Path, name: &str) -> Result<u64> {
-        let doc_end = u64::try_from(self.doc.buf.len()).unwrap_or(u64::MAX);
-        be_int(&mut self.psm, 0);
-        be_int(&mut self.psm, 0);
-        be_int(&mut self.psm, 0);
-        be_int(&mut self.psm, 0);
-        be_long(&mut self.psm, i64::try_from(doc_end).unwrap_or(i64::MAX));
-        footer(&mut self.psm);
+        // Lucene footers .doc first and stamps the POST-footer length into .psm
         footer(&mut self.doc);
-        write_synced_lucene(&dir.join(format!("{name}.psm")), &self.psm.buf)?;
-        write_synced_lucene(&dir.join(format!("{name}.doc")), &self.doc.buf)?;
+        let doc_end = u64::try_from(self.doc.buf().len()).unwrap_or(u64::MAX);
+        self.psm.write_int(0);
+        self.psm.write_int(0);
+        self.psm.write_int(0);
+        self.psm.write_int(0);
+        self.psm.write_long(doc_end);
+        footer(&mut self.psm);
+        write_synced_lucene(&dir.join(format!("{name}.psm")), self.psm.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.doc")), self.doc.buf())?;
         Ok(doc_end)
     }
 }
@@ -714,10 +880,11 @@ mod postings_tests {
     }
 
     fn read_vint15(data: &[u8], at: usize) -> u32 {
-        let lo = u32::from(data[at + 1]);
-        let hi = u32::from(data[at]) & 0x7F;
+        // LE short: low byte first
+        let lo = u32::from(data[at]);
+        let hi = u32::from(data[at + 1]) & 0x7F;
         let mut v = lo | (hi << 8);
-        if data[at] & 0x80 != 0 {
+        if data[at + 1] & 0x80 != 0 {
             let mut ext = at + 2;
             let high = read_vlong_at(data, &mut ext);
             v = v.saturating_add(u32::try_from(high.saturating_mul(1 << 15)).unwrap_or(u32::MAX));
@@ -887,7 +1054,7 @@ mod postings_tests {
     fn singleton_and_tail_terms() {
         let dir = tempfile::tempdir().unwrap();
         let id = [3u8; 16];
-        let mut w = LucenePostingsWriter::new(&id);
+        let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         w.write_doc(5);
         let meta1 = w.finish_term(1);
@@ -904,8 +1071,9 @@ mod postings_tests {
         let doc_end = w.close(dir.path(), "_0").unwrap();
 
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
-        // content + 16-byte footer
-        assert_eq!(u64::try_from(data.len() - 16).unwrap(), doc_end);
+        // .psm stamps the POST-footer length (Lucene footers .doc before writing the
+        // pointer), so doc_end == the whole file length
+        assert_eq!(u64::try_from(data.len()).unwrap(), doc_end);
         let docs = test_decode_docs(&data, meta2.doc_start_fp, 3, None);
         assert_eq!(docs, vec![2, 7, 9]);
         let singles = test_decode_docs(&data, meta1.doc_start_fp, 1, meta1.singleton_doc_id);
@@ -924,9 +1092,9 @@ mod postings_tests {
         assert_eq!(read_header_codec(&psm).unwrap(), (META_CODEC.into(), 0));
         let n = psm.len();
         assert_eq!(&psm[n - 16..n - 12], &(!LUCENE_MAGIC).to_be_bytes());
-        // .psm layout: 4 impact ints + docEnd long, then the footer
+        // .psm layout: 4 impact ints + docEnd long (LE writeLong), then the footer
         assert_eq!(
-            i64::from_be_bytes(psm[n - 24..n - 16].try_into().unwrap()),
+            i64::from_le_bytes(psm[n - 24..n - 16].try_into().unwrap()),
             i64::try_from(doc_end).unwrap()
         );
     }
@@ -935,7 +1103,7 @@ mod postings_tests {
     fn dense_blocks_600_docs() {
         let dir = tempfile::tempdir().unwrap();
         let id = [4u8; 16];
-        let mut w = LucenePostingsWriter::new(&id);
+        let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..600u32 {
             w.write_doc(d);
@@ -952,7 +1120,7 @@ mod postings_tests {
     fn level1_skip_fires_at_8192() {
         let dir = tempfile::tempdir().unwrap();
         let id = [5u8; 16];
-        let mut w = LucenePostingsWriter::new(&id);
+        let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..9000u32 {
             w.write_doc(d);
@@ -984,7 +1152,7 @@ mod postings_tests {
     fn sparse_block_uses_bitset() {
         let dir = tempfile::tempdir().unwrap();
         let id = [6u8; 16];
-        let mut w = LucenePostingsWriter::new(&id);
+        let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         // 256-doc span with 10 sparse hits -> bit set encoding, not FOR
         let hits = [0u32, 5, 30, 61, 62, 63, 64, 130, 200, 255];
@@ -1001,10 +1169,10 @@ mod postings_tests {
 
 // ===== docs-only Lucene103 BlockTree terms dict (.tim/.tmd/.tip) =====
 
-const TERMS_DICT_CODEC: &str = "BlockTreeTermsDict";
-const TERMS_INDEX_CODEC: &str = "BlockTreeTermsIndex";
-const TERMS_META_CODEC: &str = "BlockTreeTermsMeta";
-const TERMS_VERSION: u32 = 0; // Lucene103BlockTreeTermsReader.VERSION_CURRENT
+pub(crate) const TERMS_DICT_CODEC: &str = "BlockTreeTermsDict";
+pub(crate) const TERMS_INDEX_CODEC: &str = "BlockTreeTermsIndex";
+pub(crate) const TERMS_META_CODEC: &str = "BlockTreeTermsMeta";
+pub(crate) const TERMS_VERSION: u32 = 0; // Lucene103BlockTreeTermsReader.VERSION_CURRENT
 const MIN_ITEMS_IN_BLOCK: usize = 25;
 const MAX_ITEMS_IN_BLOCK: usize = 48;
 
@@ -1012,18 +1180,14 @@ const fn zigzag_encode(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-fn write_bytes_ref(out: &mut Out, bytes: &[u8]) {
+fn write_bytes_ref(out: &mut LuceneOut, bytes: &[u8]) {
     out.write_vint(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
     out.write_bytes(bytes);
 }
 
 /// `writeLongNBytes`: n bytes LSB-first (differs from writeVLong — may write more).
-fn write_long_n_bytes(out: &mut Out, v: u64, n: usize) {
-    let mut value = v;
-    for _ in 0..n {
-        out.write_byte((value & 0xFF) as u8);
-        value >>= 8;
-    }
+fn write_long_n_bytes(out: &mut LuceneOut, v: u64, n: usize) {
+    out.write_long_n(v, n);
 }
 
 const fn bytes_required_vlong(v: u64) -> usize {
@@ -1127,7 +1291,7 @@ impl TrieBuilder {
         self.max_key_depth = self.max_key_depth.max(other.max_key_depth);
     }
 
-    fn save(&mut self, meta: &mut Vec<u8>, index: &mut Out) {
+    fn save(&mut self, meta: &mut Vec<u8>, index: &mut LuceneOut) {
         push_vlong(meta, u64::try_from(index.buf.len()).unwrap_or(u64::MAX));
         let root_fp = self.save_nodes(index);
         push_vlong(meta, root_fp);
@@ -1135,7 +1299,7 @@ impl TrieBuilder {
         push_vlong(meta, u64::try_from(index.buf.len()).unwrap_or(u64::MAX));
     }
 
-    fn save_nodes(&mut self, index: &mut Out) -> u64 {
+    fn save_nodes(&mut self, index: &mut LuceneOut) -> u64 {
         let start_fp = index.buf.len();
         let mut frontier: Vec<FrontierNode> = (0..=self.max_key_depth)
             .map(|_| FrontierNode::default())
@@ -1230,7 +1394,7 @@ fn freeze_from(
     to_depth: usize,
     frontier: &mut [FrontierNode],
     start_fp: usize,
-    index: &mut Out,
+    index: &mut LuceneOut,
 ) {
     for d in (to_depth + 1..=key_len).rev() {
         let (node_output, children) = take_frontier(&mut frontier[d]);
@@ -1265,7 +1429,7 @@ fn freeze_node(
     output: Option<TrieOutput>,
     node: &FrontierNode,
     start_fp: usize,
-    index: &mut Out,
+    index: &mut LuceneOut,
 ) -> u64 {
     let bottom_fp = u64::try_from(index.buf.len().saturating_sub(start_fp)).unwrap_or(u64::MAX);
     let children_num = node.children_num;
@@ -1399,7 +1563,7 @@ fn save_strategy_bytes(
     code: u32,
     min_label: u32,
     strategy_bytes: usize,
-    index: &mut Out,
+    index: &mut LuceneOut,
 ) {
     match code {
         2 => {
@@ -1451,6 +1615,13 @@ struct PendingBlock {
     trie: Option<TrieBuilder>,
 }
 
+/// Block-wide flags threaded through a floor group's `write_block` calls.
+#[derive(Default)]
+struct BlockFlags {
+    has_terms: bool,
+    has_sub_blocks: bool,
+}
+
 enum PendingEntry {
     Term(PendingTerm),
     Block(PendingBlock),
@@ -1459,8 +1630,8 @@ enum PendingEntry {
 /// Writes one docs-only field's terms dict into `.tim` (blocks), `.tip` (trie) and
 /// returns the field's `.tmd` meta record.
 pub(crate) struct LuceneFieldTermsWriter {
-    terms_out: Out,
-    index_out: Out,
+    terms_out: LuceneOut,
+    index_out: LuceneOut,
     meta: Vec<u8>,
     field_number: u32,
     pending: Vec<PendingEntry>,
@@ -1476,7 +1647,7 @@ pub(crate) struct LuceneFieldTermsWriter {
 impl LuceneFieldTermsWriter {
     /// The `.tim` bytes written so far (block data for the fields written).
     pub(crate) fn tim_buf(&self) -> &[u8] {
-        &self.terms_out.buf
+        self.terms_out.buf()
     }
 
     /// Footers `.tim` (call once after all fields are written).
@@ -1484,12 +1655,12 @@ impl LuceneFieldTermsWriter {
         footer(&mut self.terms_out);
     }
 
-    pub(crate) fn new(field_number: u32, id: &[u8; 16]) -> Self {
-        let mut terms_out = Out::new();
-        index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, id, "");
+    pub(crate) fn new(field_number: u32, id: &[u8; 16], suffix: &str) -> Self {
+        let mut terms_out = LuceneOut::new();
+        index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, id, suffix);
         Self {
             terms_out,
-            index_out: Out::new(),
+            index_out: LuceneOut::new(),
             meta: Vec::new(),
             field_number,
             pending: Vec::new(),
@@ -1508,7 +1679,7 @@ impl LuceneFieldTermsWriter {
         &mut self,
         terms: &[(Vec<u8>, TermMeta)],
         docs_seen: u32,
-        index_out: &mut Out,
+        index_out: &mut LuceneOut,
     ) -> Vec<u8> {
         for (bytes, term_meta) in terms {
             self.push_term(bytes);
@@ -1587,8 +1758,7 @@ impl LuceneFieldTermsWriter {
         let end = self.pending.len();
         let mut new_blocks: Vec<PendingBlock> = Vec::new();
         let mut last_suffix_lead: i32 = -1;
-        let mut has_terms = false;
-        let mut has_sub_blocks = false;
+        let mut flags = BlockFlags::default();
         let mut next_block_start = start;
         let mut next_floor_lead: i32 = -1;
 
@@ -1617,19 +1787,17 @@ impl LuceneFieldTermsWriter {
                         next_floor_lead,
                         next_block_start,
                         i,
-                        &mut has_terms,
-                        &mut has_sub_blocks,
+                        &mut flags,
                     ));
-                    has_terms = false;
-                    has_sub_blocks = false;
+                    flags = BlockFlags::default();
                     next_floor_lead = suffix_lead;
                     next_block_start = i;
                 }
                 last_suffix_lead = suffix_lead;
             }
             match self.pending[i] {
-                PendingEntry::Term(_) => has_terms = true,
-                PendingEntry::Block(_) => has_sub_blocks = true,
+                PendingEntry::Term(_) => flags.has_terms = true,
+                PendingEntry::Block(_) => flags.has_sub_blocks = true,
             }
         }
 
@@ -1642,8 +1810,7 @@ impl LuceneFieldTermsWriter {
                 next_floor_lead,
                 next_block_start,
                 end,
-                &mut has_terms,
-                &mut has_sub_blocks,
+                &mut flags,
             ));
         }
 
@@ -1706,6 +1873,41 @@ impl LuceneFieldTermsWriter {
 
     /// `TermsWriter.writeBlock`: serializes one block of entries into `.tim`.
     #[allow(clippy::too_many_arguments)]
+    /// Emits the four block sections: suffix blob (always `NO_COMPRESSION` — a valid
+    /// encoder choice), run-length-able suffix lengths, stats, per-term meta.
+    fn emit_block_sections(
+        out: &mut LuceneOut,
+        is_leaf_block: bool,
+        suffix_bytes: &LuceneOut,
+        suffix_lengths: &LuceneOut,
+        stats: &LuceneOut,
+        meta: &LuceneOut,
+    ) {
+        out.write_vlong(
+            (u64::try_from(suffix_bytes.buf.len()).unwrap_or(u64::MAX) << 3)
+                | u64::from(is_leaf_block) << 2,
+        );
+        out.append_from(suffix_bytes);
+
+        // suffix lengths: run-length when all equal
+        if !suffix_lengths.buf.is_empty()
+            && suffix_lengths.buf()[1..]
+                .iter()
+                .all(|b| *b == suffix_lengths.buf()[0])
+        {
+            out.write_vint(((suffix_lengths.buf.len() as u32) << 1) | 1);
+            out.write_byte(suffix_lengths.buf()[0]);
+        } else {
+            // bit 0 of the marker carries the allEqual flag (Lucene103BlockTreeTermsWriter)
+            out.write_vint((u32::try_from(suffix_lengths.buf.len()).unwrap_or(u32::MAX)) << 1);
+            out.append_from(suffix_lengths);
+        }
+
+        out.write_vint(u32::try_from(stats.buf.len()).unwrap_or(u32::MAX));
+        out.append_from(stats);
+        out.write_vint(u32::try_from(meta.buf.len()).unwrap_or(u32::MAX));
+        out.append_from(meta);
+    }
     fn write_block(
         &mut self,
         prefix_len: usize,
@@ -1713,10 +1915,9 @@ impl LuceneFieldTermsWriter {
         floor_lead: i32,
         start: usize,
         end: usize,
-        has_terms: &mut bool,
-        has_sub_blocks: &mut bool,
+        flags: &mut BlockFlags,
     ) -> PendingBlock {
-        let start_fp = u64::try_from(self.terms_out.buf.len()).unwrap_or(u64::MAX);
+        let start_fp = u64::try_from(self.terms_out.buf().len()).unwrap_or(u64::MAX);
         let has_floor_lead = is_floor && floor_lead != -1;
         let mut prefix = self.last_term[..prefix_len.min(self.last_term.len())].to_vec();
         if has_floor_lead {
@@ -1728,21 +1929,29 @@ impl LuceneFieldTermsWriter {
         self.terms_out
             .write_vint((num_entries as u32) << 1 | u32::from(is_last));
 
-        let is_leaf_block = !*has_sub_blocks;
-        let mut suffix_lengths = Out::new();
-        let mut suffix_bytes = Out::new();
-        let mut stats = Out::new();
-        let mut meta = Out::new();
+        let mut suffix_lengths = LuceneOut::new();
+        let mut suffix_bytes = LuceneOut::new();
+        let mut stats = LuceneOut::new();
+        let mut meta = LuceneOut::new();
 
         let mut sub_tries: Vec<TrieBuilder> = Vec::new();
         let mut singleton_count = 0u32;
         let mut last_state: Option<TermMeta> = None;
+        // leaf blocks (terms only) store plain suffix lengths; non-leaf blocks borrow
+        // bit 0 of each length to mark sub-block entries
+        let is_leaf_block = !self.pending[start..end]
+            .iter()
+            .any(|e| matches!(e, PendingEntry::Block(_)));
 
         for i in start..end {
             match &self.pending[i] {
                 PendingEntry::Term(t) => {
                     let suffix = t.bytes.len() - prefix_len;
-                    suffix_lengths.write_vint((suffix as u32) << 1);
+                    if is_leaf_block {
+                        suffix_lengths.write_vint(suffix as u32);
+                    } else {
+                        suffix_lengths.write_vint((suffix as u32) << 1);
+                    }
                     suffix_bytes.write_bytes(&t.bytes[prefix_len..]);
                     // StatsWriter docs-only: df==1 singletons run-length encoded
                     if t.meta.doc_freq == 1 {
@@ -1756,7 +1965,7 @@ impl LuceneFieldTermsWriter {
                     }
                     encode_term_docs_only(&mut meta, last_state.as_ref(), &t.meta);
                     last_state = Some(t.meta.clone());
-                    *has_terms = true;
+                    flags.has_terms = true;
                 }
                 PendingEntry::Block(b) => {
                     let suffix = b.prefix.len() - prefix_len;
@@ -1766,7 +1975,7 @@ impl LuceneFieldTermsWriter {
                     if let Some(trie) = &b.trie {
                         sub_tries.push(trie.clone());
                     }
-                    *has_sub_blocks = true;
+                    flags.has_sub_blocks = true;
                 }
             }
         }
@@ -1774,41 +1983,21 @@ impl LuceneFieldTermsWriter {
             stats.write_vint(((singleton_count - 1) << 1) | 1);
         }
 
-        // suffix blob: always NO_COMPRESSION (a valid encoder choice)
-        self.terms_out.write_vlong(
-            (u64::try_from(suffix_bytes.buf.len()).unwrap_or(u64::MAX) << 3)
-                | u64::from(is_leaf_block) << 2,
+        Self::emit_block_sections(
+            &mut self.terms_out,
+            is_leaf_block,
+            &suffix_bytes,
+            &suffix_lengths,
+            &stats,
+            &meta,
         );
-        self.terms_out.write_bytes(&suffix_bytes.buf);
-
-        // suffix lengths: run-length when all equal
-        if !suffix_lengths.buf.is_empty()
-            && suffix_lengths.buf[1..]
-                .iter()
-                .all(|b| *b == suffix_lengths.buf[0])
-        {
-            self.terms_out
-                .write_vint(((suffix_lengths.buf.len() as u32) << 1) | 1);
-            self.terms_out.write_byte(suffix_lengths.buf[0]);
-        } else {
-            self.terms_out
-                .write_vint(u32::try_from(suffix_lengths.buf.len()).unwrap_or(u32::MAX));
-            self.terms_out.write_bytes(&suffix_lengths.buf);
-        }
-
-        self.terms_out
-            .write_vint(u32::try_from(stats.buf.len()).unwrap_or(u32::MAX));
-        self.terms_out.write_bytes(&stats.buf);
-        self.terms_out
-            .write_vint(u32::try_from(meta.buf.len()).unwrap_or(u32::MAX));
-        self.terms_out.write_bytes(&meta.buf);
 
         // build this block's trie entry (prefix -> Output(fp, hasTerms, floor))
         let mut trie = TrieBuilder::new(
             &prefix,
             TrieOutput {
                 fp: start_fp,
-                has_terms: *has_terms,
+                has_terms: flags.has_terms,
                 floor_data: Vec::new(),
             },
         );
@@ -1819,7 +2008,7 @@ impl LuceneFieldTermsWriter {
         PendingBlock {
             prefix,
             fp: start_fp,
-            has_terms: *has_terms,
+            has_terms: flags.has_terms,
             is_floor,
             floor_lead,
             trie: Some(trie),
@@ -1847,9 +2036,9 @@ mod terms_tests {
     fn terms_writer_roundtrip_structure() {
         let dir = tempfile::tempdir().unwrap();
         let id = [8u8; 16];
-        let mut terms_out = Out::new();
-        let mut index_out = Out::new();
-        let mut meta_out = Out::new();
+        let mut terms_out = LuceneOut::new();
+        let mut index_out = LuceneOut::new();
+        let mut meta_out = LuceneOut::new();
         index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, &id, "");
         index_header(&mut index_out, TERMS_INDEX_CODEC, TERMS_VERSION, &id, "");
         index_header(&mut meta_out, TERMS_META_CODEC, TERMS_VERSION, &id, "");
@@ -1866,26 +2055,18 @@ mod terms_tests {
             ));
         }
         let docs_seen = 12u32;
-        let mut writer = LuceneFieldTermsWriter::new(0, &id);
+        let mut writer = LuceneFieldTermsWriter::new(0, &id, "");
         let field_meta = writer.write_field(&terms, docs_seen, &mut index_out);
-        // close(): vint(fields=1) + field meta + footer(index) + BE long(.tip len)
-        //          + footer(terms) + BE long(.tim len) + footer(.tmd)
+        // close(): vint(fields=1) + field meta + footer(.tip) + BE .tip len
+        //          + footer(.tim) len ref + footer(.tmd)
         meta_out.write_vint(1);
         meta_out.write_bytes(&field_meta);
-        footer(&mut index_out);
-        be_long(
-            &mut meta_out,
-            i64::try_from(index_out.buf.len()).unwrap_or(i64::MAX),
-        );
-        be_long(
-            &mut meta_out,
-            i64::try_from(writer.tim_buf().len()).unwrap_or(i64::MAX),
-        );
-        footer(&mut meta_out);
+        finish_terms_close(&mut index_out, &mut meta_out, writer.tim_buf());
+        writer.finish_tim();
 
         std::fs::write(dir.path().join("_0.tim"), writer.tim_buf()).unwrap();
-        std::fs::write(dir.path().join("_0.tip"), &index_out.buf).unwrap();
-        std::fs::write(dir.path().join("_0.tmd"), &meta_out.buf).unwrap();
+        std::fs::write(dir.path().join("_0.tip"), index_out.buf()).unwrap();
+        std::fs::write(dir.path().join("_0.tmd"), meta_out.buf()).unwrap();
 
         let tim = std::fs::read(dir.path().join("_0.tim")).unwrap();
         let tip = std::fs::read(dir.path().join("_0.tip")).unwrap();
@@ -1915,7 +2096,11 @@ mod terms_tests {
         i.pos = 4;
         let name_len = usize::try_from(i.read_vint()).unwrap_or(0);
         i.pos += name_len;
-        assert_eq!(i.read_vint(), TERMS_VERSION);
+        assert_eq!(
+            u32::from_be_bytes(tim[i.pos..i.pos + 4].try_into().unwrap()),
+            TERMS_VERSION
+        ); // version: BE int32
+        i.pos += 4;
         // id (16 bytes) precedes the suffix in CodecUtil's index header
         let mut id_bytes = [0u8; 16];
         id_bytes.copy_from_slice(&tim[i.pos..i.pos + 16]);
@@ -1926,5 +2111,364 @@ mod terms_tests {
         // field section begins with block 1's code vint: 30 entries, last-in-field bit
         assert_eq!(i.read_vint(), (30u32 << 1) | 1);
         let _ = docs_seen;
+    }
+}
+
+/// `write_si` with a segment attributes map (the stored-format mode attribute is
+/// required by Lucene's `Lucene90StoredFieldsFormat.fieldsReader`).
+pub(crate) fn write_si_with_attributes(
+    dir: &Path,
+    name: &str,
+    id: &[u8; 16],
+    max_doc: u32,
+    files: &[String],
+    attributes: &[(String, String)],
+) -> Result<()> {
+    let mut out = LuceneOut::new();
+    index_header(&mut out, "Lucene90SegmentInfo", 0, id, "");
+    let (major, minor, bugfix) = LUCENE_VERSION;
+    out.write_int(major);
+    out.write_int(minor);
+    out.write_int(bugfix);
+    out.write_byte(1); // hasMinVersion
+    out.write_int(major);
+    out.write_int(minor);
+    out.write_int(bugfix);
+    out.write_int(max_doc);
+    out.write_byte(0); // not a compound file
+    out.write_byte(0); // hasBlocks: no
+    write_map_of_strings(&mut out, &[]); // diagnostics: empty
+    write_set_of_strings(&mut out, files);
+    write_map_of_strings(&mut out, attributes);
+    out.write_vint(0); // index sort: none
+    out.footer();
+    write_synced_lucene(&dir.join(format!("{name}.si")), out.buf())
+}
+
+/// The `.tmd` trailer: footer(.tip) + BE .tip length + footer(.tim) + BE .tim
+/// length + footer(.tmd) — the blocktree writer's close sequence.
+pub(crate) fn finish_terms_close(index_out: &mut LuceneOut, meta_out: &mut LuceneOut, tim: &[u8]) {
+    index_out.footer();
+    meta_out.write_long(u64::try_from(index_out.buf().len()).unwrap_or(u64::MAX));
+    meta_out.write_long(u64::try_from(tim.len()).unwrap_or(u64::MAX));
+    meta_out.footer();
+}
+
+/// The per-field postings group suffix the default codec derives for the first
+/// `Lucene104` fields group (`PerFieldPostingsFormat.getSuffix`). Every segment's
+/// fieldsConsumer starts its own group counter, so a single-format segment is
+/// always group 0.
+pub(crate) fn postings_suffix(group: u32) -> String {
+    format!("Lucene104_{group}")
+}
+
+/// Persists the terms-dictionary trio: `.tim` (block data), `.tip` (trie index),
+/// `.tmd` (field metadata). All three carry the per-field postings suffix.
+pub(crate) fn write_terms_files(
+    dir: &Path,
+    base: &str,
+    tim: &[u8],
+    index_out: &LuceneOut,
+    meta_out: &LuceneOut,
+) -> Result<()> {
+    write_synced_lucene(&dir.join(format!("{base}.tim")), tim)?;
+    write_synced_lucene(&dir.join(format!("{base}.tip")), index_out.buf())?;
+    write_synced_lucene(&dir.join(format!("{base}.tmd")), meta_out.buf())
+}
+
+/// The on-disk files a docs-only Lucene104 segment references (incl. `.si`).
+/// Postings/terms files carry the per-field suffix; stored/container files do not.
+pub(crate) fn lucene_segment_files(name: &str, postings_suffix: &str) -> Vec<String> {
+    let mut files: Vec<String> = [".si", ".fnm", ".fdt", ".fdx", ".fdm"]
+        .iter()
+        .map(|ext| format!("{name}{ext}"))
+        .collect();
+    for ext in [".doc", ".psm", ".tim", ".tmd", ".tip"] {
+        files.push(format!("{name}_{postings_suffix}{ext}"));
+    }
+    files
+}
+
+/// `Lucene90StoredFieldsFormat.mode = BEST_SPEED` parameters (checked against the
+/// sources): data codec `Lucene90StoredFieldsFastData` v1, LZ4, 81920-byte chunks,
+/// at most 10 docs per chunk, fields-index block shift 10.
+const STORED_DATA_CODEC: &str = "Lucene90StoredFieldsFastData";
+const STORED_INDEX_CODEC: &str = "Lucene90FieldsIndex";
+const STORED_META_VERSION: u32 = 1;
+const STORED_INDEX_VERSION: u32 = 0;
+const STORED_CHUNK_SIZE: u32 = 10 * 8 * 1024;
+const STORED_MAX_DOCS_PER_CHUNK: u32 = 10;
+const STORED_BLOCK_SHIFT: u32 = 10;
+
+/// `StoredFieldsInts.writeInts` — the only shape this tier writes is all-equal
+/// (empty docs), but the general body is implemented for #49's content tier.
+fn write_stored_ints(values: &[i32], out: &mut LuceneOut) {
+    let all_equal = values.iter().all(|v| *v == values[0]);
+    if all_equal {
+        out.write_byte(0);
+        out.write_vint(u32::try_from(values[0]).unwrap_or(u32::MAX));
+        return;
+    }
+    let mut max = 0u32;
+    for v in values {
+        max |= *v as u32;
+    }
+    // Full blocks interleave 8/16/32-bit lanes through BE longs (8/32/64 values
+    // per long); the tail emits plain BE shorts/ints. Only widths 8/16/32 exist.
+    let (width, lane_longs, lanes) = if max <= 0xFF {
+        (8usize, 16usize, 8usize)
+    } else if max <= 0xFFFF {
+        (16usize, 32usize, 4usize)
+    } else {
+        (32usize, 64usize, 2usize)
+    };
+    out.write_byte(width as u8);
+    let mut k = 0usize;
+    while values.len() - k >= 128 {
+        for i in 0..lane_longs {
+            // lane j sits at bit offset 64 - (j+1)*width inside the BE long
+            let mut l = 0u64;
+            for j in 0..lanes {
+                l |= (values[k + i + j * lane_longs] as u64) << (64 - (j + 1) * width);
+            }
+            out.write_long(l);
+        }
+        k += 128;
+    }
+    for v in &values[k..] {
+        match width {
+            8 => out.write_byte(*v as u8),
+            16 => out.write_short(*v as u16),
+            _ => out.write_int(*v as u32),
+        }
+    }
+}
+
+/// A `DirectMonotonicWriter` block set: monotonic values split into
+/// `1 << block_shift` blocks, metas into one stream, packed data into another.
+struct DirectMonotonic {
+    values: Vec<i64>,
+    block_shift: u32,
+}
+
+impl DirectMonotonic {
+    // the float casts reproduce Java's (long)(avgInc * (long) i) semantics exactly
+    #[allow(clippy::cast_precision_loss)]
+    fn write(&self, meta: &mut LuceneOut, data: &mut LuceneOut) {
+        if self.values.is_empty() {
+            return;
+        }
+        let block_size = 1usize << self.block_shift;
+        for chunk in self.values.chunks(block_size) {
+            let first = chunk[0];
+            let last = chunk[chunk.len() - 1];
+            let avg_inc = ((last - first) as f64 / usize::max(1, chunk.len() - 1) as f64) as f32;
+            let mut adjusted: Vec<i64> = Vec::with_capacity(chunk.len());
+            for (i, v) in chunk.iter().enumerate() {
+                let expected = (avg_inc * (i as f32)) as i64;
+                adjusted.push(v - expected);
+            }
+            let min = *adjusted.iter().min().unwrap_or(&0);
+            let mut max_delta = 0i64;
+            for a in &mut adjusted {
+                *a -= min;
+                max_delta |= *a;
+            }
+            meta.write_long(min as u64);
+            meta.write_int(avg_inc.to_bits());
+            meta.write_long(u64::try_from(data.buf().len()).unwrap_or(u64::MAX));
+            if max_delta == 0 {
+                meta.write_byte(0);
+            } else {
+                let bits = 64u32 - (max_delta as u64 | 1).leading_zeros();
+                pack_direct(&adjusted, bits, data);
+                meta.write_byte(bits as u8);
+            }
+        }
+    }
+}
+
+/// `DirectWriter` packing: values LSB-first, `ceil(n * bits / 8)` data bytes plus
+/// the reader's alignment padding (16/32/64-bit lanes).
+fn pack_direct(values: &[i64], bits: u32, out: &mut LuceneOut) {
+    if bits == 0 {
+        return;
+    }
+    let total_bits = values.len() * bits as usize;
+    let mut buf = vec![0u8; total_bits.div_ceil(8)];
+    for (i, v) in values.iter().enumerate() {
+        let mut uv = *v as u64;
+        let mut bitpos = i * bits as usize;
+        let mut left = bits;
+        while left > 0 {
+            let at = bitpos / 8;
+            let off = (bitpos % 8) as u32;
+            let take = left.min(8 - off);
+            let chunk = (uv & ((1u64 << take) - 1)) as u8;
+            buf[at] |= chunk << off;
+            uv >>= take;
+            bitpos += take as usize;
+            left -= take;
+        }
+    }
+    out.write_bytes(&buf);
+    let padding = if bits > 32 {
+        64 - bits
+    } else if bits > 16 {
+        32 - bits
+    } else if bits > 8 {
+        16 - bits
+    } else {
+        0
+    };
+    for _ in 0..padding {
+        out.write_byte(0);
+    }
+}
+
+/// Lucene90 stored fields for docs-only segments: empty `.fdt` chunks, the
+/// three-stream `.fdx` index (chunk doc bases + chunk start pointers as
+/// `DirectMonotonic` tables), and the `.fdm` meta stream that binds them.
+///
+/// Mirrors `Lucene90CompressingStoredFieldsWriter` + `FieldsIndexWriter`. The
+/// temp `doc_ids`/`file_pointers` streams Lucene copies through are kept in
+/// memory here (same values, no temp files).
+pub(crate) struct LuceneStoredFieldsWriter {
+    id: [u8; 16],
+    fdt: LuceneOut,
+    fdm: LuceneOut,
+    /// (start pointer in .fdt, docs) per flushed chunk, in flush order.
+    chunks: Vec<(u64, u32)>,
+    buffered_docs: u32,
+    doc_base: u32,
+    num_chunks: u64,
+    num_dirty_chunks: u64,
+    num_dirty_docs: u64,
+}
+
+impl LuceneStoredFieldsWriter {
+    pub(crate) fn new(name: &str, id: &[u8; 16]) -> Self {
+        let _ = name;
+        let mut fdt = LuceneOut::new();
+        index_header(&mut fdt, STORED_DATA_CODEC, STORED_META_VERSION, id, "");
+        let mut fdm = LuceneOut::new();
+        index_header(
+            &mut fdm,
+            &format!("{STORED_INDEX_CODEC}Meta"),
+            STORED_META_VERSION,
+            id,
+            "",
+        );
+        fdm.write_vint(STORED_CHUNK_SIZE);
+        Self {
+            id: *id,
+            fdt,
+            fdm,
+            chunks: Vec::new(),
+            buffered_docs: 0,
+            doc_base: 0,
+            num_chunks: 0,
+            num_dirty_chunks: 0,
+            num_dirty_docs: 0,
+        }
+    }
+
+    /// `startDocument` + `writeField`-less `finishDocument` for an empty doc.
+    pub(crate) fn start_empty_document(&mut self) {
+        self.buffered_docs += 1;
+        if self.buffered_docs >= STORED_MAX_DOCS_PER_CHUNK {
+            self.flush(false);
+        }
+    }
+
+    /// `flush(force)`: chunk header + zero stored fields + zero lengths + LZ4 of
+    /// nothing (the empty corpus never trips the sliced path).
+    fn flush(&mut self, force: bool) {
+        self.num_chunks += 1;
+        if force {
+            self.num_dirty_chunks += 1;
+            self.num_dirty_docs += u64::from(self.buffered_docs);
+        }
+        self.chunks.push((
+            u64::try_from(self.fdt.buf().len()).unwrap_or(u64::MAX),
+            self.buffered_docs,
+        ));
+        let dirty_bit = u32::from(force) << 1;
+        self.fdt.write_vint(self.doc_base);
+        self.fdt.write_vint(self.buffered_docs << 2 | dirty_bit);
+        let zeros = vec![0i32; usize::try_from(self.buffered_docs).unwrap_or(0)];
+        write_stored_ints(&zeros, &mut self.fdt);
+        write_stored_ints(&zeros, &mut self.fdt);
+        let compressed = crate::codec::lz4::compress(&[]);
+        self.fdt.write_bytes(&compressed);
+        self.doc_base += self.buffered_docs;
+        self.buffered_docs = 0;
+    }
+
+    /// `finish` + both closes: builds `.fdx`, finishes `.fdm`, footers, writes all
+    /// three files.
+    pub(crate) fn close(mut self, dir: &Path, name: &str) -> Result<()> {
+        if self.buffered_docs > 0 {
+            self.flush(true);
+        }
+        let num_docs = self.doc_base;
+        let max_pointer = u64::try_from(self.fdt.buf().len()).unwrap_or(u64::MAX);
+
+        // FieldsIndexWriter.finish: .fdx header, then the two monotonic tables.
+        let mut fdx = LuceneOut::new();
+        index_header(
+            &mut fdx,
+            &format!("{STORED_INDEX_CODEC}Idx"),
+            STORED_INDEX_VERSION,
+            &self.id,
+            "",
+        );
+        self.fdm.write_int(num_docs);
+        self.fdm.write_int(STORED_BLOCK_SHIFT);
+        self.fdm
+            .write_int(u32::try_from(self.chunks.len() + 1).unwrap_or(u32::MAX));
+        self.fdm
+            .write_long(u64::try_from(fdx.buf().len()).unwrap_or(u64::MAX));
+        let mut docs_values = Vec::with_capacity(self.chunks.len() + 1);
+        let mut doc = 0i64;
+        docs_values.push(doc);
+        for (_, chunk_docs) in &self.chunks {
+            doc += i64::from(*chunk_docs);
+            docs_values.push(doc);
+        }
+        DirectMonotonic {
+            values: docs_values,
+            block_shift: STORED_BLOCK_SHIFT,
+        }
+        .write(&mut self.fdm, &mut fdx);
+        self.fdm
+            .write_long(u64::try_from(fdx.buf().len()).unwrap_or(u64::MAX));
+        let mut fp_values: Vec<i64> = self
+            .chunks
+            .iter()
+            .map(|(fp, _)| i64::try_from(*fp).unwrap_or(i64::MAX))
+            .collect();
+        fp_values.push(i64::try_from(max_pointer).unwrap_or(i64::MAX));
+        DirectMonotonic {
+            values: fp_values,
+            block_shift: STORED_BLOCK_SHIFT,
+        }
+        .write(&mut self.fdm, &mut fdx);
+        self.fdm
+            .write_long(u64::try_from(fdx.buf().len()).unwrap_or(u64::MAX));
+        self.fdm.write_long(max_pointer);
+        fdx.footer();
+
+        // back in Lucene90CompressingStoredFieldsWriter.finish
+        self.fdm.write_vlong(self.num_chunks);
+        self.fdm.write_vlong(self.num_dirty_chunks);
+        self.fdm.write_vlong(self.num_dirty_docs);
+        self.fdm.footer();
+        self.fdt.footer();
+
+        write_synced_lucene(&dir.join(format!("{name}.fdx")), fdx.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.fdm")), self.fdm.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.fdt")), self.fdt.buf())?;
+        Ok(())
     }
 }

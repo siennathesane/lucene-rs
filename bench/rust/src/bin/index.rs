@@ -50,9 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_index_options(options)
         .with_omit_norms(omit_norms)
         .stored(stored_body);
+    let lucene_mode = args.iter().any(|a| a == "--lucene-format");
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
+    let config = if lucene_mode {
+        config.write_format(lucene_rs::index::lucene_writer::WriteFormat::Lucene104)
+    } else {
+        config
+    };
     let config = if sort_key {
         config
             .index_sort(vec![lucene_rs::SortField::new(
@@ -104,7 +110,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         docs = docs.saturating_add(1);
     }
     let added = t.elapsed().as_secs_f64();
-    w.force_merge(1)?;
+    if !lucene_mode {
+        w.force_merge(1)?;
+    }
     w.close()?;
     println!(
         "{{\"engine\":\"rust\",\"docs\":{docs},\"positions\":{positions},\"index_secs\":{added:.2},\"total_secs\":{:.2}}}",
