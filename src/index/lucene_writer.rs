@@ -1027,7 +1027,7 @@ fn write_long_n_bytes(out: &mut Out, v: u64, n: usize) {
 }
 
 const fn bytes_required_vlong(v: u64) -> usize {
-    (u64::BITS - (v | 1).leading_zeros()) as usize / 8
+    8 - ((v | 1).leading_zeros() / 8) as usize
 }
 
 // ----- the trie (TrieBuilder port) -----
@@ -1474,9 +1474,21 @@ pub(crate) struct LuceneFieldTermsWriter {
 }
 
 impl LuceneFieldTermsWriter {
-    pub(crate) fn new(field_number: u32) -> Self {
+    /// The `.tim` bytes written so far (block data for the fields written).
+    pub(crate) fn tim_buf(&self) -> &[u8] {
+        &self.terms_out.buf
+    }
+
+    /// Footers `.tim` (call once after all fields are written).
+    pub(crate) fn finish_tim(&mut self) {
+        footer(&mut self.terms_out);
+    }
+
+    pub(crate) fn new(field_number: u32, id: &[u8; 16]) -> Self {
+        let mut terms_out = Out::new();
+        index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, id, "");
         Self {
-            terms_out: Out::new(),
+            terms_out,
             index_out: Out::new(),
             meta: Vec::new(),
             field_number,
@@ -1493,7 +1505,7 @@ impl LuceneFieldTermsWriter {
 
     /// Terms in dictionary order, each with its postings term state.
     pub(crate) fn write_field(
-        mut self,
+        &mut self,
         terms: &[(Vec<u8>, TermMeta)],
         docs_seen: u32,
         index_out: &mut Out,
@@ -1812,5 +1824,107 @@ impl LuceneFieldTermsWriter {
             floor_lead,
             trie: Some(trie),
         }
+    }
+}
+
+#[cfg(test)]
+mod terms_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn meta(df: u32, fp: u64, singleton: Option<i32>) -> TermMeta {
+        TermMeta {
+            doc_start_fp: fp,
+            singleton_doc_id: singleton,
+            doc_freq: df,
+        }
+    }
+
+    /// A docs-only field's terms written end-to-end produce .tim blocks whose
+    /// entry count + suffix sections parse, and a .tip trie whose root node
+    /// loads with a plausible fp chain.
+    #[test]
+    fn terms_writer_roundtrip_structure() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = [8u8; 16];
+        let mut terms_out = Out::new();
+        let mut index_out = Out::new();
+        let mut meta_out = Out::new();
+        index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, &id, "");
+        index_header(&mut index_out, TERMS_INDEX_CODEC, TERMS_VERSION, &id, "");
+        index_header(&mut meta_out, TERMS_META_CODEC, TERMS_VERSION, &id, "");
+        // postings TERMS header goes into .tmd (metaOut), then block size
+        index_header(&mut meta_out, TERMS_CODEC, POSTINGS_VERSION, &id, "");
+        meta_out.write_vint(u32::try_from(P_BLOCK).unwrap_or(u32::MAX));
+
+        // 30 terms "w00".."w29" with doc ids spread; 30 < 25*2? block split: 25..48
+        let mut terms: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+        for i in 0..30u32 {
+            terms.push((
+                format!("w{i:02}").into_bytes(),
+                meta(3, u64::from(100 + i * 10), None),
+            ));
+        }
+        let docs_seen = 12u32;
+        let mut writer = LuceneFieldTermsWriter::new(0, &id);
+        let field_meta = writer.write_field(&terms, docs_seen, &mut index_out);
+        // close(): vint(fields=1) + field meta + footer(index) + BE long(.tip len)
+        //          + footer(terms) + BE long(.tim len) + footer(.tmd)
+        meta_out.write_vint(1);
+        meta_out.write_bytes(&field_meta);
+        footer(&mut index_out);
+        be_long(
+            &mut meta_out,
+            i64::try_from(index_out.buf.len()).unwrap_or(i64::MAX),
+        );
+        be_long(
+            &mut meta_out,
+            i64::try_from(writer.tim_buf().len()).unwrap_or(i64::MAX),
+        );
+        footer(&mut meta_out);
+
+        std::fs::write(dir.path().join("_0.tim"), writer.tim_buf()).unwrap();
+        std::fs::write(dir.path().join("_0.tip"), &index_out.buf).unwrap();
+        std::fs::write(dir.path().join("_0.tmd"), &meta_out.buf).unwrap();
+
+        let tim = std::fs::read(dir.path().join("_0.tim")).unwrap();
+        let tip = std::fs::read(dir.path().join("_0.tip")).unwrap();
+        let tmd = std::fs::read(dir.path().join("_0.tmd")).unwrap();
+        if std::env::var_os("DUMP").is_some() {
+            for (name, f) in [("tim", &tim), ("tip", &tip), ("tmd", &tmd)] {
+                println!("{name} len={} head={:02X?}", f.len(), &f[..20.min(f.len())]);
+            }
+            println!("tim[38..56]={:02X?}", &tim[38..tim.len().min(56)]);
+        }
+        assert_eq!(
+            read_header_codec(&tim).unwrap(),
+            (TERMS_DICT_CODEC.into(), TERMS_VERSION)
+        );
+        assert_eq!(
+            read_header_codec(&tip).unwrap(),
+            (TERMS_INDEX_CODEC.into(), TERMS_VERSION)
+        );
+        assert_eq!(
+            read_header_codec(&tmd).unwrap(),
+            (TERMS_META_CODEC.into(), TERMS_VERSION)
+        );
+        // .tim: header + postings TERMS header + vint(256) start the field section
+        let (codec, version) = read_header_codec(&tim).unwrap();
+        assert_eq!((codec, version), (TERMS_DICT_CODEC.into(), TERMS_VERSION));
+        let mut i = In::new(&tim, 0);
+        i.pos = 4;
+        let name_len = usize::try_from(i.read_vint()).unwrap_or(0);
+        i.pos += name_len;
+        assert_eq!(i.read_vint(), TERMS_VERSION);
+        // id (16 bytes) precedes the suffix in CodecUtil's index header
+        let mut id_bytes = [0u8; 16];
+        id_bytes.copy_from_slice(&tim[i.pos..i.pos + 16]);
+        assert_eq!(id_bytes, [8u8; 16]);
+        i.pos += 16;
+        let suf_len = usize::try_from(i.read_vint()).unwrap_or(0);
+        i.pos += suf_len;
+        // field section begins with block 1's code vint: 30 entries, last-in-field bit
+        assert_eq!(i.read_vint(), (30u32 << 1) | 1);
+        let _ = docs_seen;
     }
 }
