@@ -178,14 +178,20 @@ type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)
 /// Builds the terms-dictionary trio for one field: `.tip`/`.tmd` headers, the
 /// postings TERMS header + block size in `.tmd`, the field's blocks, and the
 /// blocktree close sequence; then persists all three files.
+/// Everything `write_lucene_terms` needs about one field's terms.
+struct FieldTermsInput<'a> {
+    field_number: u32,
+    rows: &'a [(Vec<u8>, crate::index::lucene_writer::TermMeta)],
+    docs_seen: u32,
+    has_freqs: bool,
+}
+
 fn write_lucene_terms(
     dir: &Path,
     postings_base: &str,
     suffix: &str,
     id: &[u8; 16],
-    field_number: u32,
-    rows: &[(Vec<u8>, crate::index::lucene_writer::TermMeta)],
-    docs_seen: u32,
+    field: &FieldTermsInput<'_>,
 ) -> Result<()> {
     let mut index_out = crate::index::lucene_writer::LuceneOut::new();
     let mut meta_out = crate::index::lucene_writer::LuceneOut::new();
@@ -213,9 +219,13 @@ fn write_lucene_terms(
     );
     meta_out.write_vint(crate::index::lucene_writer::P_BLOCK as u32);
 
-    let mut field_writer =
-        crate::index::lucene_writer::LuceneFieldTermsWriter::new(field_number, id, suffix);
-    let field_meta = field_writer.write_field(rows, docs_seen, &mut index_out);
+    let mut field_writer = crate::index::lucene_writer::LuceneFieldTermsWriter::new(
+        field.field_number,
+        id,
+        suffix,
+        field.has_freqs,
+    );
+    let field_meta = field_writer.write_field(field.rows, field.docs_seen, &mut index_out);
     field_writer.finish_tim();
     meta_out.write_vint(1); // field count
     meta_out.write_bytes(&field_meta);
@@ -615,15 +625,16 @@ impl DocumentsBuffer {
         id: &[u8; 16],
     ) -> Result<[u8; 16]> {
         for info in infos.iter() {
-            let supported = info.index_options == crate::document::IndexOptions::Docs
+            let supported = (info.index_options == crate::document::IndexOptions::Docs
+                || info.index_options == crate::document::IndexOptions::DocsAndFreqs)
                 && info.doc_values.is_none()
                 && info.point_kind.is_none()
                 && info.vector.is_none()
                 && !info.has_norms;
             if !supported {
                 return Err(Error::IllegalArgument(format!(
-                    "Lucene104 write format currently supports docs-only, norms-free \
-                         fields only: {}",
+                    "Lucene104 write format currently supports docs/docs+freqs, \
+                     norms-free fields only: {}",
                     info.name
                 )));
             }
@@ -640,6 +651,7 @@ impl DocumentsBuffer {
         let mut field_terms: FieldTerms = Vec::new();
         for (field_number, field_buffer) in self.fields.iter().enumerate() {
             let Some(fb) = field_buffer else { continue };
+            postings.set_field(fb.has_freqs);
             let mut order: Vec<(Box<[u8]>, u32)> =
                 fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
             order.sort_by(|a, b| a.0.cmp(&b.0));
@@ -649,19 +661,24 @@ impl DocumentsBuffer {
                 // native doc-delta chain: first delta = doc id + 1 (last = -1)
                 let mut input = crate::codec::store::In::new(&tb.buf, 0);
                 let mut docs: Vec<u32> = Vec::new();
+                let mut freqs: Vec<u32> = Vec::new();
                 let mut doc: i64 = -1;
                 while input.pos < tb.buf.len() {
                     doc += i64::from(input.read_vint());
                     docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
+                    freqs.push(if fb.has_freqs { input.read_vint() } else { 1 });
                 }
                 postings.start_term();
-                for d in &docs {
-                    postings.write_doc(*d);
+                for (d, f) in docs.iter().zip(&freqs) {
+                    postings.write_doc(*d, *f);
                 }
-                rows.push((
-                    term.to_vec(),
-                    postings.finish_term(u32::try_from(docs.len()).unwrap_or(0)),
-                ));
+                let df = u32::try_from(docs.len()).unwrap_or(0);
+                let mut meta = postings.finish_term(df);
+                meta.total_term_freq = u64::from(df);
+                if fb.has_freqs {
+                    meta.total_term_freq = freqs.iter().map(|f| u64::from(*f)).sum();
+                }
+                rows.push((term.to_vec(), meta));
             }
             field_terms.push((u32::try_from(field_number).unwrap_or(u32::MAX), rows));
         }
@@ -673,14 +690,20 @@ impl DocumentsBuffer {
                 "Lucene104 write format needs at least one indexed field".into(),
             ));
         };
+        let has_freqs = infos
+            .iter()
+            .any(|f| f.number == *field_number && f.index_options.has_freqs());
         write_lucene_terms(
             dir,
             &postings_base,
             &suffix,
             id,
-            *field_number,
-            rows,
-            self.max_doc,
+            &FieldTermsInput {
+                field_number: *field_number,
+                rows,
+                docs_seen: self.max_doc,
+                has_freqs,
+            },
         )?;
 
         // stored fields: empty-doc chunks (docs-only corpus)
