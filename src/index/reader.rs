@@ -41,7 +41,21 @@ impl DirectoryReader {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let infos = SegmentInfos::read_latest(&dir)?;
-        Self::from_infos(dir, &infos, &[])
+        Self::from_infos_inner(dir, &infos, &[], false)
+    }
+
+    /// Opens the index with soft-deleted documents visible again (Lucene's
+    /// `SoftDeletesDirectoryReaderWrapper`): deleted-until-then documents match
+    /// [`Query::SoftDeleted`](lucene_rs::search::query::Query) and their stored fields
+    /// stay readable. Write-side deletes require
+    /// [`IndexWriterConfig::soft_deletes`](lucene_rs::index::IndexWriterConfig).
+    ///
+    /// # Errors
+    /// As for [`DirectoryReader::open`].
+    pub fn open_include_soft(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let infos = SegmentInfos::read_latest(&dir)?;
+        Self::from_infos_inner(dir, &infos, &[], true)
     }
 
     pub(crate) fn from_infos(
@@ -49,18 +63,30 @@ impl DirectoryReader {
         infos: &SegmentInfos,
         reuse: &[Arc<SegmentReader>],
     ) -> Result<Self> {
+        Self::from_infos_inner(dir, infos, reuse, false)
+    }
+
+    fn from_infos_inner(
+        dir: PathBuf,
+        infos: &SegmentInfos,
+        reuse: &[Arc<SegmentReader>],
+        include_soft: bool,
+    ) -> Result<Self> {
         let mut segments = Vec::with_capacity(infos.segments.len());
         let mut doc_bases = Vec::with_capacity(infos.segments.len());
         let mut base = 0u32;
         let too_big =
             || Error::IllegalArgument(format!("index has more than {} documents", i32::MAX));
         for s in &infos.segments {
-            let r = match reuse
-                .iter()
-                .find(|r| r.name() == s.name && r.del_gen == s.del_gen)
-            {
+            let r = match reuse.iter().find(|r| {
+                r.name() == s.name && r.del_gen == s.del_gen && r.soft_del_gen == s.soft_del_gen
+            }) {
                 Some(r) => r.clone(),
-                None => Arc::new(SegmentReader::open(&dir, &s.name, s.del_gen)?),
+                None => Arc::new(if include_soft {
+                    SegmentReader::open_include_soft(&dir, &s.name, s.del_gen, s.soft_del_gen)?
+                } else {
+                    SegmentReader::open(&dir, &s.name, s.del_gen, s.soft_del_gen)?
+                }),
             };
             doc_bases.push(base);
             base = base

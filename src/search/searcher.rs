@@ -90,6 +90,10 @@ pub(super) enum Weight {
     MatchAll {
         score: f32,
     },
+    /// Soft-deleted documents still present in the segment.
+    SoftDeleted {
+        score: f32,
+    },
     ConstantScore {
         inner: Box<Self>,
         score: f32,
@@ -254,6 +258,7 @@ impl IndexSearcher {
                 score: boost,
             },
             Query::MatchAll => Weight::MatchAll { score: boost },
+            Query::SoftDeleted => Weight::SoftDeleted { score: boost },
             Query::MatchNone => Weight::MatchNone,
         }
     }
@@ -377,6 +382,21 @@ impl IndexSearcher {
             } = &weight
             {
                 total = total.saturating_add(seg.multi_term_doc_freq_sum(field, automaton));
+                continue;
+            }
+            if let Weight::SoftDeleted { .. } = &weight {
+                // soft-deleted docs that are still hard-live (all of them on a
+                // recovery reader; none on a normal reader)
+                let Some(soft) = seg.soft_docs() else {
+                    continue;
+                };
+                let live = seg.live_docs();
+                let n = soft
+                    .iter_marked()
+                    .into_iter()
+                    .filter(|&d| is_live(live, i32::try_from(d).unwrap_or(NO_MORE_DOCS)))
+                    .count();
+                total = total.saturating_add(u64::try_from(n).unwrap_or(0));
                 continue;
             }
             // Pure-conjunction fast path (every clause MUST or FILTER, no scoring): lead
@@ -554,7 +574,8 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
             if d == NO_MORE_DOCS {
                 break;
             }
-            if is_live(live, d) {
+            let keep = is_live(live, d);
+            if keep {
                 c.collect(d, s.score());
             }
         }
@@ -591,6 +612,19 @@ fn create_column_weight(q: &Query, boost: f32) -> Weight {
         },
         _ => Weight::MatchNone,
     }
+}
+
+/// The soft-deleted, still-hard-live documents of the segment, as a constant scorer.
+fn soft_deleted_scorer(seg: &SegmentReader, score: f32) -> Option<BoxScorer<'_>> {
+    let soft = seg.soft_docs()?;
+    let live = seg.live_docs();
+    let docs: Vec<u32> = soft
+        .iter_marked()
+        .into_iter()
+        .filter(|&d| is_live(live, i32::try_from(d).unwrap_or(NO_MORE_DOCS)))
+        .collect();
+    (!docs.is_empty())
+        .then(|| -> BoxScorer { Box::new(crate::search::scorer::RangeScorer::new(docs, score)) })
 }
 
 pub(super) fn is_live(live: Option<&LiveDocs>, doc: i32) -> bool {
@@ -731,6 +765,7 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             .and_then(|sim| term_scorer(seg, term, sim, false))
             .map(|s| -> BoxScorer { Box::new(s) }),
         Weight::MatchAll { score } => Some(Box::new(MatchAllScorer::new(seg.max_doc(), *score))),
+        Weight::SoftDeleted { score } => soft_deleted_scorer(seg, *score),
         Weight::ConstantScore { inner, score } => {
             scorer(inner, seg)?.map(|s| -> BoxScorer { Box::new(ConstantScorer::new(s, *score)) })
         }

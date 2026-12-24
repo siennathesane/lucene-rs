@@ -129,7 +129,7 @@ fn index(a: &Args) -> Res<()> {
     } else {
         OpenMode::CreateOrAppend
     };
-    let mut w = IndexWriter::open(dir, IndexWriterConfig::default().open_mode(mode))?;
+    let w = IndexWriter::open(dir, IndexWriterConfig::default().open_mode(mode))?;
     let t = Instant::now();
     let mut n = 0u64;
     for file in a.positional.iter().skip(2) {
@@ -194,15 +194,15 @@ fn search(a: &Args) -> Res<()> {
 }
 
 fn delete(a: &Args) -> Res<()> {
-    let mut w = IndexWriter::open(a.get(1)?, IndexWriterConfig::default())?;
-    w.delete_documents(Term::new(a.get(2)?, a.get(3)?));
+    let w = IndexWriter::open(a.get(1)?, IndexWriterConfig::default())?;
+    w.delete_documents(&Term::new(a.get(2)?, a.get(3)?));
     w.close()?;
     Ok(())
 }
 
 fn merge(a: &Args) -> Res<()> {
     let max: usize = a.opt("--max-segments").map_or(Ok(1), str::parse)?;
-    let mut w = IndexWriter::open(a.get(1)?, IndexWriterConfig::default())?;
+    let w = IndexWriter::open(a.get(1)?, IndexWriterConfig::default())?;
     w.force_merge(max)?;
     w.close()?;
     Ok(())

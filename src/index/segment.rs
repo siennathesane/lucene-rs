@@ -260,6 +260,11 @@ pub struct SegmentReader {
     numeric: HashMap<u32, NumericIndex>,
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
+    pub(crate) soft_del_gen: u64,
+    /// Raw soft-delete marks (set = soft-deleted); `None` when the segment has none.
+    soft: Option<crate::index::live_docs::SoftDeletes>,
+    /// Recovery mode: `live_docs` ignores soft marks when set.
+    include_soft: bool,
     doc: Mmap,
     pos: Mmap,
     tim: Mmap,
@@ -272,6 +277,10 @@ pub struct SegmentReader {
 
 pub(crate) fn live_docs_file(name: &str, del_gen: u64) -> String {
     format!("{name}_{del_gen}.liv")
+}
+
+pub(crate) fn soft_deletes_file(name: &str, soft_del_gen: u64) -> String {
+    format!("{name}_soft{soft_del_gen}.sdel")
 }
 
 impl SegmentReader {
@@ -287,7 +296,37 @@ impl SegmentReader {
         check_header(data, codec, last, file).map(|_| last)
     }
 
-    pub(crate) fn open(dir: &Path, name: &str, del_gen: u64) -> Result<Self> {
+    pub(crate) fn open(dir: &Path, name: &str, del_gen: u64, soft_del_gen: u64) -> Result<Self> {
+        Self::open_impl(dir, name, del_gen, soft_del_gen, false)
+    }
+
+    /// Opens the segment with soft-deleted documents visible again (recovery mode).
+    pub(crate) fn open_include_soft(
+        dir: &Path,
+        name: &str,
+        del_gen: u64,
+        soft_del_gen: u64,
+    ) -> Result<Self> {
+        Self::open_impl(dir, name, del_gen, soft_del_gen, true)
+    }
+
+    fn open_impl(
+        dir: &Path,
+        name: &str,
+        del_gen: u64,
+        soft_del_gen: u64,
+        include_soft: bool,
+    ) -> Result<Self> {
+        Self::open_impl_inner(dir, name, del_gen, soft_del_gen, include_soft)
+    }
+
+    fn open_impl_inner(
+        dir: &Path,
+        name: &str,
+        del_gen: u64,
+        soft_del_gen: u64,
+        include_soft: bool,
+    ) -> Result<Self> {
         let si_file = format!("{name}.si");
         let info = SegmentInfo::decode(&fs::read(dir.join(&si_file))?, &si_file)?;
         let doc = map(dir, &format!("{name}.doc"))?;
@@ -360,16 +399,8 @@ impl SegmentReader {
                 return Err(corrupt(format!("{name}.nrm: truncated")));
             }
         }
-        let live_docs = if del_gen > 0 {
-            let file = live_docs_file(name, del_gen);
-            Some(LiveDocs::decode(
-                &fs::read(dir.join(&file))?,
-                info.max_doc,
-                &file,
-            )?)
-        } else {
-            None
-        };
+        let (live_docs, soft) =
+            Self::load_delete_state(dir, name, info.max_doc, del_gen, soft_del_gen, include_soft)?;
         Ok(Self {
             dvm,
             dv,
@@ -380,6 +411,9 @@ impl SegmentReader {
             numeric,
             info,
             del_gen,
+            soft_del_gen,
+            soft,
+            include_soft,
             doc,
             pos,
             tim,
@@ -395,6 +429,53 @@ impl SegmentReader {
     pub fn name(&self) -> &str {
         &self.info.name
     }
+    /// Hard live docs, soft-delete marks, and the effective live docs the reader sees:
+    /// hard-deleted docs are always gone; soft-deleted docs are gone too unless the
+    /// reader runs in recovery mode (`include_soft`).
+    #[allow(clippy::type_complexity)]
+    fn load_delete_state(
+        dir: &Path,
+        name: &str,
+        max_doc: u32,
+        del_gen: u64,
+        soft_del_gen: u64,
+        include_soft: bool,
+    ) -> Result<(
+        Option<LiveDocs>,
+        Option<crate::index::live_docs::SoftDeletes>,
+    )> {
+        let live_docs = if del_gen > 0 {
+            let file = live_docs_file(name, del_gen);
+            Some(LiveDocs::decode(
+                &fs::read(dir.join(&file))?,
+                max_doc,
+                &file,
+            )?)
+        } else {
+            None
+        };
+        let soft = if soft_del_gen > 0 {
+            let file = soft_deletes_file(name, soft_del_gen);
+            Some(crate::index::live_docs::SoftDeletes::decode(
+                &fs::read(dir.join(&file))?,
+                max_doc,
+                &file,
+            )?)
+        } else {
+            None
+        };
+        let live_docs = match (&live_docs, &soft) {
+            (hard, Some(soft)) if !include_soft => {
+                let mut eff = hard.clone().unwrap_or_else(|| LiveDocs::all_live(max_doc));
+                for d in soft.iter_marked() {
+                    eff.delete(d);
+                }
+                Some(eff)
+            }
+            (hard, _) => hard.clone(),
+        };
+        Ok((live_docs, soft))
+    }
     #[must_use]
     pub const fn max_doc(&self) -> u32 {
         self.info.max_doc
@@ -405,8 +486,27 @@ impl SegmentReader {
             .map_or(self.info.max_doc, LiveDocs::num_live)
     }
     #[must_use]
+    pub const fn del_gen(&self) -> u64 {
+        self.del_gen
+    }
+    #[must_use]
+    pub const fn soft_del_gen(&self) -> u64 {
+        self.soft_del_gen
+    }
+    #[must_use]
     pub const fn live_docs(&self) -> Option<&LiveDocs> {
         self.live_docs.as_ref()
+    }
+    /// Raw soft-delete marks; `None` when the segment has none. Marked docs are already
+    /// excluded from [`Self::live_docs`] unless the reader runs in recovery mode.
+    #[must_use]
+    pub const fn soft_docs(&self) -> Option<&crate::index::live_docs::SoftDeletes> {
+        self.soft.as_ref()
+    }
+    /// Whether soft-deleted documents are visible to this reader (recovery mode).
+    #[must_use]
+    pub const fn include_soft(&self) -> bool {
+        self.include_soft
     }
     #[must_use]
     pub const fn field_infos(&self) -> &FieldInfos {

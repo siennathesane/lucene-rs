@@ -238,7 +238,14 @@ public class FormatReader {
     }
     if (latest == null) throw new IOException("no segments_N");
     byte[] segBytes = Files.readAllBytes(Paths.get(idx, latest));
-    checkHeader(segBytes, "LuceneRsSegments", 1, latest);
+    boolean v2;
+    try {
+      checkHeader(segBytes, "LuceneRsSegments", 2, latest);
+      v2 = true; // v2 adds per-segment soft-delete fields
+    } catch (IOException v1) {
+      checkHeader(segBytes, "LuceneRsSegments", 1, latest);
+      v2 = false;
+    }
     Cursor seg = new Cursor(segBytes, 0);
     // skip magic + string + version
     seg.pos = 4;
@@ -256,6 +263,10 @@ public class FormatReader {
       maxDocs.add(seg.vint());
       seg.vlong(); // del_gen
       seg.vint(); // del_count
+      if (v2) {
+        seg.vlong(); // soft_del_gen
+        seg.vint(); // soft_del_count
+      }
     }
     System.out.printf(
         "segments: gen=%d counter=%d nextDelGen=%d count=%d first=%s maxDoc=%d%n",

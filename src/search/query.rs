@@ -73,11 +73,20 @@ pub enum Query {
     /// Matches like the inner query; every match scores 1 (times any boost).
     ConstantScore(Box<Self>),
     MatchAll,
+    /// Soft-deleted documents (see `IndexWriterConfig::soft_deletes`): matches only on a
+    /// reader opened with soft deletes visible.
+    SoftDeleted,
     MatchNone,
 }
 
 impl PartialEq for Query {
     fn eq(&self, other: &Self) -> bool {
+        self.eq_impl(other)
+    }
+}
+
+impl Query {
+    fn ranges_eq(&self, other: &Self) -> Option<bool> {
         match (self, other) {
             (
                 Self::F64Range {
@@ -90,11 +99,11 @@ impl PartialEq for Query {
                     lower: bl,
                     upper: bu,
                 },
-            ) => {
+            ) => Some(
                 a == b
                     && al.map(f64::to_bits) == bl.map(f64::to_bits)
-                    && au.map(f64::to_bits) == bu.map(f64::to_bits)
-            }
+                    && au.map(f64::to_bits) == bu.map(f64::to_bits),
+            ),
             (
                 Self::I64Range {
                     field: a,
@@ -106,7 +115,16 @@ impl PartialEq for Query {
                     lower: bl,
                     upper: bu,
                 },
-            ) => a == b && al == bl && au == bu,
+            ) => Some(a == b && al == bl && au == bu),
+            _ => None,
+        }
+    }
+
+    fn eq_impl(&self, other: &Self) -> bool {
+        if let Some(v) = self.ranges_eq(other) {
+            return v;
+        }
+        match (self, other) {
             (Self::FieldExists { field: a }, Self::FieldExists { field: b }) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
             (
@@ -175,7 +193,9 @@ impl PartialEq for Query {
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
             (Self::Boost(a, ab), Self::Boost(b, bb)) => a == b && ab.to_bits() == bb.to_bits(),
             (Self::ConstantScore(a), Self::ConstantScore(b)) => a == b,
-            (Self::MatchAll, Self::MatchAll) | (Self::MatchNone, Self::MatchNone) => true,
+            (Self::MatchAll, Self::MatchAll)
+            | (Self::MatchNone, Self::MatchNone)
+            | (Self::SoftDeleted, Self::SoftDeleted) => true,
             _ => false,
         }
     }

@@ -7,6 +7,7 @@ use crate::document::IndexOptions;
 use crate::error::{Error, Result};
 use crate::index::doc_values::Columns;
 use crate::index::field_infos::{FieldInfo, FieldInfos};
+use crate::index::live_docs::SoftDeletes;
 use crate::index::segment::{SegmentInfo, SegmentReader};
 use crate::index::segment_writer::SegmentWriter;
 use crate::index::stored::StoredFieldsWriter;
@@ -108,25 +109,44 @@ impl TermCursor<'_> {
     }
 }
 
-/// For each segment, old doc ID -> new doc ID (`None` if deleted); plus the merged doc count.
-fn doc_maps(readers: &[&SegmentReader]) -> Result<(Vec<Vec<Option<u32>>>, u32)> {
+/// For each segment, old doc ID -> new doc ID (`None` if deleted); plus the merged doc
+/// count and, with `retain_soft`, the carried soft-delete marks of the merged segment.
+/// Old doc ID -> new doc ID per segment (`None` if dropped), the merged doc count,
+/// and the carried soft-delete marks.
+type DocMaps = (Vec<Vec<Option<u32>>>, u32, SoftDeletes);
+
+fn doc_maps(readers: &[&SegmentReader], retain_soft: bool) -> Result<DocMaps> {
     let mut next = 0u32;
     let mut maps = Vec::with_capacity(readers.len());
+    let mut marks = SoftDeletes::all_clear(
+        readers
+            .iter()
+            .map(|r| r.max_doc())
+            .sum::<u32>()
+            .min(u32::MAX - 1),
+    );
     for r in readers {
         let mut m = Vec::with_capacity(usize_from(r.max_doc()));
         for d in 0..r.max_doc() {
-            if r.live_docs().is_none_or(|l| l.get(d)) {
-                m.push(Some(next));
+            let hard_live = r.live_docs().is_none_or(|l| l.get(d));
+            let soft = r.soft_docs().is_some_and(|s| s.get(d));
+            if hard_live || (retain_soft && soft) {
+                let new = next;
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| Error::IllegalArgument("merged segment too large".into()))?;
+                m.push(Some(new));
+                if retain_soft && soft {
+                    marks.mark(new);
+                }
             } else {
                 m.push(None);
             }
         }
         maps.push(m);
     }
-    Ok((maps, next))
+    marks.truncate(next);
+    Ok((maps, next, marks))
 }
 
 fn merged_norms(
@@ -191,8 +211,10 @@ pub(crate) fn merge_segments(
     readers: &[&SegmentReader],
     name: String,
     infos: &FieldInfos,
-) -> Result<Option<SegmentInfo>> {
-    let (maps, max_doc) = doc_maps(readers)?;
+    retain_soft: bool,
+) -> Result<Option<(SegmentInfo, Option<SoftDeletes>)>> {
+    let (maps, max_doc, merged_soft) = doc_maps(readers, retain_soft)?;
+    let merged_soft = (retain_soft && merged_soft.num_marked() > 0).then_some(merged_soft);
     if max_doc == 0 {
         return Ok(None);
     }
@@ -278,7 +300,8 @@ pub(crate) fn merge_segments(
     w.set_vectors(merge_vectors(readers, &maps)?);
     w.set_doc_values(columns);
     w.set_stored(stored);
-    Ok(Some(w.finish(dir)?))
+    let info = w.finish(dir)?;
+    Ok(Some((info, merged_soft)))
 }
 
 /// Rebuilds knn vector fields for a merged segment (v1: the graph is rebuilt from the

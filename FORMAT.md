@@ -35,7 +35,7 @@ footer:  int32be !0x3FD76C17         -- FOOTER_MAGIC
 The header is 4 + string + 4 bytes; the footer is 16 bytes. All file offsets stored in
 other files are absolute (header included).
 
-## `segments_N` (codec `LuceneRsSegments`, version 1)
+## `segments_N` (codec `LuceneRsSegments`, version 2)
 
 `N` is the commit generation in decimal. Atomic replace: written as `pending_segments_N`,
 fsynced, renamed.
@@ -51,8 +51,22 @@ per segment:
   vint  max_doc
   vlong del_gen                -- 0 = no deletions, else _{name}_{del_gen}.liv
   vint  del_count
+  vlong soft_del_gen           -- 0 = no soft deletions, else _{name}_soft{gen}.sdel   [v2+]
+  vint  soft_del_count         -- documents marked soft-deleted in that .sdel             [v2+]
 footer
 ```
+
+v1 files read with the soft-delete fields zeroed; readers accept 1 and 2.
+
+## `{name}_soft{gen}.sdel` (codec `LuceneRsSoftDeletes`, version 1)
+
+Soft-delete marks (Lucene's `_soft_deletes`): written by writers configured with
+`IndexWriterConfig::soft_deletes`, one generation per mark pass. Byte layout identical to
+`.liv`, under its own codec; a **set bit means the document is soft-deleted**. Search
+excludes these documents (effective live docs = `.liv` minus `.sdel`); recovery readers
+(`DirectoryReader::open_include_soft`) include them again, where
+`Query::SoftDeleted` matches exactly the marked documents. Merges retain or drop them per
+the writer's `SoftDeletesPolicy`.
 
 ## `{name}.si` (codec `LuceneRsSegmentInfo`, version 5)
 
@@ -246,6 +260,8 @@ order. Nothing hashed, nothing time-based. The byte-equality round-trip gates
 - Java: `bench/java/FormatReader.java` reads every format for round-trip verification;
   `bench/java/FormatWriter.java` writes a docs-only segment byte-identical to the Rust
   writer for the same corpus and options.
+- Soft deletes: `_0_soft1.sdel` is accepted in `DirectoryReader::open_include_soft`
+  recovery readers; merges retain or drop per `SoftDeletesPolicy`.
 - Gates: `bench/scripts/tests/test_byte_parity.py` byte-compares the two writers'
   outputs, runs FormatReader over the Rust index, and `bench/rust/src/bin/fmtgate.rs`
   over the Java index — both directions, on every change to any encoder.

@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 
 const CODEC: &str = "LuceneRsSegments";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 pub const PREFIX: &str = "segments_";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,10 @@ pub struct SegmentCommitInfo {
     /// 0 = no deletions; otherwise the `.liv` generation.
     pub del_gen: u64,
     pub del_count: u32,
+    /// 0 = no soft deletions; otherwise the `.sdel` generation.
+    pub soft_del_gen: u64,
+    /// Documents marked soft-deleted in the current `.sdel`.
+    pub soft_del_count: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,7 +94,11 @@ impl SegmentInfos {
         let file = segments_file(generation);
         let data = fs::read(dir.join(&file))?;
         verify_checksum(&data, &file)?;
-        let start = check_header(&data, CODEC, VERSION, &file)?;
+        // v2 adds per-segment soft-delete fields; v1 files read with them zeroed
+        let (version, start) = match check_header(&data, CODEC, VERSION, &file) {
+            Ok(start) => (VERSION, start),
+            Err(_) => (1, check_header(&data, CODEC, 1, &file)?),
+        };
         let mut i = In::new(&data, start);
         let g = i.read_vlong();
         if g != generation {
@@ -106,6 +114,8 @@ impl SegmentInfos {
                 max_doc: i.read_vint(),
                 del_gen: i.read_vlong(),
                 del_count: i.read_vint(),
+                soft_del_gen: if version >= 2 { i.read_vlong() } else { 0 },
+                soft_del_count: if version >= 2 { i.read_vint() } else { 0 },
             });
         }
         Ok(Self {
@@ -129,6 +139,8 @@ impl SegmentInfos {
             out.write_vint(s.max_doc);
             out.write_vlong(s.del_gen);
             out.write_vint(s.del_count);
+            out.write_vlong(s.soft_del_gen);
+            out.write_vint(s.soft_del_count);
         }
         write_footer(&mut out);
         let file = segments_file(self.generation);
@@ -142,7 +154,13 @@ impl SegmentInfos {
     pub fn num_docs(&self) -> u64 {
         self.segments
             .iter()
-            .map(|s| u64::from(s.max_doc.saturating_sub(s.del_count)))
+            .map(|s| {
+                u64::from(
+                    s.max_doc
+                        .saturating_sub(s.del_count)
+                        .saturating_sub(s.soft_del_count),
+                )
+            })
             .sum()
     }
 }

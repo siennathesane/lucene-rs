@@ -151,7 +151,7 @@ impl Reference {
         match q {
             // This reference corpus contains text fields plus doc-value columns and
             // point fields; F64 ranges are exercised in numeric_search.rs.
-            Query::F64Range { .. } | Query::MatchNone => None,
+            Query::F64Range { .. } | Query::MatchNone | Query::SoftDeleted => None,
             Query::I64Range {
                 field,
                 lower,

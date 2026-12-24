@@ -11,6 +11,7 @@ use crate::index::commit::{
 };
 use crate::index::field_infos::FieldInfos;
 use crate::index::live_docs::LiveDocs;
+use crate::index::live_docs::SoftDeletes;
 use crate::index::merge::{LogMergePolicy, merge_segments};
 use crate::index::segment::{EXTENSIONS, SegmentReader, live_docs_file};
 use crate::num::usize_from;
@@ -41,6 +42,22 @@ pub struct IndexWriterConfig {
     pub max_buffered_docs: Option<u32>,
     pub merge_policy: LogMergePolicy,
     pub open_mode: OpenMode,
+    /// Deletes mark documents (Lucene's `_soft_deletes`) instead of removing them from
+    /// live docs; soft-deleted docs stay recoverable per the retention policy.
+    pub soft_deletes: bool,
+    /// What a merge does with soft-deleted documents.
+    pub soft_retention: SoftDeletesPolicy,
+}
+
+/// What a merge does with soft-deleted documents (Lucene's retention policy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SoftDeletesPolicy {
+    /// Carries soft-deleted documents (still marked) into merged segments — they stay
+    /// recoverable until hard-removed.
+    #[default]
+    Retain,
+    /// Physically drops soft-deleted documents at merge, like hard deletes.
+    Drop,
 }
 
 impl Default for IndexWriterConfig {
@@ -51,6 +68,8 @@ impl Default for IndexWriterConfig {
             max_buffered_docs: None,
             merge_policy: LogMergePolicy::default(),
             open_mode: OpenMode::CreateOrAppend,
+            soft_deletes: false,
+            soft_retention: SoftDeletesPolicy::default(),
         }
     }
 }
@@ -82,6 +101,19 @@ impl IndexWriterConfig {
         self.open_mode = m;
         self
     }
+    /// Enables soft deletes: deletes mark documents instead of removing them from live
+    /// docs; soft-deleted documents stay recoverable per the retention policy.
+    #[must_use]
+    pub const fn soft_deletes(mut self, enable: bool) -> Self {
+        self.soft_deletes = enable;
+        self
+    }
+    /// Sets what a merge does with soft-deleted documents.
+    #[must_use]
+    pub const fn soft_retention(mut self, policy: SoftDeletesPolicy) -> Self {
+        self.soft_retention = policy;
+        self
+    }
 }
 
 /// The writer's mutable state, mutex-guarded so [`IndexWriter`] is callable from
@@ -102,6 +134,9 @@ struct WriterState {
     readers: HashMap<String, Arc<SegmentReader>>,
     live: HashMap<String, LiveDocs>,
     dirty_live: HashSet<String>,
+    /// Soft-delete marks per segment (soft-deletes-enabled writers only).
+    soft: HashMap<String, crate::index::live_docs::SoftDeletes>,
+    dirty_soft: HashSet<String>,
     /// Segment names written since the last commit (flush or merge) — `commit` fsyncs
     /// their files before publishing `segments_N` (Lucene's prepareCommit semantics).
     pending_segments: Vec<String>,
@@ -197,6 +232,8 @@ impl IndexWriter {
                 readers: HashMap::new(),
                 live: HashMap::new(),
                 dirty_live: HashSet::new(),
+                soft: HashMap::new(),
+                dirty_soft: HashSet::new(),
                 pending_segments: Vec::new(),
                 pending_liv: Vec::new(),
                 changed,
@@ -318,6 +355,8 @@ impl IndexWriter {
             max_doc: info.max_doc,
             del_gen: 0,
             del_count: 0,
+            soft_del_gen: 0,
+            soft_del_count: 0,
         });
         state.pending_segments.push(name.clone());
         state.changed = true;
@@ -433,6 +472,8 @@ impl IndexWriter {
         state.readers.clear();
         state.live.clear();
         state.dirty_live.clear();
+        state.soft.clear();
+        state.dirty_soft.clear();
         state.pending_segments.clear();
         state.pending_liv.clear();
         state.changed = true;
@@ -471,7 +512,7 @@ impl IndexWriter {
         if let Some(r) = readers.get(name) {
             return Ok(r.clone());
         }
-        let r = Arc::new(SegmentReader::open(dir, name, 0)?);
+        let r = Arc::new(SegmentReader::open(dir, name, 0, 0)?);
         readers.insert(name.to_string(), r.clone());
         Ok(r)
     }
@@ -508,7 +549,8 @@ impl IndexWriter {
             .buffers
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, Some(&mut reg), &self.dir)
+        let soft_deletes = self.config.soft_deletes;
+        Self::flush_state(&mut state, Some(&mut reg), &self.dir, soft_deletes)
     }
 
     /// Drains every registered thread buffer (one segment each), then applies buffered
@@ -518,6 +560,7 @@ impl IndexWriter {
         state: &mut WriterState,
         buffers: Option<&mut HashMap<thread::ThreadId, Arc<Mutex<ThreadBuffer>>>>,
         dir: &Path,
+        soft_deletes: bool,
     ) -> Result<()> {
         // segments flushed by this pass; their docs are covered by their buffers' bound
         // deletes, so unbound deletes skip them
@@ -558,14 +601,45 @@ impl IndexWriter {
                     }
                     docs.push(d);
                 }
-                let live = Self::live_docs_mut(dir, &mut state.live, seg)?;
-                let changed = docs.into_iter().fold(false, |acc, d| live.delete(d) | acc);
-                if changed {
-                    state.dirty_live.insert(seg.name.clone());
+                if soft_deletes {
+                    let soft = state.soft.entry(seg.name.clone()).or_insert_with(|| {
+                        crate::index::live_docs::SoftDeletes::all_clear(seg.max_doc)
+                    });
+                    for d in docs {
+                        soft.mark(d);
+                    }
+                    state.dirty_soft.insert(seg.name.clone());
+                } else {
+                    let live = Self::live_docs_mut(dir, &mut state.live, seg)?;
+                    let changed = docs.into_iter().fold(false, |acc, d| live.delete(d) | acc);
+                    if changed {
+                        state.dirty_live.insert(seg.name.clone());
+                    }
                 }
             }
         }
-        Self::write_live_docs(state, dir)
+        Self::write_live_docs(state, dir)?;
+        Self::write_soft_docs(state, dir)
+    }
+
+    /// Persists soft-delete marks: one `.sdel` generation per dirty segment, with the
+    /// generation and count recorded in the segment infos.
+    fn write_soft_docs(state: &mut WriterState, dir: &Path) -> Result<()> {
+        let dirty: Vec<String> = state.dirty_soft.drain().collect();
+        for name in dirty {
+            let Some(soft) = state.soft.get(&name).cloned() else {
+                continue;
+            };
+            if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
+                let generation = s.soft_del_gen.saturating_add(1);
+                let file = crate::index::segment::soft_deletes_file(&name, generation);
+                write_unsynced(&dir.join(&file), &soft.encode())?;
+                state.pending_liv.push(file);
+                s.soft_del_gen = generation;
+                s.soft_del_count = soft.num_marked();
+            }
+        }
+        Ok(())
     }
 
     fn write_live_docs(state: &mut WriterState, dir: &Path) -> Result<()> {
@@ -607,25 +681,36 @@ impl IndexWriter {
             .to_vec();
         let readers: Vec<SegmentReader> = segs
             .iter()
-            .map(|s| SegmentReader::open(dir, &s.name, s.del_gen))
+            .map(|s| SegmentReader::open(dir, &s.name, s.del_gen, s.soft_del_gen))
             .collect::<Result<_>>()?;
         let name = state.infos.new_segment_name();
         let refs: Vec<&SegmentReader> = readers.iter().collect();
-        let merged = merge_segments(dir, &refs, name.clone(), &state.field_infos)?;
-        let replacement = merged.map(|info| SegmentCommitInfo {
-            name: name.clone(),
-            max_doc: info.max_doc,
-            del_gen: 0,
-            del_count: 0,
-        });
-        state.infos.segments.splice(range, replacement);
+        let retain = config.soft_retention == SoftDeletesPolicy::Retain;
+        let merged = merge_segments(dir, &refs, name.clone(), &state.field_infos, retain)?;
+        let soft = merged.as_ref().and_then(|(_, soft)| soft.clone());
+        state.infos.segments.splice(
+            range,
+            merged.as_ref().map(|(info, soft)| SegmentCommitInfo {
+                name: name.clone(),
+                max_doc: info.max_doc,
+                del_gen: 0,
+                del_count: 0,
+                soft_del_gen: u64::from(soft.is_some()),
+                soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
+            }),
+        );
+        if let Some(soft) = &soft {
+            let file = crate::index::segment::soft_deletes_file(&name, 1);
+            write_unsynced(&dir.join(&file), &soft.encode())?;
+            state.pending_liv.push(file);
+        }
         state.pending_segments.push(name);
         for s in &segs {
             state.readers.remove(&s.name);
             state.live.remove(&s.name);
+            state.soft.remove(&s.name);
         }
         state.changed = true;
-        let _ = config;
         Ok(())
     }
 
@@ -669,7 +754,12 @@ impl IndexWriter {
             .buffers
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, Some(&mut reg), &self.dir)?;
+        Self::flush_state(
+            &mut state,
+            Some(&mut reg),
+            &self.dir,
+            self.config.soft_deletes,
+        )?;
         let n = state.infos.segments.len();
         if max_segments == 1 {
             if n > 1
@@ -677,7 +767,7 @@ impl IndexWriter {
                     .infos
                     .segments
                     .first()
-                    .is_some_and(|s| s.del_count > 0)
+                    .is_some_and(|s| s.del_count > 0 || s.soft_del_count > 0)
             {
                 Self::merge_range(&self.config, &mut state, &self.dir, 0..n)?;
             }
@@ -710,7 +800,12 @@ impl IndexWriter {
             .buffers
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::flush_state(&mut state, Some(&mut reg), &self.dir)?;
+        Self::flush_state(
+            &mut state,
+            Some(&mut reg),
+            &self.dir,
+            self.config.soft_deletes,
+        )?;
         Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         Self::sync_pending(&mut state, &self.dir)?;
         if !state.changed {
@@ -785,5 +880,11 @@ fn keep_segment(keep: &mut HashSet<String>, s: &SegmentCommitInfo) {
     }
     if s.del_gen > 0 {
         keep.insert(live_docs_file(&s.name, s.del_gen));
+    }
+    if s.soft_del_gen > 0 {
+        keep.insert(crate::index::segment::soft_deletes_file(
+            &s.name,
+            s.soft_del_gen,
+        ));
     }
 }

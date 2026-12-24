@@ -22,7 +22,7 @@ pub use live_docs::LiveDocs;
 pub use merge::LogMergePolicy;
 pub use reader::{CollectionStats, DirectoryReader, TermStats};
 pub use segment::{FieldStats, SegmentInfo, SegmentReader};
-pub use writer::{IndexWriter, IndexWriterConfig, OpenMode};
+pub use writer::{IndexWriter, IndexWriterConfig, OpenMode, SoftDeletesPolicy};
 
 /// A term in a field: the unit of indexing and of `TermQuery`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

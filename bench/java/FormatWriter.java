@@ -10,7 +10,7 @@ import java.util.TreeMap;
 import java.util.zip.CRC32;
 
 /** Java reference codec — writers (M7): writes a complete one-segment lucene-rs index
- * (segments_1, _0.si v5, _0.doc, _0.pos v3 empty, _0.tim, _0.nrm, _0.fdt/_0.fdx v2 LZ4,
+ * (segments_1 v2, _0.si v5, _0.doc, _0.pos v3 empty, _0.tim, _0.nrm, _0.fdt/_0.fdx v2 LZ4,
  * _0.dvm, _0.pts) for a docs-only, norms-omitted body field over the given corpus lines,
  * byte-identical to what `bench/rust/src/bin/index.rs --docs-only --omit-norms
  * --stored-body` writes. The gate: `cmp` every file pair, then Rust opens and searches
@@ -688,7 +688,7 @@ public class FormatWriter {
 
     // ---- segments_1 ----
     Out seg = new Out();
-    writeHeader(seg, "LuceneRsSegments", 1);
+    writeHeader(seg, "LuceneRsSegments", 2);
     seg.writeVlong(1); // generation
     seg.writeVlong(1); // counter
     seg.writeVlong(0); // next del gen
@@ -697,6 +697,8 @@ public class FormatWriter {
     seg.writeVint(lines.size());
     seg.writeVlong(0); // del gen
     seg.writeVint(0); // del count
+    seg.writeVlong(0); // soft del gen
+    seg.writeVint(0); // soft del count
     writeFooter(seg);
 
     // ---- empty files: .pos v3, .nrm v1, .dvm v3, .pts v1 ----
