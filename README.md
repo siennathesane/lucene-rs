@@ -31,8 +31,8 @@ actually runs, check the answers are identical, then time both.
 Typed numeric ranges, single-value and multi-valued doc values, field sorting and stateless
 `search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, HNSW vector search,
 sloppy phrases, LZ4-compressed stored fields, highlighting, soft deletes with recovery
-reads, per-thread concurrent indexing with NRT readers, and concurrent segment search.
-[Strata](https://github.com/pc-style/strata),
+reads, index-time sorting, per-thread concurrent indexing with NRT readers, and concurrent
+segment search. [Strata](https://github.com/pc-style/strata),
 a separate search-server repository, consumes the published crate; no HTTP server or web
 framework is included in this workspace.
 
@@ -125,7 +125,7 @@ lucene-rs check  ./idx                                          # verify every c
 | `index::points` | BKD-style 1-D numeric points with whole-leaf counting |
 | `index::vector` | HNSW graph search (Lucene's diversity heuristic) |
 | `search::highlight` | passage highlighting over matched offset spans |
-| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, soft deletes with a recovery reader, concurrent segment search |
+| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, soft deletes with a recovery reader, index-time sorting with early-terminating sorted search, concurrent segment search |
 | `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
@@ -135,7 +135,7 @@ lucene-rs check  ./idx                                          # verify every c
 The formats are not file-compatible with Lucene (the term dictionary is a block index, not
 BlockTree/FST). They are specified byte-for-byte in [`FORMAT.md`](FORMAT.md), and the same
 documents produce byte-identical segments from every implementation: a Java reference writer
-in `bench/` emits a segment identical to the Rust one, and the gate
+in `bench/` emits a segment identical to the Rust one — plain and index-sorted — and the gate
 (`bench/scripts/tests/test_byte_parity.py`) byte-compares every file and cross-reads both
 indexes. A format change bumps the version and updates the spec and both codecs in the same
 commit.
@@ -172,7 +172,8 @@ before upgrading; downgrade requires restoring the backup.
   merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
   `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;
   `tests/soft_deletes.rs` covers soft-deleted documents: invisibility, recovery reads,
-  reopen, and merge retention.
+  reopen, and merge retention; `tests/index_sort.rs` covers index-time sorting: flush and
+  merge order, missing keys, recorded sort, and early-terminating sorted search.
 
 ## Performance
 
