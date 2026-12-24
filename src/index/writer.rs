@@ -58,6 +58,10 @@ pub struct IndexWriterConfig {
     pub index_commit: Option<crate::index::commit::IndexCommit>,
     /// User data carried into the next commit (Lucene's live commit data).
     pub commit_user_data: std::collections::BTreeMap<String, String>,
+    /// Which on-disk format this writer produces (native by default; the Apache
+    /// Lucene 10.6.1 formats are under construction — see
+    /// [`crate::index::lucene_writer`]).
+    pub write_format: crate::index::lucene_writer::WriteFormat,
 }
 
 /// What a merge does with soft-deleted documents (Lucene's retention policy).
@@ -87,6 +91,7 @@ impl Default for IndexWriterConfig {
             ),
             index_commit: None,
             commit_user_data: std::collections::BTreeMap::new(),
+            write_format: crate::index::lucene_writer::WriteFormat::Native,
         }
     }
 }
@@ -169,6 +174,13 @@ impl IndexWriterConfig {
     #[must_use]
     pub fn commit_user_data(mut self, data: std::collections::BTreeMap<String, String>) -> Self {
         self.commit_user_data = data;
+        self
+    }
+    /// Selects the on-disk format this writer produces (Lucene's
+    /// `IndexWriterConfig` codec choice). The native formats remain the default.
+    #[must_use]
+    pub const fn write_format(mut self, format: crate::index::lucene_writer::WriteFormat) -> Self {
+        self.write_format = format;
         self
     }
 }
