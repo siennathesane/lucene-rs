@@ -96,6 +96,38 @@ public class LuceneGate {
         System.out.println("norms=" + corpus.size());
       }
 
+      // doc values: numeric "n" must equal the doc index; sorted "tag" must be
+      // t{index mod 1000}
+      org.apache.lucene.index.NumericDocValues ndv =
+          reader.leaves().get(0).reader().getNumericDocValues("n");
+      if (ndv != null) {
+        for (int d = 0; d < corpus.size(); d++) {
+          if (ndv.nextDoc() != d) {
+            throw new AssertionError("dv n: expected doc " + d + " got " + ndv.docID());
+          }
+          if (ndv.longValue() != d) {
+            throw new AssertionError("dv n: doc " + d + " value " + ndv.longValue());
+          }
+        }
+        System.out.println("numericDv=" + corpus.size());
+      }
+      org.apache.lucene.index.SortedDocValues sdv =
+          reader.leaves().get(0).reader().getSortedDocValues("tag");
+      if (sdv != null) {
+        for (int d = 0; d < corpus.size(); d++) {
+          if (sdv.nextDoc() != d) {
+            throw new AssertionError("dv tag: expected doc " + d + " got " + sdv.docID());
+          }
+          String want = String.format("t%03d", d % 1000);
+          String got = sdv.lookupOrd(sdv.ordValue()).utf8ToString();
+          if (!want.equals(got)) {
+            throw new AssertionError("dv tag: doc " + d + " ord " + sdv.ordValue() + " = " + got
+                + " expected " + want);
+          }
+        }
+        System.out.println("sortedDv=" + sdv.getValueCount());
+      }
+
       org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);
       org.apache.lucene.index.TermsEnum te = terms.iterator();
       for (String expect : expects) {
