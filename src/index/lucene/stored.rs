@@ -12,49 +12,7 @@
     clippy::indexing_slicing
 )]
 
-
 use super::*;
-
-
-/// `write_si` with a segment attributes map (the stored-format mode attribute is
-/// required by Lucene's `Lucene90StoredFieldsFormat.fieldsReader`).
-pub fn write_si_with_attributes(
-dir: &Path,
-name: &str,
-id: &[u8; 16],
-max_doc: u32,
-files: &[String],
-attributes: &[(String, String)],
-) -> Result<()> {
-    let mut out = LuceneOut::new();
-    index_header(&mut out, "Lucene90SegmentInfo", 0, id, "");
-    let (major, minor, bugfix) = LUCENE_VERSION;
-    out.write_int(major);
-    out.write_int(minor);
-    out.write_int(bugfix);
-    out.write_byte(1); // hasMinVersion
-    out.write_int(major);
-    out.write_int(minor);
-    out.write_int(bugfix);
-    out.write_int(max_doc);
-    out.write_byte(0); // not a compound file
-    out.write_byte(0); // hasBlocks: no
-    write_map_of_strings(&mut out, &[]); // diagnostics: empty
-    write_set_of_strings(&mut out, files);
-    write_map_of_strings(&mut out, attributes);
-    out.write_vint(0); // index sort: none
-    out.footer();
-    write_synced_lucene(&dir.join(format!("{name}.si")), out.buf())
-}
-
-/// The `.tmd` trailer: footer(.tip) + BE .tip length + footer(.tim) + BE .tim
-/// length + footer(.tmd) — the blocktree writer's close sequence.
-pub fn finish_terms_close(index_out: &mut LuceneOut, meta_out: &mut LuceneOut, tim: &[u8]) {
-    index_out.footer();
-    meta_out.write_long(u64::try_from(index_out.buf().len()).unwrap_or(u64::MAX));
-    meta_out.write_long(u64::try_from(tim.len()).unwrap_or(u64::MAX));
-    meta_out.footer();
-}
 
 /// The per-field postings group suffix the default codec derives for the first
 /// `Lucene104` fields group (`PerFieldPostingsFormat.getSuffix`). Every segment's
@@ -67,20 +25,6 @@ pub fn postings_suffix(group: u32) -> String {
 /// The per-field doc values group suffix (first `Lucene90` group).
 pub fn dv_suffix(group: u32) -> String {
     format!("Lucene90_{group}")
-}
-
-/// Persists the terms-dictionary trio: `.tim` (block data), `.tip` (trie index),
-/// `.tmd` (field metadata). All three carry the per-field postings suffix.
-pub fn write_terms_files(
-dir: &Path,
-base: &str,
-tim: &[u8],
-index_out: &LuceneOut,
-meta_out: &LuceneOut,
-) -> Result<()> {
-    write_synced_lucene(&dir.join(format!("{base}.tim")), tim)?;
-    write_synced_lucene(&dir.join(format!("{base}.tip")), index_out.buf())?;
-    write_synced_lucene(&dir.join(format!("{base}.tmd")), meta_out.buf())
 }
 
 /// Lucene90 norms: one quantized norm long per doc per field. Dense fields (every
@@ -129,14 +73,16 @@ impl LuceneNormsWriter {
         }
     }
 
-    pub fn close(mut self, dir: &Path, name: &str) -> Result<()> {
+    /// EOF marker + footers; the `(extension, bytes)` file images.
+    pub fn finish(mut self) -> Vec<SegmentFile> {
         self.nvm.write_int(u32::MAX); // writeInt(-1): EOF marker
         footer(&mut self.nvm);
         footer(&mut self.nvd);
         // norms are segment-level (not per-field dispatched): unsuffixed names
-        write_synced_lucene(&dir.join(format!("{name}.nvd")), self.nvd.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.nvm")), self.nvm.buf())?;
-        Ok(())
+        vec![
+            (".nvd".to_string(), self.nvd.buf().to_vec()),
+            (".nvm".to_string(), self.nvm.buf().to_vec()),
+        ]
     }
 }
 
@@ -186,9 +132,9 @@ pub struct SegmentFileFlags {
 }
 
 pub fn lucene_segment_files(
-name: &str,
-postings_suffix: &str,
-flags: SegmentFileFlags,
+    name: &str,
+    postings_suffix: &str,
+    flags: SegmentFileFlags,
 ) -> Vec<String> {
     let mut files: Vec<String> = [".si", ".fnm", ".fdt", ".fdx", ".fdm"]
         .iter()
@@ -368,13 +314,13 @@ pub fn pack_direct(values: &[i64], bits: u32, out: &mut LuceneOut) {
     }
 }
 
-/// Lucene90 stored fields for docs-only segments: empty `.fdt` chunks, the
-/// three-stream `.fdx` index (chunk doc bases + chunk start pointers as
-/// `DirectMonotonic` tables), and the `.fdm` meta stream that binds them.
+/// Lucene90 stored fields: LZ4-framed `.fdt` chunks, the `.fdx` index (chunk
+/// doc bases + chunk start pointers as `DirectMonotonic` tables), and the `.fdm`
+/// meta stream that binds them.
 ///
-/// Mirrors `Lucene90CompressingStoredFieldsWriter` + `FieldsIndexWriter`. The
-/// temp `doc_ids`/`file_pointers` streams Lucene copies through are kept in
-/// memory here (same values, no temp files).
+/// Mirrors `Lucene90CompressingStoredFieldsWriter` + `FieldsIndexWriter` in
+/// `BEST_SPEED` mode. The temp `doc_ids`/`file_pointers` streams Lucene copies
+/// through are kept in memory here (same values, no temp files).
 pub struct LuceneStoredFieldsWriter {
     pub id: [u8; 16],
     pub fdt: LuceneOut,
@@ -507,9 +453,10 @@ impl LuceneStoredFieldsWriter {
         self.end_offsets.clear();
     }
 
-    /// `finish` + both closes: builds `.fdx`, finishes `.fdm`, footers, writes all
-    /// three files.
-    pub fn close(mut self, dir: &Path, name: &str) -> Result<()> {
+    /// `finish` + both closes: builds `.fdx`, finishes `.fdm`, footers; returns
+    /// the `(extension, bytes)` images of the three files.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<SegmentFile> {
         if self.buffered_docs > 0 {
             self.flush(true);
         }
@@ -568,10 +515,10 @@ impl LuceneStoredFieldsWriter {
         self.fdm.footer();
         self.fdt.footer();
 
-        write_synced_lucene(&dir.join(format!("{name}.fdx")), fdx.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.fdm")), self.fdm.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.fdt")), self.fdt.buf())?;
-        Ok(())
+        vec![
+            (".fdx".to_string(), fdx.buf().to_vec()),
+            (".fdm".to_string(), self.fdm.buf().to_vec()),
+            (".fdt".to_string(), self.fdt.buf().to_vec()),
+        ]
     }
 }
-

@@ -14,7 +14,7 @@
 )]
 
 use super::*;
-use crate::document::{DocValuesType, IndexOptions, VectorSim};
+use crate::document::{DocValuesType, IndexOptions};
 use crate::index::doc_values::{Columns, SortValue};
 use crate::index::field_infos::FieldInfos;
 use crate::index::points::PointFields;
@@ -63,7 +63,6 @@ pub struct LuceneSegmentWriter {
     stored: Option<StoredFieldsWriter>,
     columns: Columns,
     points: PointFields,
-    points_nd: crate::index::points::NdPointFields,
     vectors: BTreeMap<u32, Vec<f32>>,
     index_sort: Option<Vec<SortField>>,
 }
@@ -86,7 +85,6 @@ impl LuceneSegmentWriter {
             stored: None,
             columns: Columns::new(),
             points: PointFields::new(),
-            points_nd: crate::index::points::NdPointFields::new(),
             vectors: BTreeMap::new(),
             index_sort: None,
         }
@@ -113,7 +111,6 @@ impl LuceneSegmentWriter {
             freqs: opts.has_freqs(),
             positions: opts.has_positions(),
             offsets: opts.has_offsets(),
-            payloads: info.store_payloads && opts.has_positions(),
             norms: has_norms,
         });
         self.terms.begin_field(number, opts.has_freqs());
@@ -160,15 +157,9 @@ impl LuceneSegmentWriter {
     }
 
     #[inline]
-    pub fn add_position(
-        &mut self,
-        position: u32,
-        start_offset: u32,
-        end_offset: u32,
-        payload: &[u8],
-    ) {
+    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
         self.postings
-            .write_position(position, start_offset, end_offset, payload);
+            .write_position(position, start_offset, end_offset);
     }
 
     /// Ends the current term; terms that ended up with no documents are dropped.
@@ -211,10 +202,6 @@ impl LuceneSegmentWriter {
         self.points = points;
     }
 
-    pub fn set_points_nd(&mut self, points_nd: crate::index::points::NdPointFields) {
-        self.points_nd = points_nd;
-    }
-
     pub fn set_vectors(&mut self, vectors: BTreeMap<u32, Vec<f32>>) {
         self.vectors = vectors;
     }
@@ -228,6 +215,11 @@ impl LuceneSegmentWriter {
     /// Assembles every file of the segment and writes them (unsynced; the commit's
     /// fsync pass makes them durable), the `.si` last.
     pub fn finish(mut self, dir: &Path) -> Result<SegmentInfo> {
+        if !self.vectors.is_empty() {
+            return Err(Error::IllegalArgument(
+                "the Lucene write format does not support vector fields yet".into(),
+            ));
+        }
         let (id, max_doc) = (self.id, self.max_doc);
         let mut files: Vec<SegmentFile> = Vec::new();
         for (ext, bytes) in self.postings.finish() {
@@ -242,8 +234,6 @@ impl LuceneSegmentWriter {
         let mut mentioned = self.indexed.clone();
         mentioned.extend(self.columns.keys().copied());
         mentioned.extend(self.points.keys().copied());
-        mentioned.extend(self.points_nd.keys().copied());
-        mentioned.extend(self.vectors.keys().copied());
         files.extend(doc_values_files(&id, &self.schema, &self.columns, max_doc));
         files.extend(stored_files(
             &self.name,
@@ -259,37 +249,12 @@ impl LuceneSegmentWriter {
             &self.indexed,
             &self.field_norms,
         ));
-        files.extend(points_files(
-            &id,
-            &self.schema,
-            &self.points,
-            &self.points_nd,
-        ));
-        files.extend(vector_files(&id, &self.schema, &self.vectors, max_doc)?);
+        files.extend(points_files(&id, &self.points));
 
-        // the segment's metadata must match its files: a stored-only mention of
-        // a globally-typed field carries no doc values / points / vectors here,
-        // and declaring them anyway would make the segment unreadable (the
-        // reader fails a declared doc-values field without a .dvm entry)
-        let dv_written = |number: &u32| {
-            self.columns
-                .get(number)
-                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
-        };
         let mut segment_fields = FieldInfos::default();
         for number in &mentioned {
-            if let Some(mut info) = self.schema.by_number(*number).cloned() {
-                if !dv_written(number) {
-                    info.doc_values = None;
-                    info.dv_multi = false;
-                }
-                if !self.points.contains_key(number) && !self.points_nd.contains_key(number) {
-                    info.point_kind = None;
-                }
-                if !self.vectors.contains_key(number) {
-                    info.vector = None;
-                }
-                segment_fields.insert(info)?;
+            if let Some(info) = self.schema.by_number(*number) {
+                segment_fields.insert(info.clone())?;
             }
         }
         let mut all_files = write_segment_files(dir, &self.name, &files)?;
@@ -494,16 +459,9 @@ fn norms_files(
     norms.finish()
 }
 
-/// Point files for every point field with a value in this segment: 1-D fields
-/// take the sorted single-dimension path, N-dimensional fields the recursive
-/// split-dimension path, both into the shared `.kdd`/`.kdm`/`.kdi` streams.
-fn points_files(
-    id: &[u8; 16],
-    schema: &FieldInfos,
-    points: &PointFields,
-    points_nd: &crate::index::points::NdPointFields,
-) -> Vec<SegmentFile> {
-    if points.is_empty() && points_nd.is_empty() {
+/// Point files for every point field with a value in this segment.
+fn points_files(id: &[u8; 16], points: &PointFields) -> Vec<SegmentFile> {
+    if points.is_empty() {
         return Vec::new();
     }
     let mut writer = LucenePointsWriter::new(id);
@@ -511,143 +469,7 @@ fn points_files(
         let pts: Vec<(u64, u32)> = rows.iter().map(|p| (p.value, p.doc)).collect();
         writer.write_field(*number, pts);
     }
-    for (number, rows) in points_nd {
-        let pts: Vec<(Vec<u8>, u32)> = rows.iter().map(|p| (p.packed.clone(), p.doc)).collect();
-        let bytes_per_dim =
-            schema
-                .by_number(*number)
-                .map_or(super::points::BKD_BYTES_PER_DIM, |info| {
-                    usize::try_from(info.point_num_bytes)
-                        .unwrap_or(super::points::BKD_BYTES_PER_DIM)
-                });
-        super::points_nd::write_field_ndims(&mut writer, *number, bytes_per_dim, pts);
-    }
     writer.finish()
-}
-
-/// Vector files for every dense vector field with a value in this segment.
-#[allow(clippy::too_many_lines)] // the two dispatch groups walk the same schema
-fn vector_files(
-    id: &[u8; 16],
-    schema: &FieldInfos,
-    vectors: &BTreeMap<u32, Vec<f32>>,
-    max_doc: u32,
-) -> Result<Vec<SegmentFile>> {
-    let dense: Vec<(&u32, &Vec<f32>)> = vectors
-        .iter()
-        .filter(|(_, rows)| !rows.is_empty())
-        .collect();
-    if dense.is_empty() {
-        return Ok(Vec::new());
-    }
-    // per-field knn format dispatch: quantized fields form their own group (suffix 1)
-    // with the Lucene104 quantized writer, the rest stay in the HNSW group (suffix 0)
-    let mut files = Vec::new();
-    let hnsw: Vec<(&u32, &Vec<f32>)> = dense
-        .iter()
-        .copied()
-        .filter(|(number, _)| {
-            schema
-                .by_number(**number)
-                .is_none_or(|info| !info.vector_quantized)
-        })
-        .collect();
-    if !hnsw.is_empty() {
-        let suffix = vectors_suffix(0);
-        let mut writer = LuceneVectorsWriter::new(id, &suffix);
-        for (number, rows) in &hnsw {
-            let (dim, sim) = schema
-                .by_number(**number)
-                .and_then(|info| info.vector)
-                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-            writer.add_field(**number, sim, dim, max_doc, rows)?;
-        }
-        files.extend(
-            writer
-                .finish()
-                .into_iter()
-                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
-        );
-    }
-    let mut quantized: Vec<(&u32, Vec<f32>)> = dense
-        .iter()
-        .copied()
-        .filter(|(number, _)| {
-            schema
-                .by_number(**number)
-                .is_some_and(|info| info.vector_quantized)
-        })
-        .map(|(number, rows)| (number, rows.clone()))
-        .collect();
-    if !quantized.is_empty() {
-        // the group suffix embeds the format name; Lucene numbers suffixes per
-        // format name, so the quantized group starts at 0 like the HNSW group
-        let suffix = crate::index::lucene::quantized::quantized_suffix(0);
-        // Lucene104ScalarQuantizedVectorsFormat pairs the quantized .veq/.vemq
-        // with a raw float delegate (Lucene99FlatVectorsFormat) under the same
-        // suffix for exact rescoring
-        let mut delegate = LuceneVectorsWriter::new(id, &suffix);
-        delegate.graph = false;
-        for (number, rows) in &quantized {
-            let info = schema
-                .by_number(**number)
-                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-            let (dim, sim) = info
-                .vector
-                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-            delegate.add_field(**number, sim, dim, max_doc, rows)?;
-        }
-        files.extend(
-            delegate
-                .finish()
-                .into_iter()
-                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
-        );
-        let mut writer = crate::index::lucene::quantized::QuantizedVectorsWriter::new(id, &suffix);
-        for (number, rows) in &mut quantized {
-            let info = schema
-                .by_number(**number)
-                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-            let (dim, sim) = info
-                .vector
-                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-            // centroid = per-dimension mean (Lucene's flush); COSINE vectors are
-            // normalized by the caller, so the mean is over unit rows
-            let dim_us = usize::try_from(dim).unwrap_or(usize::MAX);
-            let count = rows.len() / dim_us.max(1);
-            let mut centroid = vec![0f32; dim_us];
-            if count > 0 {
-                for row in rows.chunks(dim_us) {
-                    for (slot, value) in centroid.iter_mut().zip(row) {
-                        *slot += *value;
-                    }
-                }
-                for slot in &mut centroid {
-                    #[allow(clippy::cast_precision_loss)]
-                    {
-                        *slot /= count as f32;
-                    }
-                }
-                if sim == VectorSim::Cosine {
-                    let norm = centroid.iter().map(|c| c * c).sum::<f32>().sqrt();
-                    if norm > 0.0 {
-                        for slot in &mut centroid {
-                            *slot /= norm;
-                        }
-                    }
-                }
-            }
-            let docs: Vec<u32> = (0..u32::try_from(count).unwrap_or(u32::MAX)).collect();
-            writer.add_field(**number, sim, dim, rows, &centroid, &docs)?;
-        }
-        files.extend(
-            writer
-                .finish()
-                .into_iter()
-                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
-        );
-    }
-    Ok(files)
 }
 
 fn tag_to_lucene(tag: u8) -> Result<u8> {
@@ -702,9 +524,7 @@ fn push_zdouble(out: &mut Vec<u8>, d: f64) {
     let int_val = d as i32;
     let bits = d.to_bits();
     if d == f64::from(int_val) && (-1..=0x7C).contains(&int_val) && bits != NEGATIVE_ZERO {
-        // the bias add happens while the value is still signed: -1.0 codes as
-        // 0x80, not u32::MAX + 1
-        out.push((0x80u32 | u32::try_from(i64::from(int_val) + 1).unwrap_or(u32::MAX)) as u8);
+        out.push((0x80u32 | (int_val as u32 + 1)) as u8);
     } else if d == f64::from(d as f32) {
         out.push(0xFE);
         out.extend_from_slice(&(d as f32).to_bits().to_le_bytes());

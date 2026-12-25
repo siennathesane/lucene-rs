@@ -296,19 +296,104 @@ pub const fn point_bits(kind: DocValuesType, v: &FieldValue) -> Option<u64> {
 mod tests {
     use super::*;
 
+    fn field_infos() -> FieldInfos {
+        let mut fields = FieldInfos::default();
+        fields
+            .insert(crate::index::field_infos::FieldInfo {
+                doc_values: None,
+                name: "p".into(),
+                number: 0,
+                index_options: crate::IndexOptions::None,
+                has_norms: false,
+                point_kind: Some(DocValuesType::I64),
+                vector: None,
+                dv_multi: false,
+            })
+            .unwrap();
+        fields
+    }
+
     #[test]
-    fn point_bits_sorts_integers_and_rejects_bad_values() {
-        // sortable_i64 keeps ascending order across the sign boundary
-        let neg = point_bits(DocValuesType::I64, &FieldValue::I64(-1)).unwrap();
-        let pos = point_bits(DocValuesType::I64, &FieldValue::I64(1)).unwrap();
-        assert!(neg < pos);
-        assert!(point_bits(DocValuesType::I64, &FieldValue::F64(1.0)).is_none());
-        assert!(point_bits(DocValuesType::I64, &FieldValue::Bytes(vec![])).is_none());
-        // finite doubles encode; NaN/inf doubles are rejected
-        let f = point_bits(DocValuesType::F64, &FieldValue::F64(1.5)).unwrap();
-        assert!(f > 0);
-        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::NAN)).is_none());
-        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::INFINITY)).is_none());
-        assert!(point_bits(DocValuesType::F64, &FieldValue::I64(1)).is_none());
+    fn leaf_with_descending_docs() {
+        // Doc 1 carries i64::MIN (sortable 0), doc 0 carries 7 (sortable 0x8000..07):
+        // the leaf's first point is doc 1, and the delta chain must walk back to doc 0.
+        let mut fields = PointFields::new();
+        fields.insert(
+            0,
+            vec![
+                Point {
+                    value: sortable_i64(7),
+                    doc: 0,
+                },
+                Point {
+                    value: sortable_i64(i64::MIN),
+                    doc: 1,
+                },
+            ],
+        );
+        let bytes = encode(&fields, 2).unwrap();
+        let parsed = parse(&bytes, &field_infos()).unwrap();
+        let view = PointsView::new(parsed.fields.get(&0).unwrap(), &bytes);
+        let all = view.range_docs(&Bound::Included(0), &Bound::Included(u64::MAX));
+        assert_eq!(all, vec![0, 1]);
+        let rows = view.rows(2);
+        assert_eq!(
+            rows,
+            vec![vec![sortable_i64(7)], vec![sortable_i64(i64::MIN)]]
+        );
+    }
+}
+
+#[cfg(test)]
+mod narrow_probe {
+    use super::*;
+
+    #[test]
+    fn narrow_range_multi_leaf() {
+        let mut fields = PointFields::new();
+        let mut pts: Vec<Point> = Vec::new();
+        let mut doc = 0u32;
+        let mut values: Vec<i64> = Vec::new();
+        // 1500 points across docs, values spread over [-100, 100]
+        for k in 0..1500i64 {
+            let v = (k * 7 % 201) - 100;
+            pts.push(Point {
+                value: sortable_i64(v),
+                doc,
+            });
+            values.push(v);
+            doc = (doc + 1) % 1000;
+        }
+        fields.insert(0, pts);
+        let bytes = encode(&fields, 1000).unwrap();
+        let mut fields_meta = FieldInfos::default();
+        fields_meta
+            .insert(crate::index::field_infos::FieldInfo {
+                doc_values: None,
+                name: "p".into(),
+                number: 0,
+                index_options: crate::IndexOptions::None,
+                has_norms: false,
+                point_kind: Some(DocValuesType::I64),
+                vector: None,
+                dv_multi: false,
+            })
+            .unwrap();
+        let parsed = parse(&bytes, &fields_meta).unwrap();
+        let view = PointsView::new(parsed.fields.get(&0).unwrap(), &bytes);
+        let got = view.range_docs(
+            &Bound::Excluded(sortable_i64(5)),
+            &Bound::Excluded(sortable_i64(28)),
+        );
+        let want_docs: Vec<u32> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > 5 && **v < 28)
+            .map(|(i, _)| u32::try_from(i % 1000).unwrap())
+            .collect();
+        let mut want_sorted = want_docs;
+        want_sorted.sort_unstable();
+        want_sorted.dedup();
+        assert_eq!(got, want_sorted, "narrow range");
     }
 }
