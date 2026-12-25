@@ -58,7 +58,10 @@ pub struct LuceneInfos {
 
 /// Parses the index header every Lucene file starts with: BE magic, codec name,
 /// BE version, 16-byte id, suffix string. Returns the fields and the body start.
-fn parse_index_header(data: &[u8], file: &str) -> Result<(String, u32, [u8; 16], String, usize)> {
+pub fn parse_index_header(
+    data: &[u8],
+    file: &str,
+) -> Result<(String, u32, [u8; 16], String, usize)> {
     if data.len() < 4 || data.get(..4) != Some(&LUCENE_MAGIC.to_be_bytes()[..]) {
         return Err(corrupt(format!("{file}: bad header magic")));
     }
@@ -87,7 +90,7 @@ fn header_codec(data: &[u8]) -> Option<String> {
 }
 
 /// Lucene's `writeString`: vint length + UTF-8 bytes.
-fn read_lucene_string(i: &mut In<'_>, file: &str) -> Result<String> {
+pub fn read_lucene_string(i: &mut In<'_>, file: &str) -> Result<String> {
     let len = i.read_vint() as usize;
     let bytes = i
         .data
@@ -121,7 +124,7 @@ fn read_string_set(i: &mut In<'_>, file: &str) -> Result<Vec<String>> {
 
 /// Validates a Lucene footer: BE ~magic + BE algorithm 0 + BE CRC32 over the file
 /// bytes plus the footer's own magic and algorithm bytes.
-fn verify_lucene_footer(data: &[u8], file: &str) -> Result<()> {
+pub fn verify_lucene_footer(data: &[u8], file: &str) -> Result<()> {
     let n = data.len();
     if n < 16 {
         return Err(corrupt(format!("{file}: too short for a footer")));
@@ -565,6 +568,7 @@ pub fn liv_image(id: &[u8; 16], del_gen: u64, words: &[u64]) -> Vec<u8> {
 /// terms/doc-values/points/vectors tiers join as their reader cards land.
 pub struct LuceneSegmentData {
     stored: LuceneStoredReader,
+    pub(crate) terms: LuceneTermsReader,
 }
 
 impl LuceneSegmentData {
@@ -578,7 +582,17 @@ impl LuceneSegmentData {
         let fnm_bytes = std::fs::read(dir.join(format!("{name}.fnm")))?;
         let fields = read_fnm(&fnm_bytes)?;
         let si = read_si(&si_bytes, &fields)?;
-        let stats: Vec<Option<FieldStats>> = (0..fields.len()).map(|_| None).collect();
+        // the postings files are per-field dispatched under one suffix group
+        let postings_suffix = postings_suffix(0);
+        let terms = LuceneTermsReader::open(dir, name, &si.id, &postings_suffix, &fields)?;
+        // per-field term stats from the .tmd records
+        let mut stats: Vec<Option<FieldStats>> = (0..fields.len()).map(|_| None).collect();
+        for (number, field_terms) in &terms.fields {
+            let at = usize::try_from(*number).unwrap_or(usize::MAX);
+            if at < stats.len() {
+                stats[at] = Some(field_terms.stats());
+            }
+        }
         let info = SegmentInfo {
             format_version: LUCENE_FORMAT_VERSION,
             name: name.to_string(),
@@ -589,7 +603,7 @@ impl LuceneSegmentData {
             files: si.files,
         };
         let stored = LuceneStoredReader::open(dir, name, &si.id, si.max_doc)?;
-        Ok((info, Self { stored }))
+        Ok((info, Self { stored, terms }))
     }
 
     /// One document's stored fields as a native-format record.
@@ -606,6 +620,39 @@ impl LuceneSegmentData {
     /// On malformed files.
     pub fn check_integrity(&self) -> Result<()> {
         self.stored.check_integrity()
+    }
+
+    /// The field's terms structures.
+    #[must_use]
+    pub fn terms_field(&self, number: u32) -> Option<&LuceneFieldTerms> {
+        self.terms.field(number)
+    }
+
+    /// Looks up a term's postings state.
+    ///
+    /// # Errors
+    /// On malformed blocks.
+    pub fn term_meta(
+        &self,
+        number: u32,
+        term: &[u8],
+    ) -> Result<Option<crate::codec::postings_writer::TermMeta>> {
+        self.terms
+            .field(number)
+            .map_or(Ok(None), |f| self.terms.lookup(f, term))
+    }
+
+    /// Every (term, meta) of the field in dictionary order.
+    ///
+    /// # Errors
+    /// On malformed blocks.
+    pub fn iter_terms(
+        &self,
+        number: u32,
+    ) -> Result<Vec<(Vec<u8>, crate::codec::postings_writer::TermMeta)>> {
+        self.terms
+            .field(number)
+            .map_or_else(|| Ok(Vec::new()), |f| self.terms.iter_terms(f))
     }
 }
 
@@ -688,7 +735,7 @@ fn take8(i: &mut In<'_>) -> Result<[u8; 8]> {
     <[u8; 8]>::try_from(b).map_err(|_| corrupt("truncated meta"))
 }
 
-fn take_bytes<'a>(i: &mut In<'a>, len: usize) -> Result<&'a [u8]> {
+pub fn take_bytes<'a>(i: &mut In<'a>, len: usize) -> Result<&'a [u8]> {
     i.data
         .get(i.pos..i.pos + len)
         .ok_or_else(|| corrupt("truncated data"))

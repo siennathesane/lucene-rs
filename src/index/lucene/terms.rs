@@ -584,8 +584,10 @@ impl LuceneTermsWriter {
         meta.extend_from_slice(&min_term);
         push_vint(&mut meta, u32::try_from(max_term.len()).unwrap_or(u32::MAX));
         meta.extend_from_slice(&max_term);
-        if let Some(PendingEntry::Block(root)) = self.pending.pop()
-            && let Some(mut trie) = root.trie
+        // the FIRST block is the trie root: its floor data references the sibling
+        // blocks of a split top level (Lucene's `pending.get(0)`)
+        if let Some(PendingEntry::Block(root)) = self.pending.first()
+            && let Some(mut trie) = root.trie.clone()
         {
             trie.save(&mut meta, &mut self.index_out);
         }
