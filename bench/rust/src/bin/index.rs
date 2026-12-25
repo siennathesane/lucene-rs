@@ -54,6 +54,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dv_multi = args.iter().any(|a| a == "--dv-multi");
     let stored_numeric = args.iter().any(|a| a == "--stored-numeric");
     let dv_large = args.iter().any(|a| a == "--dv-large");
+    let delete_term = args
+        .iter()
+        .position(|a| a == "--delete-term")
+        .and_then(|p| args.get(p + 1));
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -183,6 +187,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let added = t.elapsed().as_secs_f64();
     if !lucene_mode {
         w.force_merge(1)?;
+    }
+    if let Some(term) = delete_term {
+        // persist a deletions generation (Lucene90 .liv for --lucene-format)
+        w.delete_documents(&lucene_rs::Term::new("body", term.as_str()));
+        w.commit()?;
     }
     w.close()?;
     println!(

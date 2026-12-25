@@ -114,6 +114,16 @@ pub struct LiveDocs {
 }
 
 impl LiveDocs {
+    /// From a `.liv` bit set's raw words (the Lucene90 live docs layout).
+    pub(crate) const fn from_words(words: Vec<u64>, max_doc: u32) -> Self {
+        Self { words, max_doc }
+    }
+
+    /// The raw words (set bit = live), the Lucene90 `.liv` body.
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     #[must_use]
     pub fn all_live(max_doc: u32) -> Self {
         let mut words = vec![u64::MAX; usize_from(max_doc).div_ceil(64)];
