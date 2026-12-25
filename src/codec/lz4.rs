@@ -75,7 +75,10 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
             pos += 1;
         }
     }
-    // trailing literals (the last sequence carries no match)
+    // trailing literals (the last sequence carries no match). When the final match
+    // ends exactly at the input end this is a no-op token (lit 0, no match part);
+    // the Lucene stored-fields writer strips it via [`compress_block`] because
+    // Lucene's streams never carry it and its reader decodes by production size.
     write_literal_run(&mut out, &input[anchor..]);
     out
 }
@@ -141,6 +144,11 @@ pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec
     let mut pos = 0usize;
     loop {
         if pos >= input.len() {
+            // the stream ended right after a match: valid LZ4 when the production
+            // matches the expected length
+            if out.len() == expected_len {
+                return Ok(out);
+            }
             return Err(corrupt("lz4: truncated block"));
         }
         let token = input[pos];
@@ -170,6 +178,14 @@ pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec
         if pos == input.len() {
             // the last sequence: no match part
             return Ok(out);
+        }
+        if pos == input.len() {
+            // the stream ended with a match whose production completes the block
+            // (valid LZ4; Lucene's stored-fields reader decodes such streams)
+            if out.len() == expected_len {
+                return Ok(out);
+            }
+            return Err(corrupt("lz4: truncated literals"));
         }
         // match
         let offset = usize::from(
