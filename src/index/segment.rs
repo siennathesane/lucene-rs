@@ -56,6 +56,9 @@ pub struct SegmentInfo {
     /// The index sort (v6, `.si`): documents are stored in this order. `None` for
     /// insertion order.
     pub(crate) index_sort: Option<Vec<crate::search::SortField>>,
+    /// The segment's files when the writer enumerated them explicitly (Lucene
+    /// format); empty for native segments, whose names follow the extension list.
+    pub(crate) files: Vec<String>,
 }
 
 impl SegmentInfo {
@@ -69,6 +72,9 @@ impl SegmentInfo {
 impl SegmentInfo {
     #[must_use]
     pub fn files(&self) -> Vec<String> {
+        if !self.files.is_empty() {
+            return self.files.clone();
+        }
         EXTENSIONS
             .iter()
             .filter(|&&ext| ext != "dvm" || self.format_version >= 2)
@@ -182,6 +188,7 @@ impl SegmentInfo {
             fields: FieldInfos::default(),
             stats: Vec::new(),
             index_sort: None,
+            files: Vec::new(),
         };
         for _ in 0..n {
             let name = read_string(&mut i, file)?;
@@ -233,6 +240,7 @@ impl SegmentInfo {
                 has_norms,
                 point_kind,
                 vector,
+                dv_multi: false,
             })?;
             if i.read_byte() == 1 {
                 let stats = FieldStats {

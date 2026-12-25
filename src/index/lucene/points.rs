@@ -11,7 +11,6 @@
     clippy::indexing_slicing
 )]
 
-
 use super::*;
 
 pub const BKD_FILE_VERSION: u32 = 1; // Lucene90PointsFormat VERSION_CURRENT
@@ -117,7 +116,7 @@ impl LucenePointsWriter {
     }
 
     /// `Lucene90PointsWriter.finish`: EOF marker, footers ×3, index/data lengths.
-    pub fn close(mut self, dir: &Path, name: &str) -> Result<()> {
+    pub fn finish(mut self) -> Vec<SegmentFile> {
         self.kdm.write_int(u32::MAX); // writeInt(-1): EOF marker
         footer(&mut self.kdi);
         footer(&mut self.kdd);
@@ -126,10 +125,11 @@ impl LucenePointsWriter {
         self.kdm
             .write_long(u64::try_from(self.kdd.buf().len()).unwrap_or(u64::MAX));
         footer(&mut self.kdm);
-        write_synced_lucene(&dir.join(format!("{name}.kdd")), self.kdd.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.kdi")), self.kdi.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.kdm")), self.kdm.buf())?;
-        Ok(())
+        vec![
+            (".kdd".to_string(), self.kdd.buf().to_vec()),
+            (".kdi".to_string(), self.kdi.buf().to_vec()),
+            (".kdm".to_string(), self.kdm.buf().to_vec()),
+        ]
     }
 }
 
@@ -203,7 +203,9 @@ pub fn write_doc_ids(out: &mut LuceneOut, docs: &[u32]) {
         let mut i = one_third * 3;
         while i + 2 < count {
             out.write_long(
-                u64::from(docs[i]) | (u64::from(docs[i + 1]) << 21) | (u64::from(docs[i + 2]) << 42),
+                u64::from(docs[i])
+                    | (u64::from(docs[i + 1]) << 21)
+                    | (u64::from(docs[i + 2]) << 42),
             );
             i += 3;
         }
@@ -250,8 +252,8 @@ pub fn write_ids_as_bit_set(out: &mut LuceneOut, docs: &[u32]) {
     let max = docs[count - 1];
     let offset_words = min >> 6;
     let offset_bits = offset_words << 6;
-    let total_word_count = usize::try_from(max - offset_bits + 1)
-        .map_or(0, |bits| bits.div_ceil(64)); // FixedBitSet.bits2words
+    let total_word_count =
+        usize::try_from(max - offset_bits + 1).map_or(0, |bits| bits.div_ceil(64)); // FixedBitSet.bits2words
     let mut current_word = 0u64;
     let mut current_word_index = 0usize;
     out.write_vint(offset_words);
@@ -398,11 +400,11 @@ pub struct PackCtx<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn recurse_pack_index(
-ctx: &mut PackCtx<'_>,
-min_block_fp: u64,
-is_left: bool,
-leaves_offset: usize,
-num_leaves: usize,
+    ctx: &mut PackCtx<'_>,
+    min_block_fp: u64,
+    is_left: bool,
+    leaves_offset: usize,
+    num_leaves: usize,
 ) -> usize {
     let mut buf: Vec<u8> = Vec::new();
     if num_leaves == 1 {

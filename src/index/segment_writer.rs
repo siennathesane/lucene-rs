@@ -273,6 +273,7 @@ impl SegmentWriter {
             fields,
             stats,
             index_sort,
+            files: Vec::new(),
         };
         // Unsynced: visibility comes with the .si below, durability with the writer's
         // commit() (which fsyncs pending files before publishing segments_N — the NRT
@@ -295,5 +296,113 @@ impl SegmentWriter {
         }
         write("si", &info.encode()?)?; // last: a segment is complete once its .si exists
         Ok(info)
+    }
+}
+
+/// Either on-disk writer behind the one push API that flushes and merges drive:
+/// the segment's files are written by `finish`, and until the Lucene reader lands
+/// only the native format can be read back.
+pub enum SegmentSink {
+    Native(Box<SegmentWriter>),
+    Lucene(Box<crate::index::lucene::LuceneSegmentWriter>),
+}
+
+impl SegmentSink {
+    pub fn new(
+        format: crate::index::lucene::WriteFormat,
+        name: String,
+        max_doc: u32,
+        fields: FieldInfos,
+    ) -> Self {
+        match format {
+            crate::index::lucene::WriteFormat::Native => {
+                Self::Native(Box::new(SegmentWriter::new(name, max_doc, fields)))
+            }
+            crate::index::lucene::WriteFormat::Lucene104 => Self::Lucene(Box::new(
+                crate::index::lucene::LuceneSegmentWriter::new(name, max_doc, fields),
+            )),
+        }
+    }
+
+    pub fn set_stored(&mut self, stored: StoredFieldsWriter) {
+        match self {
+            Self::Native(w) => w.set_stored(stored),
+            Self::Lucene(w) => w.set_stored(stored),
+        }
+    }
+    pub fn set_doc_values(&mut self, columns: Columns) {
+        match self {
+            Self::Native(w) => w.set_doc_values(columns),
+            Self::Lucene(w) => w.set_doc_values(columns),
+        }
+    }
+    pub fn set_points(&mut self, points: PointFields) {
+        match self {
+            Self::Native(w) => w.set_points(points),
+            Self::Lucene(w) => w.set_points(points),
+        }
+    }
+    pub fn set_vectors(&mut self, vectors: std::collections::BTreeMap<u32, Vec<f32>>) {
+        match self {
+            Self::Native(w) => w.set_vectors(vectors),
+            Self::Lucene(w) => w.set_vectors(vectors),
+        }
+    }
+    pub fn set_index_sort(&mut self, sort: Option<&[crate::search::SortField]>) {
+        match self {
+            Self::Native(w) => w.set_index_sort(sort),
+            Self::Lucene(w) => w.set_index_sort(sort),
+        }
+    }
+    pub fn start_field(&mut self, number: u32, norms: Option<&[u8]>) -> Result<()> {
+        match self {
+            Self::Native(w) => w.start_field(number, norms),
+            Self::Lucene(w) => w.start_field(number, norms),
+        }
+    }
+    #[inline]
+    pub fn start_term(&mut self) {
+        match self {
+            Self::Native(w) => w.start_term(),
+            Self::Lucene(w) => w.start_term(),
+        }
+    }
+    #[inline]
+    pub fn start_doc(&mut self, doc: u32, freq: u32) {
+        match self {
+            Self::Native(w) => w.start_doc(doc, freq),
+            Self::Lucene(w) => w.start_doc(doc, freq),
+        }
+    }
+    #[inline]
+    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
+        match self {
+            Self::Native(w) => w.add_position(position, start_offset, end_offset),
+            Self::Lucene(w) => w.add_position(position, start_offset, end_offset),
+        }
+    }
+    #[inline]
+    pub const fn finish_doc(&mut self) {
+        if let Self::Native(w) = self {
+            w.finish_doc();
+        }
+    }
+    pub fn finish_term(&mut self, term: &[u8]) {
+        match self {
+            Self::Native(w) => w.finish_term(term),
+            Self::Lucene(w) => w.finish_term(term),
+        }
+    }
+    pub fn finish_field(&mut self) {
+        match self {
+            Self::Native(w) => w.finish_field(),
+            Self::Lucene(w) => w.finish_field(),
+        }
+    }
+    pub fn finish(self, dir: &Path) -> Result<SegmentInfo> {
+        match self {
+            Self::Native(w) => w.finish(dir),
+            Self::Lucene(w) => w.finish(dir),
+        }
     }
 }
