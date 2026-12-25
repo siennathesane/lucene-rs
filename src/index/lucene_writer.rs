@@ -832,6 +832,7 @@ const DV_TERMS_DICT_BLOCK_SIZE: usize = 1 << DV_TERMS_DICT_BLOCK_SHIFT;
 const DV_REVERSE_INDEX_SHIFT: u32 = 10;
 const DV_NUMERIC_TYPE: u8 = 0;
 const DV_SORTED_TYPE: u8 = 2;
+const DV_BINARY_TYPE: u8 = 1;
 
 /// Lucene90 doc values for the dense single-valued fields this port writes.
 /// Numeric values use the DELTA single-block strategy (always valid; blocks are
@@ -1084,6 +1085,65 @@ impl LuceneDocValuesWriter {
         self.dvm
             .write_long(self.dvd.buf().len() as u64 - addr_start);
         let _ = &mut address_meta;
+    }
+
+    /// `addBinaryField` (dense single-valued): raw concatenation + per-doc
+    /// addresses via `DirectMonotonic` when lengths vary.
+    pub(crate) fn binary(&mut self, field_number: u32, values: &[Vec<u8>]) {
+        self.dvm.write_int(field_number);
+        self.dvm.write_byte(DV_BINARY_TYPE);
+        let start = self.dvd.buf().len() as u64;
+        self.dvm.write_long(start);
+        for v in values {
+            self.dvd.write_bytes(v);
+        }
+        self.dvm
+            .write_long(self.dvd.buf().len() as u64 - start);
+        // dense quad
+        self.dvm.write_long(-1i64 as u64);
+        self.dvm.write_long(0);
+        self.dvm.write_short(u16::MAX - 1);
+        self.dvm.write_byte(u8::MAX);
+        self.dvm
+            .write_int(u32::try_from(values.len()).unwrap_or(u32::MAX));
+        let min_len = values.iter().map(Vec::len).min().unwrap_or(0);
+        let max_len = values.iter().map(Vec::len).max().unwrap_or(0);
+        self.dvm
+            .write_int(u32::try_from(min_len).unwrap_or(u32::MAX));
+        self.dvm
+            .write_int(u32::try_from(max_len).unwrap_or(u32::MAX));
+        if max_len > min_len {
+            let addr_start = self.dvd.buf().len() as u64;
+            self.dvm.write_long(addr_start);
+            self.dvm.write_vint(DV_DIRECT_MONOTONIC_BLOCK_SHIFT);
+            let mut address_meta = LuceneOut::new();
+            let mut address_buffer = LuceneOut::new();
+            {
+                let mut dmw = DmwBytes::new(
+                    &mut address_meta,
+                    &mut address_buffer,
+                    u64::try_from(values.len() + 1).unwrap_or(u64::MAX),
+                    DV_DIRECT_MONOTONIC_BLOCK_SHIFT,
+                );
+                let mut addr = 0u64;
+                dmw.add(addr);
+                for v in values {
+                    addr += v.len() as u64;
+                    dmw.add(addr);
+                }
+                dmw.finish();
+            }
+            self.dvm.append_from(&address_meta);
+            self.dvm.write_long(
+                self.dvd.buf().len() as u64 - addr_start,
+            );
+            let data_start = self.dvd.buf().len() as u64;
+            self.dvd.append_from(&address_buffer);
+            self.dvm.write_long(data_start);
+            self.dvm.write_long(
+                self.dvd.buf().len() as u64 - data_start,
+            );
+        }
     }
 
     /// `.dvm` EOF marker + footer, `.dvd` footer; writes both files.
