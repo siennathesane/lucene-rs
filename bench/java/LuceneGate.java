@@ -145,6 +145,34 @@ public class LuceneGate {
         System.out.println("binaryDv=" + corpus.size());
       }
 
+      // points: 1-D field "n" must visit every doc via PointValues.intersect
+      org.apache.lucene.index.PointValues pv = reader.leaves().get(0).reader().getPointValues("n");
+      if (pv != null) {
+        // count docs via a full-range intersect
+        var counter = new Object() {
+          int hits;
+        };
+        pv.intersect(new org.apache.lucene.index.PointValues.IntersectVisitor() {
+          @Override
+          public void visit(int docID) {
+            counter.hits++;
+          }
+          @Override
+          public void visit(int docID, byte[] packedValue) {
+            counter.hits++;
+          }
+          @Override
+          public org.apache.lucene.index.PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
+            return org.apache.lucene.index.PointValues.Relation.CELL_CROSSES_QUERY;
+          }
+        });
+        if (counter.hits != corpus.size()) {
+          throw new AssertionError("points: intersect hits " + counter.hits + " expected "
+              + corpus.size());
+        }
+        System.out.println("points=" + counter.hits);
+      }
+
       org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);
       org.apache.lucene.index.TermsEnum te = terms.iterator();
       for (String expect : expects) {
