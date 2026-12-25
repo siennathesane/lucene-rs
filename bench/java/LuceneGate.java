@@ -128,6 +128,23 @@ public class LuceneGate {
         System.out.println("sortedDv=" + sdv.getValueCount());
       }
 
+      // binary dv: "bin" must be b{index mod 10000}
+      org.apache.lucene.index.BinaryDocValues bdv =
+          reader.leaves().get(0).reader().getBinaryDocValues("bin");
+      if (bdv != null) {
+        for (int d = 0; d < corpus.size(); d++) {
+          if (bdv.nextDoc() != d) {
+            throw new AssertionError("dv bin: expected doc " + d + " got " + bdv.docID());
+          }
+          String want = String.format("b%04d", d % 10000);
+          String got = bdv.binaryValue().utf8ToString();
+          if (!want.equals(got)) {
+            throw new AssertionError("dv bin: doc " + d + " = " + got + " expected " + want);
+          }
+        }
+        System.out.println("binaryDv=" + corpus.size());
+      }
+
       org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);
       org.apache.lucene.index.TermsEnum te = terms.iterator();
       for (String expect : expects) {

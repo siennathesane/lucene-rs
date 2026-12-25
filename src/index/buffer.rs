@@ -313,6 +313,7 @@ fn write_lucene_doc_values(
         .map(|f| {
             let kind = match f.doc_values {
                 Some(crate::document::DocValuesType::Keyword) => DocValuesKind::Sorted,
+                Some(crate::document::DocValuesType::Binary) => DocValuesKind::Binary,
                 _ => DocValuesKind::Numeric,
             };
             (f.number, kind)
@@ -344,6 +345,19 @@ fn write_lucene_doc_values(
             DocValuesKind::Sorted => {
                 let (ords, unique) = sorted_ords(&dense);
                 dv_writer.sorted(*number, &ords, &unique);
+            }
+            DocValuesKind::Binary => {
+                let values: Vec<Vec<u8>> = dense
+                    .iter()
+                    .map(|row| match row.first() {
+                        Some(crate::index::doc_values::SortValue::Binary(b)) => b.clone(),
+                        Some(crate::index::doc_values::SortValue::Keyword(s)) => {
+                            s.clone().into_bytes()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                dv_writer.binary(*number, &values);
             }
         }
     }
@@ -455,6 +469,7 @@ fn write_lucene_stored(
 enum DocValuesKind {
     Numeric,
     Sorted,
+    Binary,
 }
 
 /// One field's terms in dictionary order with their Lucene postings term states.
@@ -922,7 +937,8 @@ impl DocumentsBuffer {
                     Some(
                         crate::document::DocValuesType::I64
                             | crate::document::DocValuesType::F64
-                            | crate::document::DocValuesType::Keyword,
+                            | crate::document::DocValuesType::Keyword
+                            | crate::document::DocValuesType::Binary,
                     )
                 );
             let supported = indexed_ok
