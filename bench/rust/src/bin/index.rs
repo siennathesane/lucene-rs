@@ -1,4 +1,4 @@
-//! `index <corpus.txt> <index-dir> [--positions] [--doc-values] [--points] [--vectors dim]`:
+//! `index <corpus.txt> <index-dir> [--positions] [--doc-values] [--points[ dense|sparse|dup|wide]] [--vectors dim]`:
 //! one document per line in field `body`, whitespace-tokenized, single segment. With
 //! `--doc-values` each document also carries a numeric doc value `n` (its index) and a
 //! keyword doc value `tag` (`t000`..`t999`); `--vectors dim` adds a knn vector field `vec`,
@@ -31,7 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let offsets = args.iter().any(|a| a == "--offsets");
     let doc_values = args.iter().any(|a| a == "--doc-values");
     let binary_dv = args.iter().any(|a| a == "--binary-dv");
-    let points = args.iter().any(|a| a == "--points");
+    let points_mode = args
+        .iter()
+        .position(|a| a.starts_with("--points"))
+        .map(|p| args.get(p + 1).filter(|v| !v.starts_with("--")).map_or("dense", String::as_str));
     let stored_body = args.iter().any(|a| a == "--stored-body");
     let docs_only = args.iter().any(|a| a == "--docs-only");
     let omit_norms = args.iter().any(|a| a == "--omit-norms");
@@ -62,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
     let config = if lucene_mode {
-        config.write_format(lucene_rs::index::lucene_writer::WriteFormat::Lucene104)
+        config.write_format(lucene_rs::index::lucene::WriteFormat::Lucene104)
     } else {
         config
     };
@@ -110,8 +113,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Store::No,
             ));
         }
-        if points {
-            doc.add(Field::point_i64("n", i64::try_from(docs)?));
+        if let Some(mode) = points_mode {
+            if let Some(v) = lucene_rs_bench::point_value(mode, docs) {
+                doc.add(Field::point_i64("n", v));
+            }
         }
         if let Some(dim) = vectors_dim {
             doc.add(Field::knn_vector(
