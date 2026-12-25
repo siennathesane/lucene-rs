@@ -11,6 +11,7 @@
     clippy::indexing_slicing
 )]
 
+
 use super::*;
 
 pub const BKD_FILE_VERSION: u32 = 1; // Lucene90PointsFormat VERSION_CURRENT
@@ -65,11 +66,12 @@ impl LucenePointsWriter {
         let min_packed = leaves[0].values[0];
         let max_packed = leaves[num_leaves - 1].values[leaves[num_leaves - 1].values.len() - 1];
         let point_count = points.len();
-        // points sort by value, so a document's repeats are not adjacent —
-        // count globally distinct doc ids like Lucene's BKD metadata
-        let mut docs_seen: Vec<u32> = points.iter().map(|(_, d)| *d).collect();
-        docs_seen.sort_unstable();
-        docs_seen.dedup();
+        let mut docs_seen: Vec<u32> = Vec::new();
+        for (_, doc) in &points {
+            if docs_seen.last() != Some(doc) {
+                docs_seen.push(*doc);
+            }
+        }
 
         // data: leaf blocks
         let data_start = self.kdd.buf().len() as u64;
@@ -115,7 +117,7 @@ impl LucenePointsWriter {
     }
 
     /// `Lucene90PointsWriter.finish`: EOF marker, footers ×3, index/data lengths.
-    pub fn finish(mut self) -> Vec<SegmentFile> {
+    pub fn close(mut self, dir: &Path, name: &str) -> Result<()> {
         self.kdm.write_int(u32::MAX); // writeInt(-1): EOF marker
         footer(&mut self.kdi);
         footer(&mut self.kdd);
@@ -124,11 +126,10 @@ impl LucenePointsWriter {
         self.kdm
             .write_long(u64::try_from(self.kdd.buf().len()).unwrap_or(u64::MAX));
         footer(&mut self.kdm);
-        vec![
-            (".kdd".to_string(), self.kdd.buf().to_vec()),
-            (".kdi".to_string(), self.kdi.buf().to_vec()),
-            (".kdm".to_string(), self.kdm.buf().to_vec()),
-        ]
+        write_synced_lucene(&dir.join(format!("{name}.kdd")), self.kdd.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.kdi")), self.kdi.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.kdm")), self.kdm.buf())?;
+        Ok(())
     }
 }
 
@@ -202,9 +203,7 @@ pub fn write_doc_ids(out: &mut LuceneOut, docs: &[u32]) {
         let mut i = one_third * 3;
         while i + 2 < count {
             out.write_long(
-                u64::from(docs[i])
-                    | (u64::from(docs[i + 1]) << 21)
-                    | (u64::from(docs[i + 2]) << 42),
+                u64::from(docs[i]) | (u64::from(docs[i + 1]) << 21) | (u64::from(docs[i + 2]) << 42),
             );
             i += 3;
         }
@@ -251,8 +250,8 @@ pub fn write_ids_as_bit_set(out: &mut LuceneOut, docs: &[u32]) {
     let max = docs[count - 1];
     let offset_words = min >> 6;
     let offset_bits = offset_words << 6;
-    let total_word_count =
-        usize::try_from(max - offset_bits + 1).map_or(0, |bits| bits.div_ceil(64)); // FixedBitSet.bits2words
+    let total_word_count = usize::try_from(max - offset_bits + 1)
+        .map_or(0, |bits| bits.div_ceil(64)); // FixedBitSet.bits2words
     let mut current_word = 0u64;
     let mut current_word_index = 0usize;
     out.write_vint(offset_words);
@@ -399,11 +398,11 @@ pub struct PackCtx<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn recurse_pack_index(
-    ctx: &mut PackCtx<'_>,
-    min_block_fp: u64,
-    is_left: bool,
-    leaves_offset: usize,
-    num_leaves: usize,
+ctx: &mut PackCtx<'_>,
+min_block_fp: u64,
+is_left: bool,
+leaves_offset: usize,
+num_leaves: usize,
 ) -> usize {
     let mut buf: Vec<u8> = Vec::new();
     if num_leaves == 1 {
@@ -437,14 +436,8 @@ pub fn recurse_pack_index(
     while prefix < BKD_BYTES_PER_DIM && split_value[prefix] == ctx.last_split[prefix] {
         prefix += 1;
     }
-    // a split value can equal its parent's entirely (repeated points): the
-    // code carries a zero delta and no suffix byte, like Lucene's
-    // recursePackIndex
-    let mut first_diff_byte_delta = if prefix < BKD_BYTES_PER_DIM {
-        i32::from(split_value[prefix]) - i32::from(ctx.last_split[prefix])
-    } else {
-        0
-    };
+    let mut first_diff_byte_delta =
+        i32::from(split_value[prefix]) - i32::from(ctx.last_split[prefix]);
     // negativeDeltas: the left descent flips the diff so the stored code stays positive
     if ctx.negative_deltas[0] {
         first_diff_byte_delta = -first_diff_byte_delta;

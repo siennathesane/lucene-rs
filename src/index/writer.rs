@@ -61,7 +61,7 @@ pub struct IndexWriterConfig {
     /// Which on-disk format this writer produces (native by default; the Apache
     /// Lucene 10.6.1 formats are under construction — see
     /// [`crate::index::lucene_writer`]).
-    pub write_format: crate::index::lucene_writer::WriteFormat,
+    pub write_format: crate::index::lucene::WriteFormat,
 }
 
 /// What a merge does with soft-deleted documents (Lucene's retention policy).
@@ -91,7 +91,7 @@ impl Default for IndexWriterConfig {
             ),
             index_commit: None,
             commit_user_data: std::collections::BTreeMap::new(),
-            write_format: crate::index::lucene_writer::WriteFormat::Native,
+            write_format: crate::index::lucene::WriteFormat::Native,
         }
     }
 }
@@ -179,7 +179,7 @@ impl IndexWriterConfig {
     /// Selects the on-disk format this writer produces (Lucene's
     /// `IndexWriterConfig` codec choice). The native formats remain the default.
     #[must_use]
-    pub const fn write_format(mut self, format: crate::index::lucene_writer::WriteFormat) -> Self {
+    pub const fn write_format(mut self, format: crate::index::lucene::WriteFormat) -> Self {
         self.write_format = format;
         self
     }
@@ -577,7 +577,7 @@ impl IndexWriter {
         dir: &Path,
         tb: &Arc<Mutex<ThreadBuffer>>,
         index_sort: Option<&[crate::search::SortField]>,
-        write_format: crate::index::lucene_writer::WriteFormat,
+        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<()> {
         let Ok(mut b) = tb.lock() else {
             return Err(Error::Corrupt("thread buffer poisoned".into()));
@@ -592,9 +592,9 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
-        if write_format == crate::index::lucene_writer::WriteFormat::Lucene104 {
+        if write_format == crate::index::lucene::WriteFormat::Lucene104 {
             // Lucene104 mode: native state stays in sync by name/max_doc only
-            let id = crate::index::lucene_writer::segment_id(&name);
+            let id = crate::index::lucene::segment_id(&name);
             let max_doc = buffer.max_doc_snapshot();
             buffer.flush_lucene(dir, &name, &infos, &id)?;
             state.infos.segments.push(SegmentCommitInfo {
@@ -868,7 +868,7 @@ impl IndexWriter {
         dir: &Path,
         soft_deletes: bool,
         index_sort: Option<&[crate::search::SortField]>,
-        write_format: crate::index::lucene_writer::WriteFormat,
+        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<()> {
         if std::env::var_os("FLUSH_DBG").is_some() {
             eprintln!("flush_state_with enter");
@@ -1409,19 +1409,19 @@ impl IndexWriter {
         }
         state.infos.user_data = std::mem::take(&mut state.commit_user_data);
         state.infos.generation = state.infos.generation.saturating_add(1);
-        if self.config.write_format == crate::index::lucene_writer::WriteFormat::Lucene104 {
+        if self.config.write_format == crate::index::lucene::WriteFormat::Lucene104 {
             // Lucene-layout segments_N: segment ids derive deterministically from
             // the segment name (the same derivation flush_lucene used for .si/.fdx)
-            let refs: Vec<crate::index::lucene_writer::LuceneSegmentRef> = state
+            let refs: Vec<crate::index::lucene::LuceneSegmentRef> = state
                 .infos
                 .segments
                 .iter()
                 .map(|seg| {
-                    let id = crate::index::lucene_writer::segment_id(&seg.name);
-                    let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
+                    let id = crate::index::lucene::segment_id(&seg.name);
+                    let files: Vec<String> = crate::index::lucene::lucene_segment_files(
                         &seg.name,
-                        &crate::index::lucene_writer::postings_suffix(0),
-                        crate::index::lucene_writer::SegmentFileFlags {
+                        &crate::index::lucene::postings_suffix(0),
+                        crate::index::lucene::SegmentFileFlags {
                             positions: state
                                 .field_infos
                                 .iter()
@@ -1435,7 +1435,7 @@ impl IndexWriter {
                             points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
                         },
                     );
-                    crate::index::lucene_writer::LuceneSegmentRef {
+                    crate::index::lucene::LuceneSegmentRef {
                         name: &seg.name,
                         id,
                         codec_name: "Lucene104",
@@ -1446,7 +1446,7 @@ impl IndexWriter {
                     }
                 })
                 .collect();
-            crate::index::lucene_writer::write_segments_n(
+            crate::index::lucene::write_segments_n(
                 &self.dir,
                 state.infos.generation,
                 state.infos.counter,
@@ -1514,11 +1514,11 @@ impl IndexWriter {
     fn delete_unreferenced_files(
         state: &WriterState,
         dir: &Path,
-        write_format: crate::index::lucene_writer::WriteFormat,
+        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<()> {
         let mut keep: HashSet<String> = HashSet::new();
         keep.insert(WRITE_LOCK.to_string());
-        let lucene = write_format == crate::index::lucene_writer::WriteFormat::Lucene104;
+        let lucene = write_format == crate::index::lucene::WriteFormat::Lucene104;
         // Non-deleted commit points keep their files; a deleted commit's files go at
         // this cleanup (Lucene's IndexFileDeleter drops deleted commit points).
         for commit in &state.commits {
@@ -1526,10 +1526,10 @@ impl IndexWriter {
                 keep.insert(commit.segments_file_name());
                 if lucene {
                     for seg in &state.infos.segments {
-                        keep.extend(crate::index::lucene_writer::lucene_segment_files(
+                        keep.extend(crate::index::lucene::lucene_segment_files(
                             &seg.name,
-                            &crate::index::lucene_writer::postings_suffix(0),
-                            crate::index::lucene_writer::SegmentFileFlags {
+                            &crate::index::lucene::postings_suffix(0),
+                            crate::index::lucene::SegmentFileFlags {
                                 positions: state
                                     .field_infos
                                     .iter()
@@ -1558,10 +1558,10 @@ impl IndexWriter {
         let mut unknown = Vec::new();
         for s in &state.infos.segments {
             if lucene {
-                keep.extend(crate::index::lucene_writer::lucene_segment_files(
+                keep.extend(crate::index::lucene::lucene_segment_files(
                     &s.name,
-                    &crate::index::lucene_writer::postings_suffix(0),
-                    crate::index::lucene_writer::SegmentFileFlags {
+                    &crate::index::lucene::postings_suffix(0),
+                    crate::index::lucene::SegmentFileFlags {
                         positions: state
                             .field_infos
                             .iter()
