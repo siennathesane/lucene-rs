@@ -339,21 +339,21 @@ impl IndexCommit {
 
     /// Like [`Self::from_infos`], taking each segment's files from `written` (the
     /// lists the writer recorded as it laid the segments out) and falling back to
-    /// the segment's `.si` base set for segments it does not know.
+    /// the native extension set for segments it does not know.
     pub(crate) fn from_infos_with(
         dir: &Path,
         generation: u64,
         infos: &SegmentInfos,
         written: &HashMap<String, Vec<String>>,
     ) -> Self {
-        let mut files = vec![crate::index::lucene::lucene_segments_file(generation)];
+        let mut files = vec![segments_file(generation)];
         for s in &infos.segments {
-            let mut segment_files = written.get(&s.name).cloned().unwrap_or_default();
-            if segment_files.is_empty() {
-                segment_files =
-                    crate::index::lucene::read_si_files(dir, &s.name).unwrap_or_default();
-            }
-            files.extend(segment_files);
+            files.extend(
+                written
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| segment_files(s)),
+            );
         }
         Self {
             dir: dir.to_path_buf(),

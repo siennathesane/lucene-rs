@@ -20,14 +20,14 @@ pub const VECTORS_FORMAT: &str = "Lucene99HnswVectorsFormat";
 /// `Lucene99HnswVectorsFormat.HNSW_GRAPH_THRESHOLD`: segments whose expected search
 /// effort stays below it get no graph.
 const GRAPH_THRESHOLD: f64 = 100.0;
-pub const FLAT_DATA_CODEC: &str = "Lucene99FlatVectorsFormatData";
-pub const FLAT_META_CODEC: &str = "Lucene99FlatVectorsFormatMeta";
-pub const GRAPH_INDEX_CODEC: &str = "Lucene99HnswVectorsFormatIndex";
-pub const GRAPH_META_CODEC: &str = "Lucene99HnswVectorsFormatMeta";
-pub const FLAT_VERSION: u32 = 0;
-pub const GRAPH_VERSION: u32 = 1;
+const FLAT_DATA_CODEC: &str = "Lucene99FlatVectorsFormatData";
+const FLAT_META_CODEC: &str = "Lucene99FlatVectorsFormatMeta";
+const GRAPH_INDEX_CODEC: &str = "Lucene99HnswVectorsFormatIndex";
+const GRAPH_META_CODEC: &str = "Lucene99HnswVectorsFormatMeta";
+const FLAT_VERSION: u32 = 0;
+const GRAPH_VERSION: u32 = 1;
 /// `VectorEncoding.FLOAT32`.
-pub const FLOAT32: u32 = 1;
+const FLOAT32: u32 = 1;
 /// `DirectMonotonicWriter` block shift of both formats.
 const OFFSET_BLOCK_SHIFT: u32 = 16;
 
@@ -60,9 +60,6 @@ fn builds_graph(count: usize) -> bool {
 }
 
 pub struct LuceneVectorsWriter {
-    /// HNSW group writers include the graph (`.vex`/`.vem`); the raw float
-    /// delegate of the quantized format is flat-only (`Lucene99FlatVectorsFormat`).
-    pub graph: bool,
     pub vec: LuceneOut,
     pub vemf: LuceneOut,
     pub vex: LuceneOut,
@@ -80,7 +77,6 @@ impl LuceneVectorsWriter {
         let mut vem = LuceneOut::new();
         index_header(&mut vem, GRAPH_META_CODEC, GRAPH_VERSION, id, suffix);
         Self {
-            graph: true,
             vec,
             vemf,
             vex,
@@ -111,9 +107,7 @@ impl LuceneVectorsWriter {
         }
         let ordinal = similarity_ordinal(sim);
         self.write_flat(number, ordinal, dim, count, vectors);
-        if self.graph {
-            self.write_graph(number, sim, ordinal, dim, count, vectors);
-        }
+        self.write_graph(number, sim, ordinal, dim, count, vectors);
         Ok(())
     }
 
@@ -260,18 +254,15 @@ impl LuceneVectorsWriter {
         self.vemf.write_int(u32::MAX);
         self.vemf.footer();
         self.vec.footer();
-        let mut files = vec![
+        self.vem.write_int(u32::MAX);
+        self.vem.footer();
+        self.vex.footer();
+        vec![
             (".vec".to_string(), self.vec.buf().to_vec()),
             (".vemf".to_string(), self.vemf.buf().to_vec()),
-        ];
-        if self.graph {
-            self.vem.write_int(u32::MAX);
-            self.vem.footer();
-            self.vex.footer();
-            files.push((".vem".to_string(), self.vem.buf().to_vec()));
-            files.push((".vex".to_string(), self.vex.buf().to_vec()));
-        }
-        files
+            (".vem".to_string(), self.vem.buf().to_vec()),
+            (".vex".to_string(), self.vex.buf().to_vec()),
+        ]
     }
 }
 
