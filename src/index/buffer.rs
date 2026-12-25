@@ -176,13 +176,13 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
 /// freqs and (when present) positions/offsets stream into the shared postings
 /// writer; terms come back in dictionary order.
 fn encode_lucene_postings(
-    postings: &mut crate::index::lucene_writer::LucenePostingsWriter,
+    postings: &mut crate::index::lucene::LucenePostingsWriter,
     fields: &[Option<FieldBuffer>],
 ) -> FieldTerms {
     let mut field_terms: FieldTerms = Vec::new();
     for (field_number, field_buffer) in fields.iter().enumerate() {
         let Some(fb) = field_buffer else { continue };
-        postings.set_field(crate::index::lucene_writer::FieldModes {
+        postings.set_field(crate::index::lucene::FieldModes {
             freqs: fb.has_freqs,
             positions: fb.has_positions,
             offsets: fb.has_offsets,
@@ -191,7 +191,7 @@ fn encode_lucene_postings(
         let mut order: Vec<(Box<[u8]>, u32)> =
             fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
         order.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut rows: Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)> = Vec::new();
+        let mut rows: Vec<(Vec<u8>, crate::index::lucene::TermMeta)> = Vec::new();
         for (term, term_slot) in order {
             let tb = &fb.terms[term_slot as usize];
             // native chains are interleaved per doc: delta, freq, positions...
@@ -287,7 +287,7 @@ fn write_lucene_norms(
     if normed.is_empty() {
         return Ok(());
     }
-    let mut norms_writer = crate::index::lucene_writer::LuceneNormsWriter::new(id);
+    let mut norms_writer = crate::index::lucene::LuceneNormsWriter::new(id);
     for (number, norms) in &normed {
         norms_writer.add_field(*number, max_doc, norms);
     }
@@ -322,7 +322,7 @@ fn write_lucene_doc_values(
     if dv_fields.is_empty() {
         return Ok(());
     }
-    let mut dv_writer = crate::index::lucene_writer::LuceneDocValuesWriter::new(id);
+    let mut dv_writer = crate::index::lucene::LuceneDocValuesWriter::new(id);
     for (number, kind) in &dv_fields {
         let dense = dense_column(columns, *number, max_doc);
         match kind {
@@ -432,7 +432,7 @@ fn write_lucene_points(
     if point_fields.is_empty() {
         return Ok(());
     }
-    let mut points_writer = crate::index::lucene_writer::LucenePointsWriter::new(id);
+    let mut points_writer = crate::index::lucene::LucenePointsWriter::new(id);
     for (number, pts) in &point_fields {
         points_writer.write_field(*number, pts.clone());
     }
@@ -442,7 +442,7 @@ fn write_lucene_points(
 /// Streams each buffered record's stored values into the Lucene90 chunk writer,
 /// re-tagging them with Lucene90's per-type tags (`STRING`/`BYTE_ARR`/`LONG`/`DOUBLE`).
 fn write_lucene_stored(
-    stored: &mut crate::index::lucene_writer::LuceneStoredFieldsWriter,
+    stored: &mut crate::index::lucene::LuceneStoredFieldsWriter,
     records: &[Vec<u8>],
 ) -> Result<()> {
     for record in records {
@@ -493,7 +493,7 @@ enum DocValuesKind {
 }
 
 /// One field's terms in dictionary order with their Lucene postings term states.
-type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)>)>;
+type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene::TermMeta)>)>;
 
 /// Builds the terms-dictionary trio for one field: `.tip`/`.tmd` headers, the
 /// postings TERMS header + block size in `.tmd`, the field's blocks, and the
@@ -501,7 +501,7 @@ type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)
 /// Everything `write_lucene_terms` needs about one field's terms.
 struct FieldTermsInput<'a> {
     field_number: u32,
-    rows: &'a [(Vec<u8>, crate::index::lucene_writer::TermMeta)],
+    rows: &'a [(Vec<u8>, crate::index::lucene::TermMeta)],
     docs_seen: u32,
     has_freqs: bool,
 }
@@ -513,33 +513,33 @@ fn write_lucene_terms(
     id: &[u8; 16],
     field: &FieldTermsInput<'_>,
 ) -> Result<()> {
-    let mut index_out = crate::index::lucene_writer::LuceneOut::new();
-    let mut meta_out = crate::index::lucene_writer::LuceneOut::new();
-    crate::index::lucene_writer::index_header(
+    let mut index_out = crate::index::lucene::LuceneOut::new();
+    let mut meta_out = crate::index::lucene::LuceneOut::new();
+    crate::index::lucene::index_header(
         &mut index_out,
-        crate::index::lucene_writer::TERMS_INDEX_CODEC,
-        crate::index::lucene_writer::TERMS_VERSION,
+        crate::index::lucene::TERMS_INDEX_CODEC,
+        crate::index::lucene::TERMS_VERSION,
         id,
         suffix,
     );
-    crate::index::lucene_writer::index_header(
+    crate::index::lucene::index_header(
         &mut meta_out,
-        crate::index::lucene_writer::TERMS_META_CODEC,
-        crate::index::lucene_writer::TERMS_VERSION,
+        crate::index::lucene::TERMS_META_CODEC,
+        crate::index::lucene::TERMS_VERSION,
         id,
         suffix,
     );
     // postings TERMS header + block size live in .tmd
-    crate::index::lucene_writer::index_header(
+    crate::index::lucene::index_header(
         &mut meta_out,
-        crate::index::lucene_writer::TERMS_CODEC,
-        crate::index::lucene_writer::POSTINGS_VERSION,
+        crate::index::lucene::TERMS_CODEC,
+        crate::index::lucene::POSTINGS_VERSION,
         id,
         suffix,
     );
-    meta_out.write_vint(crate::index::lucene_writer::P_BLOCK as u32);
+    meta_out.write_vint(crate::index::lucene::P_BLOCK as u32);
 
-    let mut field_writer = crate::index::lucene_writer::LuceneFieldTermsWriter::new(
+    let mut field_writer = crate::index::lucene::LuceneFieldTermsWriter::new(
         field.field_number,
         id,
         suffix,
@@ -549,12 +549,12 @@ fn write_lucene_terms(
     field_writer.finish_tim();
     meta_out.write_vint(1); // field count
     meta_out.write_bytes(&field_meta);
-    crate::index::lucene_writer::finish_terms_close(
+    crate::index::lucene::finish_terms_close(
         &mut index_out,
         &mut meta_out,
         field_writer.tim_buf(),
     );
-    crate::index::lucene_writer::write_terms_files(
+    crate::index::lucene::write_terms_files(
         dir,
         postings_base,
         field_writer.tim_buf(),
@@ -992,9 +992,9 @@ impl DocumentsBuffer {
 
         // per-field postings dispatch: every field joins the first Lucene104 group,
         // so the postings/terms files carry the `Lucene104_0` segment suffix
-        let suffix = crate::index::lucene_writer::postings_suffix(0);
+        let suffix = crate::index::lucene::postings_suffix(0);
         let postings_base = format!("{name}_{suffix}");
-        let mut postings = crate::index::lucene_writer::LucenePostingsWriter::new(id, &suffix);
+        let mut postings = crate::index::lucene::LucenePostingsWriter::new(id, &suffix);
         let field_terms = encode_lucene_postings(&mut postings, &self.fields);
         postings.close(dir, &postings_base)?;
 
@@ -1027,12 +1027,12 @@ impl DocumentsBuffer {
             &self.columns,
             infos,
             self.max_doc,
-            &crate::index::lucene_writer::dv_suffix(0),
+            &crate::index::lucene::dv_suffix(0),
         )?;
 
         // stored fields: decode each buffered record into the chunk writer; the
         // Lucene90 per-value tags mirror our native ones for text/bytes/long/double
-        let mut stored = crate::index::lucene_writer::LuceneStoredFieldsWriter::new(name, id);
+        let mut stored = crate::index::lucene::LuceneStoredFieldsWriter::new(name, id);
         write_lucene_stored(&mut stored, self.stored.records())?;
         stored.close(dir, name)?;
 
@@ -1041,10 +1041,10 @@ impl DocumentsBuffer {
         write_lucene_points(dir, name, id, &self.points)?;
 
         // .si (Lucene99SegmentInfoFormat) with the stored-format mode attribute
-        let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
+        let files: Vec<String> = crate::index::lucene::lucene_segment_files(
             name,
             &suffix,
-            crate::index::lucene_writer::SegmentFileFlags {
+            crate::index::lucene::SegmentFileFlags {
                 positions: infos.iter().any(|f| f.index_options.has_positions()),
                 offsets: infos.iter().any(|f| f.index_options.has_offsets()),
                 norms: infos.iter().any(|f| f.has_norms),
@@ -1052,7 +1052,7 @@ impl DocumentsBuffer {
                 points: infos.iter().any(|f| f.point_kind.is_some()),
             },
         );
-        crate::index::lucene_writer::write_si_with_attributes(
+        crate::index::lucene::write_si_with_attributes(
             dir,
             name,
             id,
@@ -1063,9 +1063,9 @@ impl DocumentsBuffer {
                 "BEST_SPEED".to_string(),
             )],
         )?;
-        crate::index::lucene_writer::write_fnm(dir, name, id, infos)?;
+        crate::index::lucene::write_fnm(dir, name, id, infos)?;
 
-        Ok(crate::index::lucene_writer::segment_id(name))
+        Ok(crate::index::lucene::segment_id(name))
     }
 }
 

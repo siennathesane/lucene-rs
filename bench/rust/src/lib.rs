@@ -12,6 +12,26 @@ use lucene_rs::{BooleanQuery, PhraseQuery, Query};
 
 pub const FIELD: &str = "body";
 
+/// The point value of document `i` under an `index --points-mode` (mirrored by
+/// `PointsGate.java`): `dense` (the doc id), `sparse` (every third doc), `dup`
+/// (100 distinct values), `wide` (hash-scattered over the whole i64 range).
+#[must_use]
+pub fn point_value(mode: &str, i: u64) -> Option<i64> {
+    match mode {
+        "sparse" => (i % 3 == 0).then_some(i64::try_from(i).unwrap_or(i64::MAX)),
+        "dup" => Some(i64::try_from(i % 100).unwrap_or(0)),
+        "wide" => Some(splitmix64(i)),
+        _ => Some(i64::try_from(i).unwrap_or(i64::MAX)),
+    }
+}
+
+fn splitmix64(x: u64) -> i64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    i64::from_le_bytes((z ^ (z >> 31)).to_le_bytes())
+}
+
 /// One line of a query file: `KIND<TAB>space separated terms`, KIND in TERM, AND, OR, PHRASE.
 pub struct BenchQuery {
     pub kind: String,
