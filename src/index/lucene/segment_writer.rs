@@ -215,11 +215,6 @@ impl LuceneSegmentWriter {
     /// Assembles every file of the segment and writes them (unsynced; the commit's
     /// fsync pass makes them durable), the `.si` last.
     pub fn finish(mut self, dir: &Path) -> Result<SegmentInfo> {
-        if !self.vectors.is_empty() {
-            return Err(Error::IllegalArgument(
-                "the Lucene write format does not support vector fields yet".into(),
-            ));
-        }
         let (id, max_doc) = (self.id, self.max_doc);
         let mut files: Vec<SegmentFile> = Vec::new();
         for (ext, bytes) in self.postings.finish() {
@@ -234,6 +229,7 @@ impl LuceneSegmentWriter {
         let mut mentioned = self.indexed.clone();
         mentioned.extend(self.columns.keys().copied());
         mentioned.extend(self.points.keys().copied());
+        mentioned.extend(self.vectors.keys().copied());
         files.extend(doc_values_files(&id, &self.schema, &self.columns, max_doc));
         files.extend(stored_files(
             &self.name,
@@ -250,6 +246,7 @@ impl LuceneSegmentWriter {
             &self.field_norms,
         ));
         files.extend(points_files(&id, &self.points));
+        files.extend(vector_files(&id, &self.schema, &self.vectors, max_doc)?);
 
         let mut segment_fields = FieldInfos::default();
         for number in &mentioned {
@@ -470,6 +467,36 @@ fn points_files(id: &[u8; 16], points: &PointFields) -> Vec<SegmentFile> {
         writer.write_field(*number, pts);
     }
     writer.finish()
+}
+
+/// Vector files for every dense vector field with a value in this segment.
+fn vector_files(
+    id: &[u8; 16],
+    schema: &FieldInfos,
+    vectors: &BTreeMap<u32, Vec<f32>>,
+    max_doc: u32,
+) -> Result<Vec<SegmentFile>> {
+    let dense: Vec<(&u32, &Vec<f32>)> = vectors
+        .iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect();
+    if dense.is_empty() {
+        return Ok(Vec::new());
+    }
+    let suffix = vectors_suffix(0);
+    let mut writer = LuceneVectorsWriter::new(id, &suffix);
+    for (number, rows) in dense {
+        let (dim, sim) = schema
+            .by_number(*number)
+            .and_then(|info| info.vector)
+            .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+        writer.add_field(*number, sim, dim, max_doc, rows)?;
+    }
+    Ok(writer
+        .finish()
+        .into_iter()
+        .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes))
+        .collect())
 }
 
 fn tag_to_lucene(tag: u8) -> Result<u8> {
