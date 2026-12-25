@@ -1080,10 +1080,11 @@ impl IndexWriter {
         } else {
             state.infos.write(&self.dir)?;
         }
-        let commit = crate::index::commit::IndexCommit::from_infos(
+        let commit = crate::index::commit::IndexCommit::from_infos_with(
             &self.dir,
             state.infos.generation,
             &state.infos,
+            &state.segment_files,
         );
         state.commits.push(commit);
         self.config.index_deletion_policy.on_commit(&state.commits);
@@ -1133,53 +1134,18 @@ impl IndexWriter {
         for commit in &state.commits {
             if !commit.is_deleted() {
                 keep.insert(commit.segments_file_name());
-                if lucene {
-                    for seg in &state.infos.segments {
-                        keep.extend(crate::index::lucene::lucene_segment_files(
-                            &seg.name,
-                            &crate::index::lucene::postings_suffix(0),
-                            crate::index::lucene::SegmentFileFlags {
-                                positions: state
-                                    .field_infos
-                                    .iter()
-                                    .any(|f| f.index_options.has_positions()),
-                                offsets: state
-                                    .field_infos
-                                    .iter()
-                                    .any(|f| f.index_options.has_offsets()),
-                                norms: state.field_infos.iter().any(|f| f.has_norms),
-                                doc_values: state
-                                    .field_infos
-                                    .iter()
-                                    .any(|f| f.doc_values.is_some()),
-                                points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
-                            },
-                        ));
-                    }
-                } else {
-                    keep.extend(commit.file_names().iter().cloned());
-                }
+                keep.extend(commit.file_names().iter().cloned());
             }
         }
+        // Lucene segments list their files as written (which tiers a segment carries
+        // varies per segment); a segment without a recorded list keeps every file of
+        // its name rather than risking the loss of a tier
+        let mut unknown = Vec::new();
         for s in &state.infos.segments {
-            if lucene {
-                keep.extend(crate::index::lucene::lucene_segment_files(
-                    &s.name,
-                    &crate::index::lucene::postings_suffix(0),
-                    crate::index::lucene::SegmentFileFlags {
-                        positions: state
-                            .field_infos
-                            .iter()
-                            .any(|f| f.index_options.has_positions()),
-                        offsets: state
-                            .field_infos
-                            .iter()
-                            .any(|f| f.index_options.has_offsets()),
-                        norms: state.field_infos.iter().any(|f| f.has_norms),
-                        doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
-                        points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
-                    },
-                ));
+            if let Some(files) = lucene.then(|| state.segment_files.get(&s.name)).flatten() {
+                keep.extend(files.iter().cloned());
+            } else if lucene {
+                unknown.push(s.name.clone());
             } else {
                 keep.extend(segment_files(s));
             }
@@ -1188,7 +1154,10 @@ impl IndexWriter {
             let name = e?.file_name().to_string_lossy().into_owned();
             let ours =
                 name.starts_with('_') || name.starts_with(PREFIX) || name.starts_with("pending_");
-            if ours && !keep.contains(&name) {
+            let unlisted = unknown.iter().any(|segment| {
+                name.starts_with(&format!("{segment}.")) || name.starts_with(&format!("{segment}_"))
+            });
+            if ours && !unlisted && !keep.contains(&name) {
                 let _ = fs::remove_file(dir.join(&name)); // may fail on Windows if open
             }
         }

@@ -90,7 +90,8 @@ pub fn write_vint15(out: &mut LuceneOut, v: u32) {
 
 pub fn num_group_bytes(v: i32) -> usize {
     let v = u32::try_from(v).unwrap_or(u32::MAX);
-    4 - usize::try_from(v.leading_zeros() / 8).unwrap_or(0)
+    // `v | 1` keeps zero at one byte
+    4 - usize::try_from((v | 1).leading_zeros() / 8).unwrap_or(0)
 }
 
 /// `GroupVIntUtil.writeGroupVInts`: groups of 4 values behind one control byte
@@ -951,6 +952,21 @@ mod postings_tests {
             std::fs::write(dir.join(format!("{name}{ext}")), bytes).unwrap();
         }
         doc_len
+    }
+
+    /// A neighbor list can start at node 0, and a zero value still takes one byte
+    /// (`numBytes(v) = 4 - (numberOfLeadingZeros(v | 1) >> 3)`).
+    #[test]
+    fn group_vints_encode_zero_in_one_byte() {
+        assert_eq!(num_group_bytes(0), 1);
+        assert_eq!(num_group_bytes(0xFF), 1);
+        assert_eq!(num_group_bytes(0x100), 2);
+        assert_eq!(num_group_bytes(0x1_0000), 3);
+        assert_eq!(num_group_bytes(0x1_00_00_00), 4);
+        let mut out = LuceneOut::new();
+        write_group_vints(&mut out, &[0, 17, 2, 88, 5]);
+        // control byte 0 (four one-byte values), then a vint tail
+        assert_eq!(out.buf(), &[0x00, 0, 17, 2, 88, 5]);
     }
 
     #[test]
