@@ -1418,6 +1418,7 @@ mod tests {
                 has_norms: false,
                 point_kind: None,
                 vector: None,
+                dv_multi: false,
             })
             .expect("insert");
         fields
@@ -1579,6 +1580,7 @@ mod tests {
                     has_norms: false,
                     point_kind: None,
                     vector: None,
+                    dv_multi: false,
                 })
                 .unwrap();
         }

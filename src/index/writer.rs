@@ -215,6 +215,9 @@ struct WriterState {
     /// (Lucene's `IndexFileDeleter` commit points): cleanup keeps the files of commits
     /// that are not deleted.
     commits: Vec<crate::index::commit::IndexCommit>,
+    /// The files of each segment written by THIS writer session (Lucene-format
+    /// segments enumerate their files explicitly).
+    segment_files: HashMap<String, Vec<String>>,
     /// User data carried into the next commit (Lucene's live commit data).
     commit_user_data: std::collections::BTreeMap<String, String>,
     changed: bool,
@@ -331,6 +334,7 @@ impl IndexWriter {
                 pending_segments: Vec::new(),
                 pending_liv: Vec::new(),
                 commits: Vec::new(),
+                segment_files: HashMap::new(),
                 commit_user_data,
                 changed,
             }),
@@ -532,38 +536,12 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
-        if write_format == crate::index::lucene::WriteFormat::Lucene104 {
-            // Lucene104 mode: native state stays in sync by name/max_doc only
-            let id = crate::index::lucene::segment_id(&name);
-            let max_doc = buffer.max_doc_snapshot();
-            buffer.flush_lucene(dir, &name, &infos, &id)?;
-            state.infos.segments.push(SegmentCommitInfo {
-                name: name.clone(),
-                max_doc,
-                del_gen: 0,
-                del_count: 0,
-                soft_del_gen: 0,
-                soft_del_count: 0,
-            });
-            state.pending_segments.push(name.clone());
-            state.changed = true;
-            for (term, upto) in b.pending_deletes.drain(..) {
-                state
-                    .pending_deletes
-                    .push((term, upto, Some(name.clone()), Vec::new()));
-            }
-            // the shared schema must learn this buffer's fields (positions/freqs
-            // flags drive the segment file lists at commit + cleanup)
-            for f in infos.iter() {
-                state.field_infos.insert(f.clone())?;
-            }
-            b.field_infos = Some(state.field_infos.clone());
-            let _ = id;
-            return Ok(());
-        }
-        let info = buffer.flush(dir, name.clone(), &infos, index_sort)?;
+        let info = buffer.flush(dir, name.clone(), &infos, index_sort, write_format)?;
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;
+        }
+        if !info.files.is_empty() {
+            state.segment_files.insert(name.clone(), info.files.clone());
         }
         state.infos.segments.push(SegmentCommitInfo {
             name: name.clone(),
@@ -924,8 +902,14 @@ impl IndexWriter {
             &state.field_infos,
             retain,
             config.index_sort.as_deref(),
+            config.write_format,
         )?;
         let soft = merged.as_ref().and_then(|(_, soft)| soft.clone());
+        if let Some((info, _)) = merged.as_ref()
+            && !info.files.is_empty()
+        {
+            state.segment_files.insert(name.clone(), info.files.clone());
+        }
         state.infos.segments.splice(
             range,
             merged.as_ref().map(|(info, soft)| SegmentCommitInfo {
@@ -1064,23 +1048,11 @@ impl IndexWriter {
                 .iter()
                 .map(|seg| {
                     let id = crate::index::lucene::segment_id(&seg.name);
-                    let files: Vec<String> = crate::index::lucene::lucene_segment_files(
-                        &seg.name,
-                        &crate::index::lucene::postings_suffix(0),
-                        crate::index::lucene::SegmentFileFlags {
-                            positions: state
-                                .field_infos
-                                .iter()
-                                .any(|f| f.index_options.has_positions()),
-                            offsets: state
-                                .field_infos
-                                .iter()
-                                .any(|f| f.index_options.has_offsets()),
-                            norms: state.field_infos.iter().any(|f| f.has_norms),
-                            doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
-                            points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
-                        },
-                    );
+                    let files: Vec<String> = state
+                        .segment_files
+                        .get(&seg.name)
+                        .cloned()
+                        .unwrap_or_default();
                     crate::index::lucene::LuceneSegmentRef {
                         name: &seg.name,
                         id,

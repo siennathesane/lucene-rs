@@ -12,7 +12,7 @@ use crate::index::doc_values::{Columns, DvKey, SortValue, compare_keys};
 use crate::index::field_infos::{FieldInfo, FieldInfos};
 use crate::index::live_docs::SoftDeletes;
 use crate::index::segment::{SegmentInfo, SegmentReader};
-use crate::index::segment_writer::SegmentWriter;
+use crate::index::segment_writer::SegmentSink;
 use crate::index::stored::StoredFieldsWriter;
 use crate::index::terms::TermsIter;
 use crate::num::usize_from;
@@ -285,13 +285,14 @@ pub(crate) fn merge_segments(
     infos: &FieldInfos,
     retain_soft: bool,
     index_sort: Option<&[SortField]>,
+    write_format: crate::index::lucene::WriteFormat,
 ) -> Result<Option<(SegmentInfo, Option<SoftDeletes>)>> {
     let (maps, max_doc, merged_soft) = doc_maps(readers, retain_soft, index_sort)?;
     let merged_soft = (retain_soft && merged_soft.num_marked() > 0).then_some(merged_soft);
     if max_doc == 0 {
         return Ok(None);
     }
-    let mut w = SegmentWriter::new(name, max_doc, infos.clone());
+    let mut w = SegmentSink::new(write_format, name, max_doc, infos.clone());
     w.set_index_sort(index_sort);
     for info in infos.iter() {
         if info.index_options == IndexOptions::None {

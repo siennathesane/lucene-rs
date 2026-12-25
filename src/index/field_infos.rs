@@ -17,6 +17,10 @@ pub struct FieldInfo {
     pub point_kind: Option<DocValuesType>,
     /// The field carries a dense knn vector: dimension and similarity.
     pub vector: Option<(u32, VectorSim)>,
+    /// Some document of the field carries more than one doc value (Lucene's
+    /// `SORTED_NUMERIC`/`SORTED_SET` against `NUMERIC`/`SORTED`/`BINARY`). Fixed
+    /// for the whole index once any segment was written.
+    pub dv_multi: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,8 +92,21 @@ impl FieldInfos {
             has_norms: ft.is_indexed() && !ft.omit_norms,
             point_kind: ft.point_kind,
             vector: ft.vector,
+            dv_multi: false,
         })?;
         Ok(number)
+    }
+
+    /// Records that the field is multi-valued (Lucene's `SORTED_NUMERIC` /
+    /// `SORTED_SET` doc values kinds).
+    pub(crate) fn mark_multi(&mut self, number: u32) {
+        if let Some(info) = self
+            .by_number
+            .get_mut(usize_from(number))
+            .and_then(Option::as_mut)
+        {
+            info.dv_multi = true;
+        }
     }
 }
 
@@ -135,5 +152,6 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
     merged.doc_values = a.doc_values.or(b.doc_values);
     merged.point_kind = a.point_kind.or(b.point_kind);
     merged.vector = a.vector.or(b.vector);
+    merged.dv_multi = a.dv_multi || b.dv_multi;
     Ok(merged)
 }

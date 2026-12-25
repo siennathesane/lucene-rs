@@ -524,6 +524,7 @@ mod tests {
                 has_norms: false,
                 point_kind: Some(DocValuesType::I64),
                 vector: None,
+                dv_multi: false,
             })
             .unwrap();
         fields
@@ -592,6 +593,7 @@ mod narrow_probe {
                 has_norms: false,
                 point_kind: Some(DocValuesType::I64),
                 vector: None,
+                dv_multi: false,
             })
             .unwrap();
         let parsed = parse(&bytes, &fields_meta).unwrap();

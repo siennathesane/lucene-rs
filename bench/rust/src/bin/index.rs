@@ -3,6 +3,12 @@
 //! `--doc-values` each document also carries a numeric doc value `n` (its index) and a
 //! keyword doc value `tag` (`t000`..`t999`); `--vectors dim` adds a knn vector field `vec`,
 //! matching `bench/java/Indexer.java`.
+//!
+//! Lucene-format gates (`FieldsGate.java`) additionally use `--title` (a second indexed,
+//! stored text field), `--dv-sparse` (`n`/`tag` on every third document only),
+//! `--dv-multi` (multi-valued `nums`/`tags`), `--dv-large` (3000-term keyword `cat`),
+//! `--stored-numeric` (stored long,
+//! double and bytes); all shapes mirror `bench/rust/src/lib.rs`.
 
 // A measurement tool: casts and unchecked arithmetic on the hot indexing loop are fine here.
 #![allow(
@@ -34,11 +40,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let points_mode = args
         .iter()
         .position(|a| a.starts_with("--points"))
-        .map(|p| args.get(p + 1).filter(|v| !v.starts_with("--")).map_or("dense", String::as_str));
+        .map(|p| {
+            args.get(p + 1)
+                .filter(|v| !v.starts_with("--"))
+                .map_or("dense", String::as_str)
+        });
     let stored_body = args.iter().any(|a| a == "--stored-body");
     let docs_only = args.iter().any(|a| a == "--docs-only");
     let omit_norms = args.iter().any(|a| a == "--omit-norms");
     let sort_key = args.iter().any(|a| a == "--sort-key");
+    let title = args.iter().any(|a| a == "--title");
+    let dv_sparse = args.iter().any(|a| a == "--dv-sparse");
+    let dv_multi = args.iter().any(|a| a == "--dv-multi");
+    let stored_numeric = args.iter().any(|a| a == "--stored-numeric");
+    let dv_large = args.iter().any(|a| a == "--dv-large");
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -84,7 +99,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let w = IndexWriter::open(dir, config)?;
     let mut docs = 0u64;
     for line in std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(corpus)?).lines() {
-        let mut doc = Document::new().with(Field::new(FIELD, line?, field_type));
+        let line = line?;
+        let mut doc = Document::new().with(Field::new(FIELD, line.clone(), field_type));
+        if title {
+            doc.add(Field::text(
+                "title",
+                lucene_rs_bench::title_of(&line),
+                Store::Yes,
+            ));
+        }
+        if stored_numeric {
+            let (num, price, blob) = lucene_rs_bench::stored_numeric(docs);
+            doc.add(Field::stored("num", lucene_rs::FieldValue::I64(num)));
+            doc.add(Field::stored("price", lucene_rs::FieldValue::F64(price)));
+            doc.add(Field::stored("blob", lucene_rs::FieldValue::Bytes(blob)));
+            doc.add(Field::stored(
+                "ratio",
+                lucene_rs::FieldValue::F64(lucene_rs_bench::stored_ratio(docs)),
+            ));
+            doc.add(Field::stored(
+                "stamp",
+                lucene_rs::FieldValue::I64(lucene_rs_bench::stored_stamp(docs)),
+            ));
+        }
+        if dv_large {
+            doc.add(Field::sorted_keyword(
+                "cat",
+                lucene_rs_bench::large_category(docs),
+                Store::No,
+            ));
+        }
+        if dv_multi {
+            for v in lucene_rs_bench::multi_numeric(docs) {
+                doc.add(Field::numeric_i64("nums", v, Store::No));
+            }
+            for t in lucene_rs_bench::multi_tags(docs) {
+                doc.add(Field::sorted_keyword("tags", t, Store::No));
+            }
+        }
         if sort_key {
             // deterministic key scatter (both reference writers compute the same value);
             // wrapping arithmetic keeps the hash identical on both sides
@@ -98,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Store::No,
             ));
         }
-        if doc_values {
+        if doc_values && (!dv_sparse || lucene_rs_bench::has_sparse_dv(docs)) {
             doc.add(Field::numeric_i64("n", i64::try_from(docs)?, Store::No));
             doc.add(Field::sorted_keyword(
                 "tag",
@@ -113,10 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Store::No,
             ));
         }
-        if let Some(mode) = points_mode {
-            if let Some(v) = lucene_rs_bench::point_value(mode, docs) {
-                doc.add(Field::point_i64("n", v));
-            }
+        if let Some(mode) = points_mode
+            && let Some(v) = lucene_rs_bench::point_value(mode, docs)
+        {
+            doc.add(Field::point_i64("n", v));
         }
         if let Some(dim) = vectors_dim {
             doc.add(Field::knn_vector(
