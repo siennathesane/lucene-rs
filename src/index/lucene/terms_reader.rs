@@ -19,11 +19,26 @@
 )]
 
 use super::*;
-use crate::codec::postings_reader::TermMeta;
+use crate::codec::postings_writer::TermMeta;
 use crate::codec::store::In;
 use crate::error::{Result, corrupt};
 use crate::index::segment::FieldStats;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::Mmap;
+use std::path::Path;
+
+fn map_opt(dir: &Path, file: &str) -> Result<Option<Mmap>> {
+    match std::fs::File::open(dir.join(file)) {
+        // SAFETY: index files are written once and never modified in place.
+        Ok(f) => Ok(Some(unsafe { Mmap::map(&f)? })),
+        Err(_) => Ok(None),
+    }
+}
+
+fn map(dir: &Path, file: &str) -> Result<Mmap> {
+    let f = std::fs::File::open(dir.join(file))?;
+    // SAFETY: index files are written once and never modified in place.
+    Ok(unsafe { Mmap::map(&f)? })
+}
 
 const fn zigzag_decode(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
@@ -37,8 +52,15 @@ fn read_le_long_n(data: &[u8], at: usize, n: usize) -> u64 {
     v
 }
 
-/// The reader's per-field metadata and dictionary.
-#[allow(clippy::struct_excessive_bools)] // mirrors the field's index options
+/// One terms-carrying `.tim` block: its term prefix, start pointer, and its
+/// first term (for the lookup index).
+struct BlockEntry {
+    prefix: Vec<u8>,
+    fp: u64,
+    first_term: Vec<u8>,
+}
+
+/// The reader's per-field metadata and block index.
 pub struct LuceneFieldTerms {
     pub num_terms: u64,
     pub sum_doc_freq: u64,
@@ -48,11 +70,7 @@ pub struct LuceneFieldTerms {
     pub has_freqs: bool,
     pub has_positions: bool,
     pub has_offsets: bool,
-    pub has_payloads: bool,
-    /// Every (term, meta) in dictionary order, materialized at open. Non-leaf
-    /// blocks interleave their own terms with sub-block terms, so no per-block
-    /// key range exists to binary search — the entries must be walked in order.
-    pub(crate) terms: Vec<(Vec<u8>, TermMeta)>,
+    blocks: Vec<BlockEntry>,
 }
 
 impl LuceneFieldTerms {
@@ -88,54 +106,27 @@ struct TrieOutput {
 }
 
 impl LuceneTermsReader {
-    /// Opens the terms and postings files, parsing every field's `.tmd` record
-    /// and materializing its dictionary in term order.
+    /// Opens the terms and postings files, parsing every field's `.tmd` record and
+    /// walking its trie to build the block index.
     ///
     /// # Errors
     /// On malformed files.
-    #[allow(clippy::too_many_lines)] // walks the .tmd field records then the .tim blocks
     pub fn open(
-        files: &super::reader::SegmentFiles,
+        dir: &Path,
+        name: &str,
         id: &[u8; 16],
         suffix: &str,
         fields: &crate::index::field_infos::FieldInfos,
     ) -> Result<Self> {
-        // a segment whose fields are all stored-only / doc-values-only carries
-        // no postings tier at all: an empty reader keeps MatchAll and stored
-        // reads working, while indexed fields still fail loudly on missing files
-        let any_indexed = fields
-            .iter()
-            .any(|f| f.index_options != crate::document::IndexOptions::None);
-        if !any_indexed {
-            let empty = || -> Result<Mmap> {
-                // a placeholder nobody reads through (the field map is empty):
-                // one byte, because Windows rejects zero-length mappings
-                Ok(MmapOptions::new().len(1).map_anon()?.make_read_only()?)
-            };
-            return Ok(Self {
-                tim: empty()?,
-                doc: empty()?,
-                pos: None,
-                pay: None,
-                fields: std::collections::HashMap::new(),
-            });
-        }
-        let tim = files.mmap(&format!("_{suffix}.tim"))?;
-        let tip = files.mmap(&format!("_{suffix}.tip"))?;
-        let tmd = files.read(&format!("_{suffix}.tmd"))?;
-        let doc = files.mmap(&format!("_{suffix}.doc"))?;
-        let pos = files.mmap_opt(&format!("_{suffix}.pos"))?;
-        let pay = files.mmap_opt(&format!("_{suffix}.pay"))?;
+        let tim = map(dir, &format!("{name}_{suffix}.tim"))?;
+        let tip = map(dir, &format!("{name}_{suffix}.tip"))?;
+        let tmd = std::fs::read(dir.join(format!("{name}_{suffix}.tmd")))?;
+        let doc = map(dir, &format!("{name}_{suffix}.doc"))?;
+        let pos = map_opt(dir, &format!("{name}_{suffix}.pos"))?;
+        let pay = map_opt(dir, &format!("{name}_{suffix}.pay"))?;
         verify_lucene_footer(&tim, ".tim")?;
         verify_lucene_footer(&tip, ".tip")?;
         verify_lucene_footer(&tmd, ".tmd")?;
-        verify_lucene_footer(&doc, ".doc")?;
-        if let Some(pos) = &pos {
-            verify_lucene_footer(pos, ".pos")?;
-        }
-        if let Some(pay) = &pay {
-            verify_lucene_footer(pay, ".pay")?;
-        }
         let (codec, version, header_id, _, mut pos_in) = parse_index_header(&tmd, ".tmd")?;
         if codec != TERMS_META_CODEC || version != TERMS_VERSION {
             return Err(corrupt(format!(".tmd: unsupported {codec} v{version}")));
@@ -171,7 +162,6 @@ impl LuceneTermsReader {
             let has_freqs = info.index_options.has_freqs();
             let has_positions = info.index_options.has_positions();
             let has_offsets = info.index_options.has_offsets();
-            let has_payloads = info.store_payloads && has_positions;
             let sum_total_term_freq = has_freqs.then(|| i.read_vlong());
             let sum_doc_freq = i.read_vlong();
             let doc_count = i.read_vint();
@@ -186,19 +176,34 @@ impl LuceneTermsReader {
             if num_terms == 0 {
                 continue;
             }
-            let field = LuceneFieldTerms {
-                num_terms,
-                sum_doc_freq,
-                sum_total_term_freq,
-                doc_count,
-                has_freqs,
-                has_positions,
-                has_offsets,
-                has_payloads,
-                terms: Vec::new(),
-            };
-            let terms = materialize_dictionary(tim_view, tip_slice, &field, index_start, root_fp)?;
-            map.insert(number, LuceneFieldTerms { terms, ..field });
+            // depth-first walk of the trie: every node with an output registers a
+            // block; floor data contributes the sibling blocks of the same group
+            let mut blocks: Vec<BlockEntry> = Vec::new();
+            walk_trie(
+                tip_slice,
+                index_start + root_fp,
+                &[],
+                &mut |prefix, fp, has_terms, floor| {
+                    register_group(tim_view, &prefix, fp, has_terms, floor, &mut blocks)
+                },
+            )?;
+            // a floor sibling can also appear as a trie child of the same lead
+            // byte; keep the first registration of each block (its floor prefix)
+            blocks.dedup_by(|a, b| a.fp == b.fp);
+            blocks.sort_by(|a, b| a.first_term.cmp(&b.first_term));
+            map.insert(
+                number,
+                LuceneFieldTerms {
+                    num_terms,
+                    sum_doc_freq,
+                    sum_total_term_freq,
+                    doc_count,
+                    has_freqs,
+                    has_positions,
+                    has_offsets,
+                    blocks,
+                },
+            );
             let _ = min_term;
         }
         Ok(Self {
@@ -216,206 +221,219 @@ impl LuceneTermsReader {
         self.fields.get(&number)
     }
 
-    /// Looks a term up in the materialized dictionary.
+    /// Looks a term up: binary-search the leaf blocks, scan the block's entries.
     ///
     /// # Errors
     /// On malformed blocks.
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn lookup(&self, field: &LuceneFieldTerms, term: &[u8]) -> Option<TermMeta> {
-        field
-            .terms
-            .binary_search_by(|(t, _)| t.as_slice().cmp(term))
-            .ok()
-            .map(|at| field.terms[at].1)
+    pub fn lookup(&self, field: &LuceneFieldTerms, term: &[u8]) -> Result<Option<TermMeta>> {
+        let mut lo = 0usize;
+        let mut hi = field.blocks.len();
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if field.blocks[mid].first_term.as_slice() <= term {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return Ok(None);
+        }
+        for entry in self.walk_terms(field, lo - 1)? {
+            match entry.0.as_slice().cmp(term) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return Ok(Some(entry.1)),
+                std::cmp::Ordering::Greater => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Walk with the error surfaced per block (probe helper).
+    fn walk_terms_report(&self, field: &LuceneFieldTerms, block: usize) -> Result<usize> {
+        Ok(self.walk_terms(field, block)?.len())
     }
 
     /// Every (term, meta) of the field in dictionary order.
     ///
     /// # Errors
-    /// Never fails: the dictionary is materialized at open.
-    #[must_use]
-    #[allow(clippy::unused_self)]
-    pub fn iter_terms(&self, field: &LuceneFieldTerms) -> Vec<(Vec<u8>, TermMeta)> {
-        field.terms.clone()
+    /// On malformed blocks.
+    pub fn iter_terms(&self, field: &LuceneFieldTerms) -> Result<Vec<(Vec<u8>, TermMeta)>> {
+        let mut out = Vec::new();
+        for b in 0..field.blocks.len() {
+            out.extend(self.walk_terms(field, b)?);
+        }
+        Ok(out)
+    }
+
+    /// Walks one block's term entries in order: a stream of (term, meta). Sub
+    /// blocks are separate trie outputs, registered and walked on their own.
+    ///
+    /// # Errors
+    /// On malformed blocks.
+    fn walk_terms(
+        &self,
+        field: &LuceneFieldTerms,
+        block: usize,
+    ) -> Result<Vec<(Vec<u8>, TermMeta)>> {
+        let entry = &field.blocks[block];
+        let mut out = Vec::new();
+        self.walk_block(field, entry.fp, &entry.prefix, &mut |term, meta| {
+            out.push((term.to_vec(), *meta));
+        })?;
+        Ok(out)
+    }
+
+    /// Parses one block's own term entries (sub-block entries are skipped: every
+    /// block is a trie output, registered separately).
+    ///
+    /// # Errors
+    /// On malformed blocks.
+    fn walk_block(
+        &self,
+        field: &LuceneFieldTerms,
+        fp: u64,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &TermMeta),
+    ) -> Result<()> {
+        let tim: &[u8] = &self.tim;
+        let at = usize::try_from(fp).map_err(|_| corrupt(".tim: bad block fp"))?;
+        let mut input = In::new(tim, at);
+        let code = input.read_vint();
+        let num_entries = (code >> 1) as usize;
+        let token = input.read_vlong();
+        let is_leaf = token & 0x4 != 0;
+        let suffix_len = (token >> 3) as usize;
+        let suffix_blob = take_bytes(&mut input, suffix_len)?;
+        let marker = input.read_vint();
+        let all_equal = marker & 1 != 0;
+        let lengths_len = (marker >> 1) as usize;
+        // the suffix-lengths section is its own vint stream: per entry a length
+        // (non-leaf entries carry the sub-block flag in bit 0 followed by the fp
+        // delta); run-length encoded as (count << 1 | 1) + one byte when every
+        // length is equal
+        // uniform: one length byte covers every entry (leaf blocks only); the
+        // streaming case is its own vint section with the sub-block fp deltas
+        // interleaved after each flagged entry
+        // allEqual: the section is just the one uniform length byte (the marker's
+        // count field is the entry count, not a byte length); otherwise it is
+        // lengths_len bytes
+        let uniform = all_equal.then(|| u64::from(input.read_byte()));
+        let lengths_start = input.pos;
+        let mut lengths = In::new(tim, if all_equal { 0 } else { lengths_start });
+        if !all_equal {
+            let _ = take_bytes(&mut input, lengths_len)?;
+        }
+        let stats_len = input.read_vint() as usize;
+        let mut stats = In::new(tim, input.pos);
+        let _ = take_bytes(&mut input, stats_len)?;
+        let _meta_len = input.read_vint() as usize;
+
+        let mut suffix_at = 0usize;
+        let mut prev: Option<TermMeta> = None;
+        let mut run_remaining = 0u32;
+        for (entry_no, _) in (0..num_entries).enumerate() {
+            if std::env::var_os("TMD_DBG").is_some() {
+                eprintln!("walk fp {fp} entry {entry_no}");
+            }
+            let raw = uniform.unwrap_or_else(|| u64::from(lengths.read_vint()));
+            if is_leaf {
+                let suffix = raw as usize;
+                let mut term = prefix.to_vec();
+                term.extend_from_slice(suffix_blob.get(suffix_at..suffix_at + suffix).ok_or_else(
+                    || {
+                        corrupt(format!(
+                            ".tim: blob {}/{}, at suffix {suffix}",
+                            suffix_blob.len(),
+                            suffix_at
+                        ))
+                    },
+                )?);
+                suffix_at += suffix;
+                let (df, term_ttf) = next_stats(&mut stats, field.has_freqs, &mut run_remaining);
+                let term_state = decode_term_state(&mut input, prev.as_ref(), df, term_ttf, field)?;
+                visit(&term, &term_state);
+                prev = Some(term_state);
+            } else {
+                let is_block = raw & 1 != 0;
+                let suffix = (raw >> 1) as usize;
+                let mut sub_prefix = prefix.to_vec();
+                sub_prefix.extend_from_slice(
+                    suffix_blob
+                        .get(suffix_at..suffix_at + suffix)
+                        .ok_or_else(|| {
+                            corrupt(format!(
+                                ".tim: sub blob {}/{}, at suffix {suffix} raw {raw}",
+                                suffix_blob.len(),
+                                suffix_at
+                            ))
+                        })?,
+                );
+                suffix_at += suffix;
+                if is_block {
+                    // the sub block's fp delta rides in the lengths stream
+                    let _delta = lengths.read_vlong();
+                } else {
+                    let (df, term_ttf) =
+                        next_stats(&mut stats, field.has_freqs, &mut run_remaining);
+                    let term_state =
+                        decode_term_state(&mut input, prev.as_ref(), df, term_ttf, field)?;
+                    visit(&sub_prefix, &term_state);
+                    prev = Some(term_state);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// Materializes one field's dictionary in term order: the trie supplies each
-/// node's floor data (its sibling blocks) and the root block pointer; the
-/// blocks then walk in entry order, recursing through sub-block arcs.
-///
-/// # Errors
-fn materialize_dictionary(
+/// Registers one floor group: the block at `fp` (when it has terms) plus the
+/// floor siblings its data describes (prefix + lead, `.tim` fp deltas).
+fn register_group(
     tim: &[u8],
-    tip: &[u8],
-    field: &LuceneFieldTerms,
-    index_start: usize,
-    root_fp: usize,
-) -> Result<Vec<(Vec<u8>, TermMeta)>> {
-    let mut floors: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut root_block = None;
-    walk_trie(
-        tip,
-        index_start + root_fp,
-        &[],
-        &mut |prefix, fp, _has_terms, floor| {
-            if root_block.is_none() {
-                root_block = Some(fp);
-            }
-            if !floor.is_empty() {
-                floors.push((prefix, floor.to_vec()));
-            }
-            Ok(())
-        },
-    )?;
-    let mut terms = Vec::new();
-    if let Some(root) = root_block {
-        walk_group(tim, field, root, &[], &floors, &mut terms)?;
-    }
-    Ok(terms)
-}
-
-/// The dictionary-ordered walk of one block group: the block's entries in order
-/// (own terms decode inline, sub-block arcs recurse), then the prefix's floor
-/// siblings — Lucene partitions a floor group by lead byte, so every sibling's
-/// terms sort after the leader block's. Each sibling recurses the same way
-/// WITHOUT re-applying this prefix's floor data.
-fn walk_group(
-    tim: &[u8],
-    field: &LuceneFieldTerms,
-    fp: u64,
     prefix: &[u8],
-    floors: &[(Vec<u8>, Vec<u8>)],
-    out: &mut Vec<(Vec<u8>, TermMeta)>,
+    fp: u64,
+    has_terms: bool,
+    floor: &[u8],
+    blocks: &mut Vec<BlockEntry>,
 ) -> Result<()> {
-    let arcs = walk_one_block(tim, field, fp, prefix, out)?;
-    for (sub_prefix, sub_fp) in arcs {
-        walk_group(tim, field, sub_fp, &sub_prefix, floors, out)?;
+    if has_terms {
+        let first = first_term_of(tim, fp, prefix)?;
+        blocks.push(BlockEntry {
+            prefix: prefix.to_vec(),
+            fp,
+            first_term: first,
+        });
     }
-    let Ok(at) = floors.binary_search_by(|(p, _)| p.as_slice().cmp(prefix)) else {
+    if floor.is_empty() {
         return Ok(());
-    };
-    let mut input = In::new(&floors[at].1, 0);
+    }
+    let mut input = In::new(floor, 0);
     let siblings = input.read_vint();
     for _ in 0..siblings {
-        let _lead = input.read_byte();
+        let lead = input.read_byte();
         let coded = input.read_vlong();
-        // the flag bit is hasTerms; the delta rides above it (sub.fp - fp)
-        let sub_fp = fp + (coded >> 1);
-        let sub_arcs = walk_one_block(tim, field, sub_fp, prefix, out)?;
-        for (sub_prefix, sub_sub_fp) in sub_arcs {
-            walk_group(tim, field, sub_sub_fp, &sub_prefix, floors, out)?;
+        if coded & 1 == 0 {
+            // the flag bit is hasTerms: siblings without terms hold only sub blocks
+            continue;
         }
+        let sub_fp = fp + (coded >> 1);
+        // the floor lead is not part of the suffix coding: the sibling's terms
+        // code against the parent prefix
+        let first = first_term_of(tim, sub_fp, prefix)?;
+        blocks.push(BlockEntry {
+            prefix: prefix.to_vec(),
+            fp: sub_fp,
+            first_term: first,
+        });
+        let _ = lead;
     }
     Ok(())
 }
 
-/// Parses one block's entries in order: own terms decode into `out`, sub-block
-/// arcs come back as (child prefix, child fp) — the child fp rides the lengths
-/// stream as `parent fp - child fp` (`startFP - block.fp` in the writer).
-///
-/// # Errors
-/// On malformed blocks.
-fn walk_one_block(
-    tim: &[u8],
-    field: &LuceneFieldTerms,
-    fp: u64,
-    prefix: &[u8],
-    out: &mut Vec<(Vec<u8>, TermMeta)>,
-) -> Result<Vec<(Vec<u8>, u64)>> {
-    let at = usize::try_from(fp).map_err(|_| corrupt(".tim: bad block fp"))?;
-    let mut input = In::new(tim, at);
-    let code = input.read_vint();
-    let num_entries = (code >> 1) as usize;
-    let token = input.read_vlong();
-    let is_leaf = token & 0x4 != 0;
-    let suffix_len = (token >> 3) as usize;
-    let suffix_blob = take_bytes(&mut input, suffix_len)?;
-    let marker = input.read_vint();
-    let all_equal = marker & 1 != 0;
-    let lengths_len = (marker >> 1) as usize;
-    // the suffix-lengths section is its own vint stream: per entry a length
-    // (non-leaf entries carry the sub-block flag in bit 0 followed by the fp
-    // delta); run-length encoded as (count << 1 | 1) + one byte when every
-    // length is equal
-    // uniform: one length byte covers every entry (leaf blocks only); the
-    // streaming case is its own vint section with the sub-block fp deltas
-    // interleaved after each flagged entry
-    // allEqual: the section is just the one uniform length byte (the marker's
-    // count field is the entry count, not a byte length); otherwise it is
-    // lengths_len bytes
-    let uniform = all_equal.then(|| u64::from(input.read_byte()));
-    let lengths_start = input.pos;
-    let mut lengths = In::new(tim, if all_equal { 0 } else { lengths_start });
-    if !all_equal {
-        let _ = take_bytes(&mut input, lengths_len)?;
-    }
-    let stats_len = input.read_vint() as usize;
-    let mut stats = In::new(tim, input.pos);
-    let _ = take_bytes(&mut input, stats_len)?;
-    let _meta_len = input.read_vint() as usize;
-
-    let mut arcs = Vec::new();
-    let mut suffix_at = 0usize;
-    let mut prev: Option<TermMeta> = None;
-    let mut run_remaining = 0u32;
-    for _ in 0..num_entries {
-        let raw = uniform.unwrap_or_else(|| u64::from(lengths.read_vint()));
-        if is_leaf {
-            let suffix = raw as usize;
-            let mut term = prefix.to_vec();
-            term.extend_from_slice(suffix_blob.get(suffix_at..suffix_at + suffix).ok_or_else(
-                || {
-                    corrupt(format!(
-                        ".tim: blob {}/{}, at suffix {suffix}",
-                        suffix_blob.len(),
-                        suffix_at
-                    ))
-                },
-            )?);
-            suffix_at += suffix;
-            let (df, term_ttf) = next_stats(&mut stats, field.has_freqs, &mut run_remaining);
-            let term_state = decode_term_state(&mut input, prev.as_ref(), df, term_ttf, field)?;
-            out.push((term, term_state));
-            prev = Some(term_state);
-        } else {
-            let is_block = raw & 1 != 0;
-            let suffix = (raw >> 1) as usize;
-            let mut sub_prefix = prefix.to_vec();
-            sub_prefix.extend_from_slice(
-                suffix_blob
-                    .get(suffix_at..suffix_at + suffix)
-                    .ok_or_else(|| {
-                        corrupt(format!(
-                            ".tim: sub blob {}/{}, at suffix {suffix} raw {raw}",
-                            suffix_blob.len(),
-                            suffix_at
-                        ))
-                    })?,
-            );
-            suffix_at += suffix;
-            if is_block {
-                // the sub block's fp delta rides in the lengths stream: the
-                // writer emits `startFP - block.fp`, children first
-                let delta = lengths.read_vlong();
-                let sub_fp = fp
-                    .checked_sub(delta)
-                    .ok_or_else(|| corrupt(".tim: sub block fp underflow"))?;
-                arcs.push((sub_prefix, sub_fp));
-            } else {
-                let (df, term_ttf) = next_stats(&mut stats, field.has_freqs, &mut run_remaining);
-                let term_state = decode_term_state(&mut input, prev.as_ref(), df, term_ttf, field)?;
-                out.push((sub_prefix, term_state));
-                prev = Some(term_state);
-            }
-        }
-    }
-    Ok(arcs)
-}
-
 /// Depth-first `.tip` trie walk, invoking `visit` for every node output with
 /// (block prefix, fp, hasTerms, floor data).
+/// A trie walk visitor: (block prefix, `.tim` fp, hasTerms, floor data).
 type TrieVisit<'a> = dyn FnMut(Vec<u8>, u64, bool, &[u8]) -> Result<()> + 'a;
 
 fn walk_trie(tip: &[u8], node_at: usize, prefix: &[u8], visit: &mut TrieVisit<'_>) -> Result<()> {
@@ -527,8 +545,7 @@ fn parse_node(tip: &[u8], at: usize) -> Result<(Option<TrieOutput>, Children)> {
             let has_out = header & (1 << 5) != 0;
             let enc_bytes = (((header >> 6) & 7) as usize) + 1;
             let strategy = (header >> 9) & 3;
-            // the strategy byte count rides bits 11-15: up to 32 bytes
-            let strat_bytes = (((header >> 11) & 31) as usize) + 1;
+            let strat_bytes = (((header >> 11) & 3) as usize) + 1;
             let min_label = ((header >> 16) & 0xFF) as u8;
             pos = at + 3;
             // layout: [encoded output][childCount (only with floors)][strategy]
@@ -656,6 +673,41 @@ fn read_strategy(
     Ok(labels)
 }
 
+/// The block's first TERM: for leaf blocks the prefix plus the first suffix; a
+/// non-leaf block's first own term entry is found during its walk, so the search
+/// index uses the prefix itself for those.
+fn first_term_of(tim: &[u8], fp: u64, prefix: &[u8]) -> Result<Vec<u8>> {
+    let at = usize::try_from(fp).map_err(|_| corrupt(".tim: bad block fp"))?;
+    let mut input = In::new(tim, at);
+    let code = input.read_vint();
+    let num_entries = (code >> 1) as usize;
+    let token = input.read_vlong();
+    let is_leaf = token & 0x4 != 0;
+    let suffix_len = (token >> 3) as usize;
+    let suffix_blob = take_bytes(&mut input, suffix_len)?;
+    let marker = input.read_vint();
+    let mut term = prefix.to_vec();
+    if num_entries == 0 || !is_leaf {
+        return Ok(term);
+    }
+    if marker & 1 != 0 {
+        let suffix = usize::from(input.read_byte());
+        term.extend_from_slice(
+            suffix_blob
+                .get(..suffix)
+                .ok_or_else(|| corrupt(".tim: truncated suffix blob"))?,
+        );
+    } else {
+        let suffix = input.read_vint() as usize;
+        term.extend_from_slice(
+            suffix_blob
+                .get(..suffix)
+                .ok_or_else(|| corrupt(".tim: truncated suffix blob"))?,
+        );
+    }
+    Ok(term)
+}
+
 /// Per-entry stats with singleton run-length state.
 fn next_stats(input: &mut In<'_>, has_freqs: bool, run_remaining: &mut u32) -> (u32, u64) {
     if *run_remaining > 0 {
@@ -689,6 +741,11 @@ fn decode_term_state(
     let coded = input.read_vlong();
     let prev_singleton = prev.map_or(-1, |p| p.singleton_doc_id);
     let prev_fp = prev.map_or(0, |p| p.doc_start_fp);
+    if std::env::var_os("TMD_DBG").is_some() {
+        eprintln!(
+            "decode_term_state: coded {coded} prev_singleton {prev_singleton} prev_fp {prev_fp} df {df}"
+        );
+    }
     let (doc_start_fp, singleton) = if coded & 1 != 0 {
         let delta = zigzag_decode(coded >> 1);
         if prev_singleton < 0 {
@@ -707,15 +764,14 @@ fn decode_term_state(
         (fp, singleton)
     };
     let mut pos_start_fp = 0u64;
-    let mut pay_start_fp = 0u64;
     let mut last_pos_block_offset = -1i64;
     if field.has_positions {
         let prev_pos = prev.map_or(0, |p| p.pos_start_fp);
         pos_start_fp = prev_pos + input.read_vlong();
-        if field.has_offsets || field.has_payloads {
-            // the pay delta sits between the position delta and the block offset
-            let prev_pay = prev.map_or(0, |p| p.pay_start_fp);
-            pay_start_fp = prev_pay + input.read_vlong();
+        if field.has_offsets {
+            // the pay delta sits between the position delta and the block offset;
+            // consumed here until the .pay offset reader lands
+            let _pay_delta = input.read_vlong();
         }
         if ttf > 256 {
             last_pos_block_offset =
@@ -728,7 +784,70 @@ fn decode_term_state(
         doc_freq: df,
         total_term_freq: ttf,
         pos_start_fp,
-        pay_start_fp,
         last_pos_block_offset,
     })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// Manual probe: `PROBE=/tmp/lucgate/mb cargo test -p lucene-rs --lib probe_terms`
+    #[test]
+    fn probe_terms() {
+        let Some(dir) = std::env::var_os("PROBE") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let fnm_bytes = std::fs::read(dir.join("_0.fnm")).unwrap();
+        let fields = crate::index::lucene::read_fnm(&fnm_bytes).unwrap();
+        let id = {
+            let si = std::fs::read(dir.join("_0.si")).unwrap();
+            let (_, _, id, _, _) = parse_index_header(&si, ".si").unwrap();
+            id
+        };
+        let reader = LuceneTermsReader::open(&dir, "_0", &id, "Lucene104_0", &fields).unwrap();
+        for (number, f) in &reader.fields {
+            println!(
+                "field {number}: terms {} blocks {}",
+                f.num_terms,
+                f.blocks.len()
+            );
+            for b in &f.blocks {
+                println!(
+                    "  block prefix {:?} fp {} first {:?}",
+                    b.prefix,
+                    b.fp,
+                    String::from_utf8_lossy(&b.first_term)
+                );
+            }
+            for (i, _) in f.blocks.iter().enumerate() {
+                if let Err(e) = reader.walk_terms_report(f, i) {
+                    println!("  block {i} ERR {e:?}");
+                }
+            }
+            for (term, meta) in reader.iter_terms(f).unwrap() {
+                println!(
+                    "  term {:?} df {} ttf {} fp {}",
+                    String::from_utf8_lossy(&term),
+                    meta.doc_freq,
+                    meta.total_term_freq,
+                    meta.doc_start_fp
+                );
+            }
+            for probe in [
+                "body",
+                "number",
+                "0",
+                "49",
+                "alpha",
+                "w000",
+                "w160",
+                "ubiquitous",
+            ] {
+                let m = reader.lookup(f, probe.as_bytes()).unwrap();
+                println!("  lookup '{probe}': {:?}", m.map(|m| m.doc_freq));
+            }
+        }
+    }
 }

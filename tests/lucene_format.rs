@@ -74,3 +74,46 @@ fn reopen_sees_new_commit() {
     let reopened = reader.reopen().unwrap().unwrap();
     assert_eq!(reopened.num_docs(), 2);
 }
+
+#[test]
+fn term_search_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let w = config(dir.path(), OpenMode::Create);
+        for i in 0..60u32 {
+            let mut d = Document::new();
+            d.add(Field::string("id", format!("id{i:02}"), Store::Yes));
+            d.add(Field::text(
+                "body",
+                if i % 3 == 0 {
+                    format!("alpha beta number {i}")
+                } else if i % 3 == 1 {
+                    format!("beta gamma number {i}")
+                } else {
+                    format!("alpha gamma number {i}")
+                },
+                Store::No,
+            ));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let reader = DirectoryReader::open(dir.path()).unwrap();
+    let searcher = IndexSearcher::new(reader);
+    // alpha: i % 3 in {0, 2}; beta: {0, 1}; gamma: {1, 2} — 40 docs each
+    for (term, want) in [("alpha", 40u64), ("beta", 40), ("gamma", 40), ("absent", 0)] {
+        let total = searcher
+            .count(&Query::Term(Term::new("body", term)))
+            .unwrap();
+        assert_eq!(total, want, "term '{term}'");
+    }
+    // a wildcard over all the terms matches every document (count() over a
+    // multi-term query is the approximate df sum; search for the exact set)
+    let hits = searcher.search(&Query::wildcard("body", "*"), 100).unwrap();
+    assert_eq!(hits.total_hits.value, 60, "wildcard doc set");
+    // phrase: "alpha beta" hits the i % 3 == 0 docs
+    let phrase = searcher
+        .count(&PhraseQuery::new("body").term("alpha").term("beta").build())
+        .unwrap();
+    assert_eq!(phrase, 20, "phrase alpha beta");
+}
