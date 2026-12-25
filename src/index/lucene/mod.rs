@@ -38,6 +38,7 @@ pub(crate) mod reader;
 pub(crate) mod segment_writer;
 pub(crate) mod stored;
 pub(crate) mod terms;
+pub(crate) mod terms_reader;
 pub(crate) mod vectors;
 
 pub(crate) use doc_values::*;
@@ -47,6 +48,7 @@ pub(crate) use reader::*;
 pub(crate) use segment_writer::*;
 pub(crate) use stored::*;
 pub(crate) use terms::*;
+pub(crate) use terms_reader::*;
 pub(crate) use vectors::*;
 
 /// Which on-disk format a writer produces.

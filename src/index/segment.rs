@@ -353,7 +353,7 @@ pub(crate) struct NativeData {
 pub(crate) enum SegmentData {
     Native(Box<NativeData>),
     /// Apache Lucene's codecs (`Lucene104`); filled in by the compat reader tiers.
-    Lucene(crate::index::lucene::LuceneSegmentData),
+    Lucene(Box<crate::index::lucene::LuceneSegmentData>),
 }
 
 pub struct SegmentReader {
@@ -455,7 +455,7 @@ impl SegmentReader {
                 soft_del_gen,
                 soft: None,
                 include_soft,
-                data: SegmentData::Lucene(data),
+                data: SegmentData::Lucene(Box::new(data)),
                 live_docs,
             });
         }
@@ -864,7 +864,7 @@ impl SegmentReader {
     /// The term dictionary of `field` by name (for multi-term query expansion).
     pub(crate) fn field_terms_by_name(&self, field: &str) -> Option<&FieldTerms> {
         if let SegmentData::Lucene(_) = &self.data {
-            // the Lucene terms reader lands with the #43 card
+            // Lucene segments expose terms through `terms_intersect`
             return None;
         }
         self.field_terms(self.info.fields.get(field)?.number)
@@ -878,15 +878,44 @@ impl SegmentReader {
         field: &str,
         aut: &crate::automaton::Automaton,
     ) -> u64 {
-        let Some(terms) = self.field_terms_by_name(field) else {
-            return 0;
-        };
-        terms.doc_freq_sum(aut, &self.native().tim)
+        if let SegmentData::Lucene(data) = &self.data {
+            let Some(info) = self.info.fields.get(field) else {
+                return 0;
+            };
+            if data.terms.field(info.number).is_none() {
+                return 0;
+            }
+            let mut total = 0u64;
+            for (term, meta) in data.iter_terms(info.number).unwrap_or_default() {
+                if aut.run(&term) {
+                    total = total.saturating_add(u64::from(meta.doc_freq));
+                }
+            }
+            return total;
+        }
+        self.field_terms_by_name(field)
+            .map_or(0, |terms| terms.doc_freq_sum(aut, &self.native().tim))
     }
 
-    /// The mapped `.tim` bytes (term dictionary payloads).
-    pub(crate) fn tim_bytes(&self) -> &[u8] {
-        &self.native().tim
+    /// Every (term, meta) whose term the automaton accepts, in dictionary order.
+    pub(crate) fn terms_intersect(
+        &self,
+        field: &str,
+        aut: &crate::automaton::Automaton,
+    ) -> Vec<(Vec<u8>, TermMeta)> {
+        if let SegmentData::Lucene(data) = &self.data {
+            let Some(info) = self.info.fields.get(field) else {
+                return Vec::new();
+            };
+            return data
+                .iter_terms(info.number)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(term, _)| aut.run(term))
+                .collect();
+        }
+        self.field_terms_by_name(field)
+            .map_or(Vec::new(), |terms| terms.intersect(aut, &self.native().tim))
     }
 
     pub(crate) fn field_terms(&self, number: u32) -> Option<&FieldTerms> {
@@ -900,6 +929,10 @@ impl SegmentReader {
     #[must_use]
     pub fn term_meta(&self, field: &str, term: &[u8]) -> Option<(FieldInfo, TermMeta)> {
         let f = self.info.fields.get(field)?;
+        if let SegmentData::Lucene(data) = &self.data {
+            let meta = data.term_meta(f.number, term).ok()??;
+            return Some((f.clone(), meta));
+        }
         let meta = self
             .field_terms(f.number)?
             .lookup(&self.native().tim, term)?;
@@ -918,23 +951,24 @@ impl SegmentReader {
         needs_positions: bool,
         needs_offsets: bool,
     ) -> Box<PostingsEnum<'_>> {
-        if let SegmentData::Lucene(_) = &self.data {
-            // the Lucene postings reader lands with the #43 card: empty results
-            // until then (this segment's terms are not readable yet)
-            let meta = TermMeta {
-                doc_freq: 0,
-                total_term_freq: 0,
-                doc_start_fp: 0,
-                pos_start_fp: 0,
-                last_pos_block_offset: -1,
-                singleton_doc_id: -1,
-            };
+        if let SegmentData::Lucene(data) = &self.data {
+            // offsets live in .pay for the Lucene formats (the .pos stream does
+            // not carry them); the .pay offset reader has not landed, so offsets
+            // requests read positions only
             let features = IndexedFeatures {
-                freqs: false,
-                positions: false,
+                freqs: field.index_options.has_freqs(),
+                positions: field.index_options.has_positions(),
                 offsets: false,
             };
-            return PostingsEnum::new(&[], &[], &meta, features, false, false);
+            let empty: &[u8] = &[];
+            return PostingsEnum::new(
+                &data.terms.doc,
+                data.terms.pos.as_ref().map_or(empty, |p| &p[..]),
+                meta,
+                features,
+                needs_positions,
+                false,
+            );
         }
         let features = IndexedFeatures {
             freqs: field.index_options.has_freqs(),
