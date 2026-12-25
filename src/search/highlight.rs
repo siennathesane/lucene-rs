@@ -103,12 +103,10 @@ impl Highlighter {
         // multi-term leaves expand against the dictionary of the segment holding the doc
         let mut expanded: Vec<Vec<u8>> = terms.into_iter().collect();
         if !leaves.is_empty() {
-            if let Some(ft) = seg.field_terms_by_name(field) {
-                for leaf in &leaves {
-                    let aut = leaf_automaton(leaf);
-                    for (t, _) in ft.intersect(&aut, seg.tim_bytes()) {
-                        expanded.push(t);
-                    }
+            for leaf in &leaves {
+                let aut = leaf_automaton(leaf);
+                for (t, _) in seg.terms_intersect(field, &aut) {
+                    expanded.push(t);
                 }
             }
         }

@@ -645,11 +645,9 @@ fn multi_term_scorer<'a>(
     automaton: &crate::automaton::Automaton,
     score: f32,
 ) -> Option<BoxScorer<'a>> {
-    let terms = seg.field_terms_by_name(field)?;
     let info = seg.field_infos().get(field)?;
-    let tim = seg.tim_bytes();
     let mut docs: Vec<u32> = Vec::new();
-    for (_, meta) in terms.intersect(automaton, tim) {
+    for (_, meta) in seg.terms_intersect(field, automaton) {
         let mut postings = seg.postings(info, &meta, false, false);
         loop {
             let d = postings.next_doc();
