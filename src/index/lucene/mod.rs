@@ -34,6 +34,7 @@ use std::path::Path;
 pub(crate) mod doc_values;
 pub(crate) mod points;
 pub(crate) mod postings;
+pub(crate) mod reader;
 pub(crate) mod segment_writer;
 pub(crate) mod stored;
 pub(crate) mod terms;
@@ -42,6 +43,7 @@ pub(crate) mod vectors;
 pub(crate) use doc_values::*;
 pub(crate) use points::*;
 pub(crate) use postings::*;
+pub(crate) use reader::*;
 pub(crate) use segment_writer::*;
 pub(crate) use stored::*;
 pub(crate) use terms::*;
@@ -329,7 +331,7 @@ pub(crate) fn write_segments_n(
     }
     write_map_of_strings(&mut out, user_data);
     footer(&mut out);
-    let file = format!("segments_{generation}");
+    let file = lucene_segments_file(generation);
     write_synced_lucene(&dir.join(&file), out.buf())?;
     Ok(())
 }
