@@ -19,6 +19,9 @@ use lucene_rs_bench::FIELD;
 use std::io::BufRead;
 use std::time::Instant;
 
+// the flags + doc construction read linearly; splitting them hurts the copy-paste
+// symmetry with bench/java/Indexer.java
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let (Some(corpus), Some(dir)) = (args.get(1), args.get(2)) else {
