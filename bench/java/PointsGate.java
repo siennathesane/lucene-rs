@@ -17,8 +17,13 @@ import org.apache.lucene.store.FSDirectory;
 /** Points gate (#51): point-range queries against a BKD index WRITTEN BY LUCENE-RS
  * (`index <corpus> <dir> --docs-only --lucene-format --points <mode>`).
  *
- * Usage: PointsGate <index-dir> <mode> <numDocs>
+ * Usage: PointsGate <index-dir> <mode> <numDocs> [--sorted]
  *   mode: dense | sparse | dup | wide (see bench/rust/src/lib.rs point_value)
+ *   --sorted: the index has an index sort on "key" (bench `index --sort-key`), so
+ *   corpus document i sits at index position pos[i]
+ * sparse mode must not be combined with `index --doc-values`: Lucene rewrites a range
+ * that covers every point into a FieldExistsQuery, which it answers from the doc
+ * values of the same field (present on every document) rather than the points.
  * Every range runs twice: as a query through IndexSearcher and as an exact
  * PointValues.intersect with a real cell comparison; both must equal the expected set.
  */
@@ -28,6 +33,11 @@ public class PointsGate {
     z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
     z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
     return z ^ (z >>> 31);
+  }
+
+  // the bench index sort key (bench/rust/src/bin/index.rs --sort-key)
+  static long sortKey(long i) {
+    return Long.remainderUnsigned((i * 6364136223846793005L + 1442695040888963407L) >>> 33, 1000003L);
   }
 
   static Long value(String mode, long i) {
@@ -54,6 +64,25 @@ public class PointsGate {
     Path idx = Paths.get(args[0]);
     String mode = args[1];
     int n = Integer.parseInt(args[2]);
+    boolean sorted = args.length > 3 && args[3].equals("--sorted");
+    // corpus document i -> index position
+    int[] pos = new int[n];
+    for (int d = 0; d < n; d++) {
+      pos[d] = d;
+    }
+    if (sorted) {
+      Integer[] ids = new Integer[n];
+      for (int d = 0; d < n; d++) {
+        ids[d] = d;
+      }
+      java.util.Arrays.sort(ids, (a, b) -> {
+        int c = Long.compare(sortKey(a), sortKey(b));
+        return c != 0 ? c : Integer.compare(a, b);
+      });
+      for (int d = 0; d < n; d++) {
+        pos[ids[d]] = d;
+      }
+    }
     long[][] ranges = mode.equals("wide")
         ? new long[][] {
             {Long.MIN_VALUE, Long.MAX_VALUE}, {0, Long.MAX_VALUE}, {-1, 1}, {-1_000_000, 1_000_000},
@@ -86,9 +115,10 @@ public class PointsGate {
         for (int i = 0; i < n; i++) {
           Long v = value(mode, i);
           if (v != null && v >= r[0] && v <= r[1]) {
-            want.add(i);
+            want.add(pos[i]);
           }
         }
+        java.util.Collections.sort(want);
         ScoreDoc[] hits = searcher.search(LongPoint.newRangeQuery("n", r[0], r[1]), n).scoreDocs;
         int[] got = new int[hits.length];
         for (int i = 0; i < hits.length; i++) {
@@ -154,7 +184,8 @@ public class PointsGate {
           }
         });
         // a BKD walk visits points in value order, not doc order
-        visited.sort(null);
+        // corpus documents in position order
+        java.util.Collections.sort(visited);
         check("range [" + r[0] + "," + r[1] + "] intersect", want, visited.stream().mapToInt(Integer::intValue).toArray());
         System.out.println("range [" + r[0] + "," + r[1] + "] = " + want.size());
       }

@@ -12,9 +12,7 @@
     clippy::indexing_slicing
 )]
 
-
 use super::*;
-
 
 pub const TERMS_DICT_CODEC: &str = "BlockTreeTermsDict";
 pub const TERMS_INDEX_CODEC: &str = "BlockTreeTermsIndex";
@@ -236,12 +234,12 @@ impl FrontierNode {
 }
 
 pub fn freeze_from(
-key: &[u8],
-key_len: usize,
-to_depth: usize,
-frontier: &mut [FrontierNode],
-start_fp: usize,
-index: &mut LuceneOut,
+    key: &[u8],
+    key_len: usize,
+    to_depth: usize,
+    frontier: &mut [FrontierNode],
+    start_fp: usize,
+    index: &mut LuceneOut,
 ) {
     for d in (to_depth + 1..=key_len).rev() {
         let (node_output, children) = take_frontier(&mut frontier[d]);
@@ -273,10 +271,10 @@ pub const NON_LEAF_HAS_TERMS: u64 = 1 << 1;
 pub const NON_LEAF_HAS_FLOOR: u64 = 1;
 
 pub fn freeze_node(
-output: Option<TrieOutput>,
-node: &FrontierNode,
-start_fp: usize,
-index: &mut LuceneOut,
+    output: Option<TrieOutput>,
+    node: &FrontierNode,
+    start_fp: usize,
+    index: &mut LuceneOut,
 ) -> u64 {
     let bottom_fp = u64::try_from(index.buf.len().saturating_sub(start_fp)).unwrap_or(u64::MAX);
     let children_num = node.children_num;
@@ -406,11 +404,11 @@ pub fn choose_strategy(min_label: u32, max_label: u32, count: usize) -> (u32, us
 }
 
 pub fn save_strategy_bytes(
-labels: &[u32],
-code: u32,
-min_label: u32,
-strategy_bytes: usize,
-index: &mut LuceneOut,
+    labels: &[u32],
+    code: u32,
+    min_label: u32,
+    strategy_bytes: usize,
+    index: &mut LuceneOut,
 ) {
     match code {
         2 => {
@@ -474,106 +472,150 @@ pub enum PendingEntry {
     Block(PendingBlock),
 }
 
-/// Writes one docs-only field's terms dict into `.tim` (blocks), `.tip` (trie) and
-/// returns the field's `.tmd` meta record.
-pub struct LuceneFieldTermsWriter {
-    pub terms_out: LuceneOut,
-    pub index_out: LuceneOut,
-    pub meta: Vec<u8>,
-    pub field_number: u32,
-    pub pending: Vec<PendingEntry>,
-    pub last_term: Vec<u8>,
-    pub prefix_starts: Vec<usize>,
-    pub num_terms: u64,
-    pub sum_doc_freq: u64,
-    pub sum_total_term_freq: u64,
+/// The segment's terms dictionary: one `.tim` (block data) and one `.tip` (tries)
+/// shared by every indexed field, plus the per-field records that make up `.tmd`.
+pub struct LuceneTermsWriter {
+    terms_out: LuceneOut,
+    index_out: LuceneOut,
+    /// Per-field `.tmd` records, in the order the fields were written.
+    fields: Vec<Vec<u8>>,
+    // current field (reset by begin_field)
+    field_number: u32,
+    pending: Vec<PendingEntry>,
+    last_term: Vec<u8>,
+    prefix_starts: Vec<usize>,
+    num_terms: u64,
+    sum_doc_freq: u64,
+    sum_total_term_freq: u64,
     /// Whether the field carries freqs (stats blob gains the ttf-delta vlong).
-    pub has_freqs: bool,
-    pub docs_seen: u32,
-    pub first_term: Option<Vec<u8>>,
-    pub last_term_written: Option<Vec<u8>>,
+    has_freqs: bool,
+    first_term: Option<Vec<u8>>,
+    last_term_written: Option<Vec<u8>>,
 }
 
-impl LuceneFieldTermsWriter {
-    /// The `.tim` bytes written so far (block data for the fields written).
-    pub fn tim_buf(&self) -> &[u8] {
-        self.terms_out.buf()
-    }
-
-    /// Footers `.tim` (call once after all fields are written).
-    pub fn finish_tim(&mut self) {
-        footer(&mut self.terms_out);
-    }
-
-    pub fn new(field_number: u32, id: &[u8; 16], suffix: &str, has_freqs: bool) -> Self {
+impl LuceneTermsWriter {
+    /// Writes the `.tim` and `.tip` headers; the `.tmd` header is the caller's
+    /// (`postings init` writes its own header there too).
+    pub fn new(id: &[u8; 16], suffix: &str) -> Self {
         let mut terms_out = LuceneOut::new();
         index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, id, suffix);
+        let mut index_out = LuceneOut::new();
+        index_header(&mut index_out, TERMS_INDEX_CODEC, TERMS_VERSION, id, suffix);
         Self {
             terms_out,
-            index_out: LuceneOut::new(),
-            meta: Vec::new(),
-            field_number,
-            has_freqs,
+            index_out,
+            fields: Vec::new(),
+            field_number: 0,
             pending: Vec::new(),
             last_term: Vec::new(),
             prefix_starts: Vec::new(),
             num_terms: 0,
             sum_doc_freq: 0,
             sum_total_term_freq: 0,
-            docs_seen: 0,
+            has_freqs: false,
             first_term: None,
             last_term_written: None,
         }
     }
 
-    /// Terms in dictionary order, each with its postings term state.
-    pub fn write_field(
-        &mut self,
-        terms: &[(Vec<u8>, TermMeta)],
-        docs_seen: u32,
-        index_out: &mut LuceneOut,
-    ) -> Vec<u8> {
-        for (bytes, term_meta) in terms {
-            self.push_term(bytes);
-            self.pending.push(PendingEntry::Term(PendingTerm {
-                bytes: bytes.clone(),
-                meta: term_meta.clone(),
-            }));
-            self.num_terms += 1;
-            self.sum_doc_freq += u64::from(term_meta.doc_freq);
-            self.sum_total_term_freq += term_meta.total_term_freq;
-            self.docs_seen = self.docs_seen.max(docs_seen);
-            if self.first_term.is_none() {
-                self.first_term = Some(bytes.clone());
-            }
-            self.last_term_written = Some(bytes.clone());
+    /// The `.tim` bytes written so far (block data for the fields written).
+    pub fn tim_buf(&self) -> &[u8] {
+        self.terms_out.buf()
+    }
+
+    /// The `.tip` bytes written so far (tries of the fields written).
+    pub fn tip_buf(&self) -> &[u8] {
+        self.index_out.buf()
+    }
+
+    /// Starts an indexed field; its terms follow in dictionary order.
+    pub fn begin_field(&mut self, field_number: u32, has_freqs: bool) {
+        self.field_number = field_number;
+        self.has_freqs = has_freqs;
+        self.pending.clear();
+        self.last_term.clear();
+        self.prefix_starts.clear();
+        self.num_terms = 0;
+        self.sum_doc_freq = 0;
+        self.sum_total_term_freq = 0;
+        self.first_term = None;
+        self.last_term_written = None;
+    }
+
+    /// `TermsWriter.write`: one term with its postings term state.
+    pub fn add_term(&mut self, bytes: &[u8], term_meta: &TermMeta) {
+        self.push_term(bytes);
+        self.pending.push(PendingEntry::Term(PendingTerm {
+            bytes: bytes.to_vec(),
+            meta: term_meta.clone(),
+        }));
+        self.num_terms += 1;
+        self.sum_doc_freq += u64::from(term_meta.doc_freq);
+        self.sum_total_term_freq += term_meta.total_term_freq;
+        if self.first_term.is_none() {
+            self.first_term = Some(bytes.to_vec());
+        }
+        self.last_term_written = Some(bytes.to_vec());
+    }
+
+    /// `TermsWriter.finish`: two empty pushes force every remaining block, then the
+    /// root block; the field's meta record (stats + trie location) is appended.
+    /// `docs_seen` is the number of documents with at least one term in the field.
+    pub fn end_field(&mut self, docs_seen: u32) {
+        if self.num_terms == 0 {
+            return;
         }
         // two empty pushes force every remaining block, then the root block
         self.push_term(&[]);
         self.push_term(&[]);
         self.write_blocks(0, self.pending.len());
 
-        let mut meta = std::mem::take(&mut self.meta);
+        let mut meta = Vec::new();
         push_vint(&mut meta, self.field_number);
         push_vlong(&mut meta, self.num_terms);
         if self.has_freqs {
             push_vlong(&mut meta, self.sum_total_term_freq);
         }
         push_vlong(&mut meta, self.sum_doc_freq);
-        push_vint(&mut meta, self.docs_seen);
+        push_vint(&mut meta, docs_seen);
         let min_term = self.first_term.clone().unwrap_or_default();
         let max_term = self.last_term_written.clone().unwrap_or_default();
-        push_vint(&mut meta, min_term.len() as u32);
+        push_vint(&mut meta, u32::try_from(min_term.len()).unwrap_or(u32::MAX));
         meta.extend_from_slice(&min_term);
-        push_vint(&mut meta, max_term.len() as u32);
+        push_vint(&mut meta, u32::try_from(max_term.len()).unwrap_or(u32::MAX));
         meta.extend_from_slice(&max_term);
         if let Some(PendingEntry::Block(root)) = self.pending.pop()
             && let Some(mut trie) = root.trie
         {
-            trie.save(&mut meta, index_out);
+            trie.save(&mut meta, &mut self.index_out);
         }
-        self.meta = meta;
-        std::mem::take(&mut self.meta)
+        self.fields.push(meta);
+        self.pending.clear();
+    }
+
+    /// `close()`: footers both files and assembles `.tmd` — its header, the postings
+    /// format header (`postings init`) and the field records — returning
+    /// `(tim, tip, tmd)` file images.
+    pub fn finish(mut self, id: &[u8; 16], suffix: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut meta = LuceneOut::new();
+        index_header(&mut meta, TERMS_META_CODEC, TERMS_VERSION, id, suffix);
+        // postings init(): its format header + the postings block size live in .tmd
+        index_header(&mut meta, TERMS_CODEC, POSTINGS_VERSION, id, suffix);
+        meta.write_vint(u32::try_from(P_BLOCK).unwrap_or(u32::MAX));
+        meta.write_vint(u32::try_from(self.fields.len()).unwrap_or(u32::MAX));
+        for field in &self.fields {
+            meta.write_bytes(field);
+        }
+        footer(&mut self.index_out);
+        meta.write_long(u64::try_from(self.index_out.buf().len()).unwrap_or(u64::MAX));
+        footer(&mut self.terms_out);
+        meta.write_long(u64::try_from(self.terms_out.buf().len()).unwrap_or(u64::MAX));
+        footer(&mut meta);
+        (
+            self.terms_out.buf().to_vec(),
+            self.index_out.buf().to_vec(),
+            meta.buf().to_vec(),
+        )
     }
 
     /// `TermsWriter.pushTerm`: close suffixes abandoned by the new term when they
@@ -876,11 +918,19 @@ impl LuceneFieldTermsWriter {
     }
 }
 
-
 #[cfg(test)]
 mod terms_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// Bytes of a `CodecUtil` index header: magic, codec string, version, id, suffix.
+    fn header_len(data: &[u8]) -> usize {
+        let mut i = In::new(data, 4);
+        i.pos += usize::try_from(i.read_vint()).unwrap();
+        i.pos += 4 + 16;
+        i.pos += usize::try_from(i.read_vint()).unwrap();
+        i.pos
+    }
 
     fn meta(df: u32, fp: u64, singleton: Option<i32>) -> TermMeta {
         TermMeta {
@@ -895,54 +945,32 @@ mod terms_tests {
         }
     }
 
-    /// A docs-only field's terms written end-to-end produce .tim blocks whose
-    /// entry count + suffix sections parse, and a .tip trie whose root node
-    /// loads with a plausible fp chain.
+    /// Two fields written through one terms writer produce a `.tmd` with two field
+    /// records (number, stats, min/max term, trie slice) and `.tim` blocks whose
+    /// entry codes parse; every field's trie root points at its own root block.
     #[test]
-    fn terms_writer_roundtrip_structure() {
-        let dir = tempfile::tempdir().unwrap();
+    fn terms_writer_two_fields_structure() {
         let id = [8u8; 16];
-        let mut terms_out = LuceneOut::new();
-        let mut index_out = LuceneOut::new();
-        let mut meta_out = LuceneOut::new();
-        index_header(&mut terms_out, TERMS_DICT_CODEC, TERMS_VERSION, &id, "");
-        index_header(&mut index_out, TERMS_INDEX_CODEC, TERMS_VERSION, &id, "");
-        index_header(&mut meta_out, TERMS_META_CODEC, TERMS_VERSION, &id, "");
-        // postings TERMS header goes into .tmd (metaOut), then block size
-        index_header(&mut meta_out, TERMS_CODEC, POSTINGS_VERSION, &id, "");
-        meta_out.write_vint(u32::try_from(P_BLOCK).unwrap_or(u32::MAX));
-
-        // 30 terms "w00".."w29" with doc ids spread; 30 < 25*2? block split: 25..48
-        let mut terms: Vec<(Vec<u8>, TermMeta)> = Vec::new();
-        for i in 0..30u32 {
-            terms.push((
-                format!("w{i:02}").into_bytes(),
-                meta(3, u64::from(100 + i * 10), None),
-            ));
+        let mut writer = LuceneTermsWriter::new(&id, "");
+        // field 0: 60 docs-only terms "w000".."w059" (forces more than one block)
+        writer.begin_field(0, false);
+        for i in 0..60u32 {
+            writer.add_term(
+                format!("w{i:03}").as_bytes(),
+                &meta(3, u64::from(100 + i * 10), None),
+            );
         }
-        let docs_seen = 12u32;
-        let mut writer = LuceneFieldTermsWriter::new(0, &id, "", false);
-        let field_meta = writer.write_field(&terms, docs_seen, &mut index_out);
-        // close(): vint(fields=1) + field meta + footer(.tip) + BE .tip len
-        //          + footer(.tim) len ref + footer(.tmd)
-        meta_out.write_vint(1);
-        meta_out.write_bytes(&field_meta);
-        finish_terms_close(&mut index_out, &mut meta_out, writer.tim_buf());
-        writer.finish_tim();
-
-        std::fs::write(dir.path().join("_0.tim"), writer.tim_buf()).unwrap();
-        std::fs::write(dir.path().join("_0.tip"), index_out.buf()).unwrap();
-        std::fs::write(dir.path().join("_0.tmd"), meta_out.buf()).unwrap();
-
-        let tim = std::fs::read(dir.path().join("_0.tim")).unwrap();
-        let tip = std::fs::read(dir.path().join("_0.tip")).unwrap();
-        let tmd = std::fs::read(dir.path().join("_0.tmd")).unwrap();
-        if std::env::var_os("DUMP").is_some() {
-            for (name, f) in [("tim", &tim), ("tip", &tip), ("tmd", &tmd)] {
-                println!("{name} len={} head={:02X?}", f.len(), &f[..20.min(f.len())]);
-            }
-            println!("tim[38..56]={:02X?}", &tim[38..tim.len().min(56)]);
+        writer.end_field(60);
+        // field 1: 3 terms with freqs (stats carry a ttf delta)
+        writer.begin_field(1, true);
+        for (i, df) in [2u32, 5, 7].into_iter().enumerate() {
+            let mut m = meta(df, u64::try_from(1000 + i).unwrap(), None);
+            m.total_term_freq = u64::from(df) * 3;
+            writer.add_term(format!("t{i}").as_bytes(), &m);
         }
+        writer.end_field(9);
+        let (tim, tip, tmd) = writer.finish(&id, "");
+
         assert_eq!(
             read_header_codec(&tim).unwrap(),
             (TERMS_DICT_CODEC.into(), TERMS_VERSION)
@@ -955,27 +983,55 @@ mod terms_tests {
             read_header_codec(&tmd).unwrap(),
             (TERMS_META_CODEC.into(), TERMS_VERSION)
         );
-        // .tim: header + postings TERMS header + vint(256) start the field section
-        let (codec, version) = read_header_codec(&tim).unwrap();
-        assert_eq!((codec, version), (TERMS_DICT_CODEC.into(), TERMS_VERSION));
-        let mut i = In::new(&tim, 0);
-        i.pos = 4;
-        let name_len = usize::try_from(i.read_vint()).unwrap_or(0);
-        i.pos += name_len;
+
+        // .tmd body: postings header, block size, then the two field records
+        let start = header_len(&tmd);
         assert_eq!(
-            u32::from_be_bytes(tim[i.pos..i.pos + 4].try_into().unwrap()),
-            TERMS_VERSION
-        ); // version: BE int32
-        i.pos += 4;
-        // id (16 bytes) precedes the suffix in CodecUtil's index header
-        let mut id_bytes = [0u8; 16];
-        id_bytes.copy_from_slice(&tim[i.pos..i.pos + 16]);
-        assert_eq!(id_bytes, [8u8; 16]);
-        i.pos += 16;
-        let suf_len = usize::try_from(i.read_vint()).unwrap_or(0);
-        i.pos += suf_len;
-        // field section begins with block 1's code vint: 30 entries, last-in-field bit
-        assert_eq!(i.read_vint(), (30u32 << 1) | 1);
-        let _ = docs_seen;
+            read_header_codec(&tmd[start..]).unwrap(),
+            (TERMS_CODEC.into(), POSTINGS_VERSION)
+        );
+        let mut i = In::new(&tmd, header_len(&tmd[start..]) + start);
+        assert_eq!(i.read_vint(), 256);
+        assert_eq!(i.read_vint(), 2);
+        let mut roots = Vec::new();
+        for (number, has_freqs, num_terms, sum_df) in [(0, false, 60u64, 180u64), (1, true, 3, 14)]
+        {
+            assert_eq!(i.read_vint(), number);
+            assert_eq!(i.read_vlong(), num_terms);
+            if has_freqs {
+                assert_eq!(i.read_vlong(), 3 * 14); // ttf = 3 x df per term
+            }
+            assert_eq!(i.read_vlong(), sum_df);
+            let _ = i.read_vint(); // doc count
+            let len = usize::try_from(i.read_vint()).unwrap();
+            i.pos += len; // min term
+            let len = usize::try_from(i.read_vint()).unwrap();
+            i.pos += len; // max term
+            let index_start = i.read_vlong();
+            let root_fp = i.read_vlong();
+            let index_end = i.read_vlong();
+            assert!(index_start < index_end);
+            roots.push((index_start + root_fp, index_end));
+        }
+        // the two tries occupy disjoint slices of .tip, in field order
+        assert!(roots[0].1 <= roots[1].0);
+        // each root is a leaf node whose output fp lands on a .tim block code
+        for (root, _) in &roots {
+            let root = *root as usize;
+            let header = tip[root];
+            assert_eq!(header & 0x03, SIGN_NO_CHILDREN);
+            let fp_bytes = usize::from((header >> 2) & 0x07) + 1;
+            let mut fp = 0u64;
+            for (k, b) in tip[root + 1..root + 1 + fp_bytes].iter().enumerate() {
+                fp |= u64::from(*b) << (8 * k);
+            }
+            let fp = usize::try_from(fp).unwrap();
+            assert!(fp < tim.len());
+            // block code: vint (numEntries << 1 | lastBlock); the root is the last block
+            let mut b = In::new(&tim, fp);
+            let code = b.read_vint();
+            assert_eq!(code & 1, 1);
+            assert!(code >> 1 >= 1);
+        }
     }
 }

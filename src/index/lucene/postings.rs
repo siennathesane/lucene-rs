@@ -12,7 +12,6 @@
     clippy::indexing_slicing
 )]
 
-
 use super::*;
 
 pub const POSTINGS_VERSION: u32 = 0; // Lucene104PostingsFormat.VERSION_CURRENT
@@ -269,6 +268,9 @@ pub struct LucenePostingsWriter {
     pub level1_max_freq: Option<u32>,
     /// Norms mode: impacts carry per-norm competitive pairs instead of norm 1.
     pub has_norms: bool,
+    /// Some field of the segment has positions / offsets.
+    pub saw_prox: bool,
+    pub saw_pay: bool,
     /// Per-norm-byte max freq accumulators for the current block / level-1 span.
     pub level0_acc: [u32; 256],
     pub level1_acc: [u32; 256],
@@ -319,6 +321,8 @@ impl LucenePostingsWriter {
             max_impact_bytes_l1: 0,
             level1_max_freq: None,
             has_norms: false,
+            saw_prox: false,
+            saw_pay: false,
             level0_acc: [0; 256],
             level1_acc: [0; 256],
             doc_count: 0,
@@ -329,12 +333,16 @@ impl LucenePostingsWriter {
         }
     }
 
-    /// `Lucene104PostingsWriter.setField`: which postings features this field carries.
+    /// `Lucene104PostingsWriter.setField`: which postings features this field
+    /// carries. Also remembers whether ANY field written so far had positions /
+    /// offsets: that decides which files the segment carries.
     pub const fn set_field(&mut self, field: FieldModes) {
         self.write_freqs = field.freqs;
         self.write_positions = field.positions;
         self.write_offsets = field.offsets;
         self.has_norms = field.norms;
+        self.saw_prox |= field.positions;
+        self.saw_pay |= field.offsets;
     }
 
     pub fn start_term(&mut self) {
@@ -678,15 +686,18 @@ impl LucenePostingsWriter {
         }
     }
 
-    /// `.psm` meta + `.doc` footer; returns the absolute `.doc` end pointer.
-    pub fn close(mut self, dir: &Path, name: &str) -> Result<u64> {
+    /// `.psm` meta + footers. Which files exist is SEGMENT-wide (`Lucene104PostingsWriter`'s
+    /// constructor opens `.pos` iff any field has positions and `.pay` iff any field
+    /// has payloads or offsets), so `.psm` carries their end pointers whenever such a
+    /// field was written, not based on the last field's options.
+    pub fn finish(mut self) -> Vec<SegmentFile> {
         // Lucene footers .doc first and stamps the POST-footer length into .psm
         footer(&mut self.doc);
         let doc_end = u64::try_from(self.doc.buf().len()).unwrap_or(u64::MAX);
-        if self.write_positions {
+        if self.saw_prox {
             footer(&mut self.pos);
         }
-        if self.write_offsets {
+        if self.saw_pay {
             footer(&mut self.pay);
         }
         let pos_end = u64::try_from(self.pos.buf().len()).unwrap_or(u64::MAX);
@@ -696,25 +707,26 @@ impl LucenePostingsWriter {
         self.psm.write_int(self.max_impacts_l1);
         self.psm.write_int(self.max_impact_bytes_l1);
         self.psm.write_long(doc_end);
-        if self.write_positions {
+        if self.saw_prox {
             self.psm.write_long(pos_end);
-            if self.write_offsets {
+            if self.saw_pay {
                 self.psm.write_long(pay_end);
             }
         }
         footer(&mut self.psm);
-        write_synced_lucene(&dir.join(format!("{name}.psm")), self.psm.buf())?;
-        write_synced_lucene(&dir.join(format!("{name}.doc")), self.doc.buf())?;
-        if self.write_positions {
-            write_synced_lucene(&dir.join(format!("{name}.pos")), self.pos.buf())?;
-            if self.write_offsets {
-                write_synced_lucene(&dir.join(format!("{name}.pay")), self.pay.buf())?;
+        let mut files = vec![
+            (".psm".to_string(), self.psm.buf().to_vec()),
+            (".doc".to_string(), self.doc.buf().to_vec()),
+        ];
+        if self.saw_prox {
+            files.push((".pos".to_string(), self.pos.buf().to_vec()));
+            if self.saw_pay {
+                files.push((".pay".to_string(), self.pay.buf().to_vec()));
             }
         }
-        Ok(doc_end)
+        files
     }
 }
-
 
 #[cfg(test)]
 mod postings_tests {
@@ -928,6 +940,19 @@ mod postings_tests {
         docs_out
     }
 
+    /// `finish()` in memory, then materialised as `dir/name<ext>` the way the
+    /// segment writer files them; returns the `.doc` image length.
+    fn finish_into_dir(w: LucenePostingsWriter, dir: &std::path::Path, name: &str) -> u64 {
+        let mut doc_len = 0;
+        for (ext, bytes) in w.finish() {
+            if ext == ".doc" {
+                doc_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            }
+            std::fs::write(dir.join(format!("{name}{ext}")), bytes).unwrap();
+        }
+        doc_len
+    }
+
     #[test]
     fn singleton_and_tail_terms() {
         let dir = tempfile::tempdir().unwrap();
@@ -946,7 +971,7 @@ mod postings_tests {
         let meta2 = w.finish_term(3, 3);
         assert_eq!(meta2.singleton_doc_id, None);
         assert_eq!(meta2.doc_start_fp, meta1.doc_start_fp);
-        let doc_end = w.close(dir.path(), "_0").unwrap();
+        let doc_end = finish_into_dir(w, dir.path(), "_0");
 
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         // .psm stamps the POST-footer length (Lucene footers .doc before writing the
@@ -987,7 +1012,7 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(600, 600);
-        w.close(dir.path(), "_0").unwrap();
+        finish_into_dir(w, dir.path(), "_0");
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         let docs = test_decode_docs(&data, meta.doc_start_fp, 600, None);
         let want: Vec<u32> = (0..600).collect();
@@ -1004,7 +1029,7 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(9000, 9000);
-        w.close(dir.path(), "_0").unwrap();
+        finish_into_dir(w, dir.path(), "_0");
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         if std::env::var_os("DUMP").is_some() {
             println!(
@@ -1038,10 +1063,9 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(10, 10);
-        w.close(dir.path(), "_0").unwrap();
+        finish_into_dir(w, dir.path(), "_0");
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         let docs = test_decode_docs(&data, meta.doc_start_fp, 10, None);
         assert_eq!(docs, hits.to_vec());
     }
 }
-

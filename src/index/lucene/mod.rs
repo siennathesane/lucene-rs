@@ -34,12 +34,14 @@ use std::path::Path;
 pub(crate) mod doc_values;
 pub(crate) mod points;
 pub(crate) mod postings;
+pub(crate) mod segment_writer;
 pub(crate) mod stored;
 pub(crate) mod terms;
 
 pub(crate) use doc_values::*;
 pub(crate) use points::*;
 pub(crate) use postings::*;
+pub(crate) use segment_writer::*;
 pub(crate) use stored::*;
 pub(crate) use terms::*;
 
@@ -219,11 +221,11 @@ pub(crate) fn write_set_of_strings(out: &mut LuceneOut, files: &[String]) {
 /// `CodecUtil.writeIndexHeader`: BE magic + codec string + BE int32 version + 16-byte
 /// id + suffix string.
 pub(crate) fn index_header(
-out: &mut LuceneOut,
-codec: &str,
-version: u32,
-id: &[u8; 16],
-suffix: &str,
+    out: &mut LuceneOut,
+    codec: &str,
+    version: u32,
+    id: &[u8; 16],
+    suffix: &str,
 ) {
     out.write_be_int32(LUCENE_MAGIC);
     write_string(out, codec);
@@ -238,6 +240,7 @@ pub(crate) fn footer(out: &mut LuceneOut) {
     out.footer();
 }
 
+/// Writes a file and fsyncs it (the commit point itself).
 pub(crate) fn write_synced_lucene(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(data)?;
@@ -245,14 +248,34 @@ pub(crate) fn write_synced_lucene(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A segment file image: the file-name part after the segment name (for example
+/// `.fdt` or `_Lucene104_0.doc`) and the file bytes.
+pub type SegmentFile = (String, Vec<u8>);
+
+/// Writes segment files unsynced (durability comes with the commit's fsync pass)
+/// and returns their names.
+pub(crate) fn write_segment_files(
+    dir: &Path,
+    name: &str,
+    files: &[SegmentFile],
+) -> Result<Vec<String>> {
+    let mut names = Vec::with_capacity(files.len());
+    for (ext, bytes) in files {
+        let file = format!("{name}{ext}");
+        crate::index::commit::write_unsynced(&dir.join(&file), bytes)?;
+        names.push(file);
+    }
+    Ok(names)
+}
+
 /// Writes `segments_{generation}` (Lucene's `SegmentInfos.write`, format version 11).
 pub(crate) fn write_segments_n(
-dir: &Path,
-generation: u64,
-counter: u64,
-version_counter: i64,
-segments: &[LuceneSegmentRef<'_>],
-user_data: &[(String, String)],
+    dir: &Path,
+    generation: u64,
+    counter: u64,
+    version_counter: i64,
+    segments: &[LuceneSegmentRef<'_>],
+    user_data: &[(String, String)],
 ) -> Result<()> {
     let mut out = LuceneOut::new();
     let suffix = {
@@ -309,14 +332,18 @@ user_data: &[(String, String)],
     Ok(())
 }
 
-/// Writes `_X.si` (`Lucene99SegmentInfoFormat`, codec `Lucene90SegmentInfo`, version 0).
-pub(crate) fn write_si(
-dir: &Path,
-name: &str,
-id: &[u8; 16],
-max_doc: u32,
-files: &[String],
-) -> Result<()> {
+/// The image of `_X.si` (`Lucene99SegmentInfoFormat`, codec `Lucene90SegmentInfo`,
+/// version 0): version, doc count, the segment's files, its attributes and its
+/// index sort.
+#[must_use]
+pub fn si_image(
+    id: &[u8; 16],
+    max_doc: u32,
+    files: &[String],
+    attributes: &[(String, String)],
+    index_sort: Option<&[crate::search::SortField]>,
+    fields: &crate::index::field_infos::FieldInfos,
+) -> Vec<u8> {
     let mut out = LuceneOut::new();
     index_header(&mut out, "Lucene90SegmentInfo", 0, id, "");
     let (major, minor, bugfix) = LUCENE_VERSION;
@@ -330,54 +357,153 @@ files: &[String],
     out.write_int(max_doc);
     out.write_byte(0); // not a compound file
     out.write_byte(0); // hasBlocks: no
-    write_map_of_strings(&mut out, &[]); // diagnostics: empty
+    write_map_of_strings(&mut out, &[]); // diagnostics
     write_set_of_strings(&mut out, files);
-    write_map_of_strings(&mut out, &[]); // attributes: empty
-    out.write_vint(0); // index sort: none
+    write_map_of_strings(&mut out, attributes);
+    let sort = index_sort.unwrap_or(&[]);
+    out.write_vint(u32::try_from(sort.len()).unwrap_or(u32::MAX));
+    for field in sort {
+        write_string(&mut out, &sort_provider(field, fields));
+        write_sort_field(&mut out, field, fields);
+    }
     footer(&mut out);
-    write_synced_lucene(&dir.join(format!("{name}.si")), out.buf())
+    out.buf().to_vec()
 }
 
-/// Writes `_X.fnm` (`Lucene94FieldInfosFormat`, version 2).
-pub(crate) fn write_fnm(
-dir: &Path,
-name: &str,
-id: &[u8; 16],
-infos: &crate::index::field_infos::FieldInfos,
-) -> Result<()> {
+/// The `SortFieldProvider` name of an index sort field: numbers and single-valued
+/// keywords use the plain `SortField`, multi-valued fields their selecting variants.
+fn sort_provider(
+    field: &crate::search::SortField,
+    fields: &crate::index::field_infos::FieldInfos,
+) -> String {
+    let info = fields.get(&field.field);
+    let multi = info.is_some_and(|i| i.dv_multi);
+    let numeric = info.is_some_and(|i| {
+        i.doc_values
+            .is_some_and(crate::document::DocValuesType::is_numeric)
+    });
+    match (multi, numeric) {
+        (false, _) => "SortField",
+        (true, true) => "SortedNumericSortField",
+        (true, false) => "SortedSetSortField",
+    }
+    .to_string()
+}
+
+/// `SortField.serialize` / `SortedNumericSortField.serialize` /
+/// `SortedSetSortField.serialize`: the provider-specific bytes after its name.
+fn write_sort_field(
+    out: &mut LuceneOut,
+    field: &crate::search::SortField,
+    fields: &crate::index::field_infos::FieldInfos,
+) {
+    let info = fields.get(&field.field);
+    let multi = info.is_some_and(|i| i.dv_multi);
+    let kind = info.and_then(|i| i.doc_values);
+    let reverse = u32::from(field.order == crate::search::SortOrder::Desc);
+    let missing_first = field.missing == crate::search::MissingValue::First;
+    let max = u32::from(field.selector == crate::search::Selector::Max);
+    let numeric = kind.is_some_and(crate::document::DocValuesType::is_numeric);
+    if !numeric {
+        // strings: SortedSetSortField carries no type name
+        write_string(out, &field.field);
+        if multi {
+            out.write_int(reverse);
+            out.write_int(max);
+            out.write_int(u32::from(missing_first) + 1);
+        } else {
+            write_string(out, "STRING");
+            out.write_int(reverse);
+            out.write_int(u32::from(missing_first));
+        }
+        return;
+    }
+    write_string(out, &field.field);
+    write_string(
+        out,
+        if kind == Some(crate::document::DocValuesType::I64) {
+            "LONG"
+        } else {
+            "DOUBLE"
+        },
+    );
+    out.write_int(reverse);
+    if multi {
+        out.write_int(max); // SortedNumericSelector: MIN = 0, MAX = 1
+    }
+    // numeric sorts carry a concrete missing value: the smallest / largest one
+    out.write_int(1);
+    if kind == Some(crate::document::DocValuesType::I64) {
+        out.write_long(if missing_first {
+            i64::MIN as u64
+        } else {
+            i64::MAX as u64
+        });
+    } else {
+        let missing = if missing_first {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        out.write_long(crate::index::doc_values::sortable_f64_bits(
+            missing.to_bits(),
+        ));
+    }
+}
+
+/// The `DocValuesType` ordinal a field carries in `.fnm` — not the per-entry type
+/// byte of `.dvm`, which uses its own numbering.
+///
+/// None is 0, numeric 1, binary 2, sorted 3, sorted set 4, sorted numeric 5.
+#[must_use]
+pub const fn dv_type_byte(kind: Option<crate::document::DocValuesType>, multi: bool) -> u8 {
+    use crate::document::DocValuesType as K;
+    match (kind, multi) {
+        (None, _) => 0,
+        (Some(K::I64 | K::F64), false) => 1,
+        (Some(K::I64 | K::F64), true) => 5,
+        (Some(K::Binary | K::Keyword), true) => 4,
+        (Some(K::Binary), false) => 2,
+        (Some(K::Keyword), false) => 3,
+    }
+}
+
+/// The image of `_X.fnm` (`Lucene94FieldInfosFormat`, version 2) for the fields a
+/// segment actually carries.
+///
+/// # Errors
+///
+/// When the field count does not fit the format's vint.
+pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -> Result<Vec<u8>> {
+    use crate::document::IndexOptions;
     let mut out = LuceneOut::new();
     index_header(&mut out, "Lucene94FieldInfos", 2, id, "");
     out.write_vint(u32_from(infos.len(), "fields")?);
     for f in infos.iter() {
         write_string(&mut out, &f.name);
         out.write_vint(f.number);
+        // OMIT_NORMS only means something for indexed fields (non-indexed fields
+        // always read back with norms omitted)
         let mut bits = 0u8;
-        if !f.has_norms {
+        if f.index_options != IndexOptions::None && !f.has_norms {
             bits |= 0x2; // OMIT_NORMS
         }
         out.write_byte(bits);
         out.write_byte(match f.index_options {
-            crate::document::IndexOptions::None => 0,
-            crate::document::IndexOptions::Docs => 1,
-            crate::document::IndexOptions::DocsAndFreqs => 2,
-            crate::document::IndexOptions::DocsAndFreqsAndPositions => 3,
-            crate::document::IndexOptions::DocsAndFreqsAndPositionsAndOffsets => 4,
+            IndexOptions::None => 0,
+            IndexOptions::Docs => 1,
+            IndexOptions::DocsAndFreqs => 2,
+            IndexOptions::DocsAndFreqsAndPositions => 3,
+            IndexOptions::DocsAndFreqsAndPositionsAndOffsets => 4,
         });
-        out.write_byte(match f.doc_values {
-            None => 0,
-            Some(crate::document::DocValuesType::I64 | crate::document::DocValuesType::F64) => 1,
-            Some(crate::document::DocValuesType::Binary) => 2,
-            Some(crate::document::DocValuesType::Keyword) => 3,
-        });
+        out.write_byte(dv_type_byte(f.doc_values, f.dv_multi));
         out.write_byte(0); // dvSkipIndex: none
         out.write_long(-1i64 as u64); // docValuesGen: none
-        // PerFieldPostingsFormat dispatch attributes: the default codec sends every
-        // field to Lucene104 group 0 (indexed fields only)
         // per-field format dispatch attributes: the default codec sends every
         // indexed field to Lucene104 postings group 0 and every dv field to
         // Lucene90 doc values group 0
         let mut attributes: Vec<(String, String)> = Vec::new();
-        if f.index_options != crate::document::IndexOptions::None {
+        if f.index_options != IndexOptions::None {
             attributes.push((
                 "PerFieldPostingsFormat.format".to_string(),
                 "Lucene104".to_string(),
@@ -410,7 +536,7 @@ infos: &crate::index::field_infos::FieldInfos,
         });
     }
     footer(&mut out);
-    write_synced_lucene(&dir.join(format!("{name}.fnm")), out.buf())
+    Ok(out.buf().to_vec())
 }
 
 /// The deterministic 16-byte segment id every file header of a segment carries
@@ -479,7 +605,6 @@ pub(crate) fn read_header_codec(data: &[u8]) -> Result<(String, u32)> {
     ]);
     Ok((codec, version))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -580,10 +705,15 @@ mod tests {
 
     #[test]
     fn si_and_fnm_headers_parse() {
-        let dir = tempfile::tempdir().unwrap();
         let id = [9u8; 16];
-        write_si(dir.path(), "_0", &id, 5, &["_0.si".into()]).unwrap();
-        let si = std::fs::read(dir.path().join("_0.si")).unwrap();
+        let si = si_image(
+            &id,
+            5,
+            &["_0.si".to_string()],
+            &[],
+            None,
+            &crate::index::field_infos::FieldInfos::default(),
+        );
         assert_eq!(
             read_header_codec(&si).unwrap(),
             ("Lucene90SegmentInfo".into(), 0)
@@ -599,14 +729,13 @@ mod tests {
                 doc_values: None,
                 point_kind: None,
                 vector: None,
+                dv_multi: false,
             })
             .unwrap();
-        write_fnm(dir.path(), "_0", &id, &infos).unwrap();
-        let fnm = std::fs::read(dir.path().join("_0.fnm")).unwrap();
+        let fnm = fnm_image(&id, &infos).unwrap();
         assert_eq!(
             read_header_codec(&fnm).unwrap(),
             ("Lucene94FieldInfos".into(), 2)
         );
     }
 }
-
