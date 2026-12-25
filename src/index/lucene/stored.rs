@@ -118,56 +118,6 @@ pub fn num_bytes_per_value(min: i64, max: i64) -> u8 {
     }
 }
 
-/// The on-disk files a docs-only Lucene104 segment references (incl. `.si`).
-/// Postings/terms files carry the per-field suffix; stored/container files do not.
-/// Which optional per-tier files a segment's file list carries.
-#[allow(clippy::struct_excessive_bools)] // one flag per optional tier
-#[derive(Clone, Copy, Default)]
-pub struct SegmentFileFlags {
-    pub positions: bool,
-    pub offsets: bool,
-    pub norms: bool,
-    pub doc_values: bool,
-    pub points: bool,
-}
-
-pub fn lucene_segment_files(
-    name: &str,
-    postings_suffix: &str,
-    flags: SegmentFileFlags,
-) -> Vec<String> {
-    let mut files: Vec<String> = [".si", ".fnm", ".fdt", ".fdx", ".fdm"]
-        .iter()
-        .map(|ext| format!("{name}{ext}"))
-        .collect();
-    let mut postings_exts = vec![".doc", ".psm", ".tim", ".tmd", ".tip"];
-    if flags.positions {
-        postings_exts.push(".pos");
-        if flags.offsets {
-            postings_exts.push(".pay");
-        }
-    }
-    if flags.norms {
-        // segment-level files: no postings suffix
-        files.push(format!("{name}.nvd"));
-        files.push(format!("{name}.nvm"));
-    }
-    if flags.doc_values {
-        files.push(format!("{name}_{}.dvd", dv_suffix(0)));
-        files.push(format!("{name}_{}.dvm", dv_suffix(0)));
-    }
-    if flags.points {
-        // segment-level files: no postings suffix
-        files.push(format!("{name}.kdd"));
-        files.push(format!("{name}.kdm"));
-        files.push(format!("{name}.kdi"));
-    }
-    for ext in postings_exts {
-        files.push(format!("{name}_{postings_suffix}{ext}"));
-    }
-    files
-}
-
 /// `Lucene90StoredFieldsFormat.mode = BEST_SPEED` parameters (checked against the
 /// sources): data codec `Lucene90StoredFieldsFastData` v1, LZ4, 81920-byte chunks,
 /// at most 10 docs per chunk, fields-index block shift 10.

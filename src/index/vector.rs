@@ -666,6 +666,11 @@ pub(crate) struct HnswBuilder {
     vectors: Vec<f32>,
     levels: Vec<Vec<Vec<Edge>>>,
     entry: u32,
+    /// Level of `entry`: the entry node is the first node that reached the graph's
+    /// top level (Lucene's `tryPromoteNewEntryNode`).
+    entry_level: u8,
+    /// Each node's own top level (Lucene's `nodesOnLevel` membership).
+    node_levels: Vec<u8>,
     random: LevelRandom,
 }
 
@@ -689,6 +694,8 @@ impl HnswBuilder {
             vectors,
             levels: vec![Vec::new()],
             entry: NO_ENTRY,
+            entry_level: 0,
+            node_levels: Vec::new(),
             random: LevelRandom::new(seed),
         }
     }
@@ -721,16 +728,23 @@ impl HnswBuilder {
     /// connect bottom-up with the diversity heuristic.
     fn add_graph_node(&mut self, node: usize) {
         let node_level = self.random_level();
+        let max_level = self.levels.len() - 1;
         self.ensure_levels(node, node_level);
+        self.node_levels.resize(node + 1, 0);
+        self.node_levels[node] = node_level;
         if self.entry == NO_ENTRY {
             self.entry = u32::try_from(node).unwrap_or(NO_ENTRY);
+            self.entry_level = node_level;
             return;
         }
         let query = self.vector(node);
+        // levels above the graph's top get no connections yet (Lucene connects
+        // `min(nodeLevel, curMaxLevel)` levels, then promotes the node as the entry)
+        let connected_top = usize::from(node_level).min(max_level);
 
         // top-down: for levels above the node's level, keep only the best entry point
         let mut eps: Vec<u32> = vec![self.entry];
-        for level in ((usize::from(node_level) + 1)..self.levels.len()).rev() {
+        for level in (connected_top + 1..=max_level).rev() {
             let mut results = TopKCollector::new(1);
             let mut candidates = UnboundedCandidates::new();
             let mut visited = VisitedSet::new(self.levels[0].len());
@@ -763,7 +777,7 @@ impl HnswBuilder {
 
         // beam-search the node's own levels, top-down, remembering candidates
         let mut scratch: Vec<NeighborArray> = Vec::new();
-        for level in (0..=usize::from(node_level)).rev() {
+        for level in (0..=connected_top).rev() {
             let mut results = TopKCollector::new(self.beam_width);
             let mut candidates = UnboundedCandidates::new();
             let mut visited = VisitedSet::new(self.levels[0].len());
@@ -798,8 +812,12 @@ impl HnswBuilder {
 
         // connect bottom-up
         for (i, candidates) in scratch.iter().enumerate() {
-            let level = usize::from(node_level) - i;
+            let level = connected_top - i;
             self.add_diverse_neighbors(level, node, candidates);
+        }
+        if node_level > self.entry_level {
+            self.entry = u32::try_from(node).unwrap_or(NO_ENTRY);
+            self.entry_level = node_level;
         }
     }
 
@@ -893,8 +911,10 @@ fn diversity_check(score: f32, selected: &NeighborArray, ctx: &ScoreCtx) -> bool
     true
 }
 
-/// Builds a complete [`VectorField`] over row-major `vectors` (`count` rows of `dim`).
-pub(crate) fn build_field(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> VectorField {
+/// Builds a complete [`VectorField`] over row-major `vectors` (`count` rows of `dim`),
+/// returning it with each node's top level (which nodes exist on which level —
+/// the graph itself only stores the adjacency).
+pub(crate) fn build_graph(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> (VectorField, Vec<u8>) {
     let count = vectors.len() / dim.max(1);
     let mut builder = HnswBuilder::new(
         vectors,
@@ -907,13 +927,19 @@ pub(crate) fn build_field(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> Vect
     for node in 0..count {
         builder.add_graph_node(node);
     }
-    VectorField {
+    let field = VectorField {
         dim,
         sim,
         vectors: builder.vectors,
         levels: builder.levels,
         entry: builder.entry,
-    }
+    };
+    (field, builder.node_levels)
+}
+
+/// Builds a complete [`VectorField`] over row-major `vectors` (`count` rows of `dim`).
+pub(crate) fn build_field(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> VectorField {
+    build_graph(vectors, dim, sim).0
 }
 
 /// Writes the field as `.vec` (project format v1): header, flat vectors, per-level
