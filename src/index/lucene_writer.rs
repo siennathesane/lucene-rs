@@ -821,9 +821,6 @@ pub(crate) struct FieldModes {
     pub norms: bool,
 }
 
-/// Docs-only Lucene104 postings: one `.doc` stream plus the `.psm` meta file.
-/// Terms arrive in dictionary order with ascending, unique doc ids.
-#[allow(clippy::struct_excessive_bools)] // mirrors the per-field index options
 // ===== Lucene90 doc values (numeric + sorted; dense single-valued) =====
 
 const DV_VERSION: u32 = 0;
@@ -839,7 +836,7 @@ const DV_SORTED_TYPE: u8 = 2;
 /// Lucene90 doc values for the dense single-valued fields this port writes.
 /// Numeric values use the DELTA single-block strategy (always valid; blocks are
 /// only a space optimization); sorted fields append the LZ4-compressed terms
-/// dict and the reverse index per Lucene90DocValuesConsumer.
+/// dict and the reverse index per `Lucene90DocValuesConsumer`.
 pub(crate) struct LuceneDocValuesWriter {
     dvd: LuceneOut,
     dvm: LuceneOut,
@@ -856,7 +853,7 @@ impl LuceneDocValuesWriter {
     }
 
     /// `writeValues` (numeric path): dense marker, DELTA single-block over
-    /// `(v - min) / gcd` packed with DirectWriter. `values` covers every doc.
+    /// `(v - min) / gcd` packed with `DirectWriter`. `values` covers every doc.
     pub(crate) fn numeric(&mut self, field_number: u32, values: &[i64]) {
         let min = *values.iter().min().unwrap_or(&0);
         let max = *values.iter().max().unwrap_or(&0);
@@ -891,7 +888,7 @@ impl LuceneDocValuesWriter {
         let start_offset = self.dvd.buf().len() as u64;
         self.dvm.write_long(start_offset);
         // single-block DELTA data
-        let total_bits = usize::try_from(values.len()).unwrap_or(0) * bits as usize;
+        let total_bits = values.len() * bits as usize;
         let mut data = vec![0u8; total_bits.div_ceil(8)];
         for (i, v) in values.iter().enumerate() {
             let packed = (v.wrapping_sub(min) as u64) / gcd;
@@ -902,9 +899,8 @@ impl LuceneDocValuesWriter {
         for _ in 0..padding {
             self.dvd.write_byte(0);
         }
-        self.dvm.write_long(
-            u64::try_from(self.dvd.buf().len() as u64 - start_offset).unwrap_or(u64::MAX),
-        );
+        self.dvm
+            .write_long(self.dvd.buf().len() as u64 - start_offset);
         self.dvm.write_long(-1i64 as u64); // jumpTableOffset
     }
 
@@ -928,7 +924,7 @@ impl LuceneDocValuesWriter {
         self.dvm.write_long(1);
         let start_offset = self.dvd.buf().len() as u64;
         self.dvm.write_long(start_offset);
-        let total_bits = usize::try_from(ords.len()).unwrap_or(0) * bits as usize;
+        let total_bits = ords.len() * bits as usize;
         let mut data = vec![0u8; total_bits.div_ceil(8)];
         for (i, ord) in ords.iter().enumerate() {
             write_direct_bits(&mut data, i, bits, u64::from(ord - min_ord));
@@ -938,16 +934,15 @@ impl LuceneDocValuesWriter {
         for _ in 0..padding {
             self.dvd.write_byte(0);
         }
-        self.dvm.write_long(
-            u64::try_from(self.dvd.buf().len() as u64 - start_offset).unwrap_or(u64::MAX),
-        );
+        self.dvm
+            .write_long(self.dvd.buf().len() as u64 - start_offset);
         self.dvm.write_long(-1i64 as u64);
 
         self.add_terms_dict(terms);
     }
 
     /// `addTermsDict`: LZ4-with-dictionary compressed 64-term blocks, block
-    /// addresses via DirectMonotonic, then the reverse index (groups of 1024).
+    /// addresses via `DirectMonotonic`, then the reverse index (groups of 1024).
     fn add_terms_dict(&mut self, terms: &[Vec<u8>]) {
         let size = terms.len();
         self.dvm.write_vlong(size as u64);
@@ -1023,10 +1018,10 @@ impl LuceneDocValuesWriter {
         }
         // the DMW metas belong in the .dvm before maxLength (written during add/finish)
         self.dvm.append_from(&address_meta);
-        let max_length = terms.iter().map(|t| t.len()).max().unwrap_or(0);
+        let max_length = terms.iter().map(Vec::len).max().unwrap_or(0);
         let max_block_length = terms
             .chunks(DV_TERMS_DICT_BLOCK_SIZE)
-            .map(|c| c.iter().map(|t| t.len()).sum::<usize>())
+            .map(|c| c.iter().map(Vec::len).sum::<usize>())
             .max()
             .unwrap_or(0);
         self.dvm
@@ -1034,20 +1029,18 @@ impl LuceneDocValuesWriter {
         self.dvm
             .write_int(u32::try_from(max_block_length).unwrap_or(u32::MAX));
         self.dvm.write_long(start);
-        self.dvm
-            .write_long(u64::try_from(self.dvd.buf().len() as u64 - start).unwrap_or(u64::MAX));
+        self.dvm.write_long(self.dvd.buf().len() as u64 - start);
         let addr_start = self.dvd.buf().len() as u64;
         self.dvd.append_from(&address_buffer);
         self.dvm.write_long(addr_start);
-        self.dvm.write_long(
-            u64::try_from(self.dvd.buf().len() as u64 - addr_start).unwrap_or(u64::MAX),
-        );
+        self.dvm
+            .write_long(self.dvd.buf().len() as u64 - addr_start);
 
         self.write_reverse_index(terms);
     }
 
     /// `writeTermsIndex`: groups of 1024 terms, each group carrying the sort-key
-    /// prefix bytes of its first term, addressed by DirectMonotonic.
+    /// prefix bytes of its first term, addressed by `DirectMonotonic`.
     fn write_reverse_index(&mut self, terms: &[Vec<u8>]) {
         self.dvm.write_int(DV_REVERSE_INDEX_SHIFT);
         let start = self.dvd.buf().len() as u64;
@@ -1084,14 +1077,12 @@ impl LuceneDocValuesWriter {
         }
         self.dvm.append_from(&address_meta);
         self.dvm.write_long(start);
-        self.dvm
-            .write_long(u64::try_from(self.dvd.buf().len() as u64 - start).unwrap_or(u64::MAX));
+        self.dvm.write_long(self.dvd.buf().len() as u64 - start);
         let addr_start = self.dvd.buf().len() as u64;
         self.dvd.append_from(&address_buffer);
         self.dvm.write_long(addr_start);
-        self.dvm.write_long(
-            u64::try_from(self.dvd.buf().len() as u64 - addr_start).unwrap_or(u64::MAX),
-        );
+        self.dvm
+            .write_long(self.dvd.buf().len() as u64 - addr_start);
         let _ = &mut address_meta;
     }
 
@@ -1107,19 +1098,19 @@ impl LuceneDocValuesWriter {
 }
 
 /// Byte-wise common prefix length (the ASCII-safe stand-in for
-/// `StringHelper.sortKeyLength`; differs only for non-UTF8-order byte sequences).
+/// `StringHelper::sortKeyLength`; differs only for non-UTF8-order byte sequences).
 fn prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-fn gcd_of(mut a: u64, mut b: u64) -> u64 {
+const fn gcd_of(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
     a
 }
 
-/// DirectWriter bit writing into a fully sized buffer (LSB-first, Lucene order).
+/// `DirectWriter` bit writing into a fully sized buffer (LSB-first, Lucene order).
 fn write_direct_bits(buf: &mut [u8], index: usize, bits: u32, value: u64) {
     let mut bitpos = index * bits as usize;
     let mut rest = value;
@@ -1137,7 +1128,7 @@ fn write_direct_bits(buf: &mut [u8], index: usize, bits: u32, value: u64) {
 }
 
 /// `DirectWriter.unsignedBitsRequired`: bits required rounded up to the widths
-/// DirectWriter (and thus the dv readers) support.
+/// `DirectWriter` (and thus the dv readers) support.
 fn direct_bits_required(values_span: u64) -> u32 {
     const SUPPORTED: [u32; 14] = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64];
     let raw = 64u32 - (values_span | 1).leading_zeros();
@@ -1145,7 +1136,7 @@ fn direct_bits_required(values_span: u64) -> u32 {
 }
 
 /// `DirectWriter.paddingBytesNeeded`: reader alignment padding after the data.
-fn direct_padding(bits: u32) -> u32 {
+const fn direct_padding(bits: u32) -> u32 {
     if bits > 32 {
         64 - bits
     } else if bits > 16 {
@@ -1168,7 +1159,7 @@ fn vint_bytes_u64(mut v: u64) -> Vec<u8> {
     out
 }
 
-/// A DirectMonotonicWriter over raw byte buffers (meta stream + data stream).
+/// A `DirectMonotonicWriter` over raw byte buffers (meta stream + data stream).
 struct DmwBytes<'a> {
     meta: &'a mut LuceneOut,
     data: &'a mut LuceneOut,
@@ -1204,6 +1195,7 @@ impl<'a> DmwBytes<'a> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // mirrors the per-field index options
 pub(crate) struct LucenePostingsWriter {
     doc: LuceneOut,
     psm: LuceneOut,
@@ -3139,31 +3131,38 @@ fn num_bytes_per_value(min: i64, max: i64) -> u8 {
 
 /// The on-disk files a docs-only Lucene104 segment references (incl. `.si`).
 /// Postings/terms files carry the per-field suffix; stored/container files do not.
+/// Which optional per-tier files a segment's file list carries.
+#[allow(clippy::struct_excessive_bools)] // one flag per optional tier
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SegmentFileFlags {
+    pub positions: bool,
+    pub offsets: bool,
+    pub norms: bool,
+    pub doc_values: bool,
+}
+
 pub(crate) fn lucene_segment_files(
     name: &str,
     postings_suffix: &str,
-    positions: bool,
-    offsets: bool,
-    norms: bool,
-    doc_values: bool,
+    flags: SegmentFileFlags,
 ) -> Vec<String> {
     let mut files: Vec<String> = [".si", ".fnm", ".fdt", ".fdx", ".fdm"]
         .iter()
         .map(|ext| format!("{name}{ext}"))
         .collect();
     let mut postings_exts = vec![".doc", ".psm", ".tim", ".tmd", ".tip"];
-    if positions {
+    if flags.positions {
         postings_exts.push(".pos");
-        if offsets {
+        if flags.offsets {
             postings_exts.push(".pay");
         }
     }
-    if norms {
+    if flags.norms {
         // segment-level files: no postings suffix
         files.push(format!("{name}.nvd"));
         files.push(format!("{name}.nvm"));
     }
-    if doc_values {
+    if flags.doc_values {
         files.push(format!("{name}_{}.dvd", dv_suffix(0)));
         files.push(format!("{name}_{}.dvm", dv_suffix(0)));
     }
