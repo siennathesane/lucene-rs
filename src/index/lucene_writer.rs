@@ -132,6 +132,12 @@ impl LuceneOut {
         self.write_bytes(&v.to_le_bytes());
     }
 
+    /// `DataOutput.writeZLong`: zigzag-encoded vlong.
+    pub(crate) fn write_zlong(&mut self, v: i64) {
+        let zigzag = ((v << 1) ^ (v >> 63)) as u64;
+        self.write_vlong(zigzag);
+    }
+
     /// `CodecUtil.writeBEInt` (header magic/version, `segments_N` numeric fields,
     /// footer).
     pub(crate) fn write_be_int32(&mut self, v: u32) {
@@ -596,6 +602,7 @@ const DOC_CODEC: &str = "Lucene104PostingsWriterDoc";
 const META_CODEC: &str = "Lucene104PostingsWriterMeta";
 const POS_CODEC: &str = "Lucene104PostingsWriterPos";
 const PAY_CODEC: &str = "Lucene104PostingsWriterPay";
+const NORMS_VERSION: u32 = 0;
 pub(crate) const TERMS_CODEC: &str = "Lucene104PostingsWriterTerms";
 pub(crate) const P_BLOCK: usize = 256;
 const P_LEVEL1_MASK: u32 = (32 * P_BLOCK as u32) - 1;
@@ -748,15 +755,38 @@ fn pfor_util_encode(freqs: &mut [u32; P_BLOCK], out: &mut LuceneOut) {
     out.write_bytes(&exceptions);
 }
 
-/// `Lucene104PostingsWriter.writeImpacts` (no norms: every impact carries norm 1,
-/// so normDelta folds away and each entry is a single vInt).
-fn write_impacts_no_norms(impacts: &[u32], out: &mut LuceneOut) {
-    let mut previous = 0u32;
-    for freq in impacts {
-        let freq_delta = freq - previous - 1;
-        out.write_vint(freq_delta << 1);
-        previous = *freq;
+/// `Lucene104PostingsWriter.writeImpacts`: (freq, norm) pairs, strictly increasing
+/// in both; most norms step by one so normDelta usually folds into one vInt.
+fn write_impacts(impacts: &[(u32, u8)], out: &mut LuceneOut) {
+    let mut prev_freq = 0u32;
+    let mut prev_norm = 0u64;
+    for (freq, norm) in impacts {
+        let freq_delta = freq - prev_freq - 1;
+        let norm_delta = u64::from(*norm) - prev_norm - 1;
+        if norm_delta == 0 {
+            out.write_vint(freq_delta << 1);
+        } else {
+            out.write_vint((freq_delta << 1) | 1);
+            out.write_zlong(i64::try_from(norm_delta).unwrap_or(i64::MAX));
+        }
+        prev_freq = *freq;
+        prev_norm = u64::from(*norm);
     }
+}
+
+/// The competitive (freq, norm) pairs over a per-norm-byte max-freq accumulator
+/// (`CompetitiveImpactAccumulator.getCompetitiveFreqNormPairs`): norms ascending,
+/// only entries that raise the running max freq.
+fn competitive_impacts(max_freqs: &[u32; 256]) -> Vec<(u32, u8)> {
+    let mut impacts = Vec::new();
+    let mut running_max = 0u32;
+    for (norm, &freq) in max_freqs.iter().enumerate() {
+        if freq > running_max {
+            impacts.push((freq, norm as u8));
+            running_max = freq;
+        }
+    }
+    impacts
 }
 
 /// `PostingsUtil.writeVIntBlock`: combined (docDelta<<1 | freq==1) group-vints, then
@@ -774,8 +804,19 @@ fn write_vint_block(out: &mut LuceneOut, deltas: &[i32], freqs: &[u32]) {
     }
 }
 
+/// The per-field postings features (`Lucene104PostingsWriter.setField`).
+#[allow(clippy::struct_excessive_bools)] // mirrors the field's index options
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FieldModes {
+    pub freqs: bool,
+    pub positions: bool,
+    pub offsets: bool,
+    pub norms: bool,
+}
+
 /// Docs-only Lucene104 postings: one `.doc` stream plus the `.psm` meta file.
 /// Terms arrive in dictionary order with ascending, unique doc ids.
+#[allow(clippy::struct_excessive_bools)] // mirrors the per-field index options
 pub(crate) struct LucenePostingsWriter {
     doc: LuceneOut,
     psm: LuceneOut,
@@ -811,6 +852,11 @@ pub(crate) struct LucenePostingsWriter {
     max_impact_bytes_l1: u32,
     /// Running max freq across the current level-1 span (impacts for its skip entry).
     level1_max_freq: Option<u32>,
+    /// Norms mode: impacts carry per-norm competitive pairs instead of norm 1.
+    has_norms: bool,
+    /// Per-norm-byte max freq accumulators for the current block / level-1 span.
+    level0_acc: [u32; 256],
+    level1_acc: [u32; 256],
     doc_count: u32,
     last_doc_id: i32,
     level0_last_doc: i32,
@@ -857,6 +903,9 @@ impl LucenePostingsWriter {
             max_impacts_l1: 0,
             max_impact_bytes_l1: 0,
             level1_max_freq: None,
+            has_norms: false,
+            level0_acc: [0; 256],
+            level1_acc: [0; 256],
             doc_count: 0,
             last_doc_id: -1,
             level0_last_doc: -1,
@@ -865,17 +914,12 @@ impl LucenePostingsWriter {
         }
     }
 
-    /// `Lucene104PostingsWriter.setField`: whether this field carries freqs and
-    /// positions.
-    pub(crate) const fn set_field(
-        &mut self,
-        write_freqs: bool,
-        write_positions: bool,
-        write_offsets: bool,
-    ) {
-        self.write_freqs = write_freqs;
-        self.write_positions = write_positions;
-        self.write_offsets = write_offsets;
+    /// `Lucene104PostingsWriter.setField`: which postings features this field carries.
+    pub(crate) const fn set_field(&mut self, field: FieldModes) {
+        self.write_freqs = field.freqs;
+        self.write_positions = field.positions;
+        self.write_offsets = field.offsets;
+        self.has_norms = field.norms;
     }
 
     pub(crate) fn start_term(&mut self) {
@@ -939,7 +983,7 @@ impl LucenePostingsWriter {
         }
     }
 
-    pub(crate) fn write_doc(&mut self, doc_id: u32, freq: u32) {
+    pub(crate) fn write_doc(&mut self, doc_id: u32, freq: u32, norm: u8) {
         if self.deltas.len() == P_BLOCK {
             self.flush_block(false);
         }
@@ -948,6 +992,12 @@ impl LucenePostingsWriter {
         if self.write_freqs {
             self.freqs.push(freq);
             self.level1_max_freq = Some(self.level1_max_freq.unwrap_or(1).max(freq));
+            // competitive (freq, norm) accumulator: norm 1 when the field omits norms
+            let norm_byte = if self.has_norms { norm } else { 1 };
+            self.level0_acc[usize::from(norm_byte)] =
+                self.level0_acc[usize::from(norm_byte)].max(freq);
+            self.level1_acc[usize::from(norm_byte)] =
+                self.level1_acc[usize::from(norm_byte)].max(freq);
         }
         self.last_doc_id = i32::try_from(doc_id).unwrap_or(i32::MAX);
         self.last_position = 0; // Lucene's startDoc resets the position base per doc
@@ -968,12 +1018,12 @@ impl LucenePostingsWriter {
         } else {
             if self.write_freqs {
                 // impacts precede the block in the level-0 skip entry
-                let max_freq = self.freqs.iter().copied().max().unwrap_or(1);
-                let impacts = [max_freq];
-                write_impacts_no_norms(&impacts, &mut self.scratch);
+                let impacts = competitive_impacts(&self.level0_acc);
+                write_impacts(&impacts, &mut self.scratch);
                 let num_impact_bytes = self.scratch.buf.len() as u64;
-                self.max_impacts_l0 = self.max_impacts_l0.max(1);
+                self.max_impacts_l0 = self.max_impacts_l0.max(impacts.len() as u32);
                 self.max_impact_bytes_l0 = self.max_impact_bytes_l0.max(num_impact_bytes as u32);
+                self.level0_acc = [0; 256];
                 self.level0.write_vlong(num_impact_bytes);
                 let scratch = std::mem::take(&mut self.scratch);
                 self.level0.append_from(&scratch);
@@ -1086,12 +1136,12 @@ impl LucenePostingsWriter {
         if self.write_freqs {
             // level-1 entry: [vlong level1Len][short skipBytes][short numImpactBytes]
             // [impacts][the accumulated level-0 entries]
-            let max_freq = self.level1_max_freq.take().unwrap_or(1);
-            let impacts = [max_freq];
-            write_impacts_no_norms(&impacts, &mut self.scratch);
+            let impacts = competitive_impacts(&self.level1_acc);
+            write_impacts(&impacts, &mut self.scratch);
             let num_impact_bytes = self.scratch.buf.len() as u64;
-            self.max_impacts_l1 = self.max_impacts_l1.max(1);
+            self.max_impacts_l1 = self.max_impacts_l1.max(impacts.len() as u32);
             self.max_impact_bytes_l1 = self.max_impact_bytes_l1.max(num_impact_bytes as u32);
+            self.level1_acc = [0; 256];
             if self.write_positions {
                 self.scratch.write_vlong(
                     self.pos
@@ -1468,14 +1518,14 @@ mod postings_tests {
         let id = [3u8; 16];
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
-        w.write_doc(5, 1);
+        w.write_doc(5, 1, 1);
         let meta1 = w.finish_term(1, 1);
         // delta 5-(-1)=6 pulses singletonDocID = 6-1 = 5 (the doc id itself)
         assert_eq!(meta1.singleton_doc_id, Some(5));
 
         w.start_term();
         for d in [2u32, 7, 9] {
-            w.write_doc(d, 1);
+            w.write_doc(d, 1, 1);
         }
         let meta2 = w.finish_term(3, 3);
         assert_eq!(meta2.singleton_doc_id, None);
@@ -1518,7 +1568,7 @@ mod postings_tests {
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..600u32 {
-            w.write_doc(d, 1);
+            w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(600, 600);
         w.close(dir.path(), "_0").unwrap();
@@ -1535,7 +1585,7 @@ mod postings_tests {
         let mut w = LucenePostingsWriter::new(&id, "");
         w.start_term();
         for d in 0..9000u32 {
-            w.write_doc(d, 1);
+            w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(9000, 9000);
         w.close(dir.path(), "_0").unwrap();
@@ -1569,7 +1619,7 @@ mod postings_tests {
         // 256-doc span with 10 sparse hits -> bit set encoding, not FOR
         let hits = [0u32, 5, 30, 61, 62, 63, 64, 130, 200, 255];
         for d in hits {
-            w.write_doc(d, 1);
+            w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(10, 10);
         w.close(dir.path(), "_0").unwrap();
@@ -2606,6 +2656,95 @@ pub(crate) fn write_terms_files(
     write_synced_lucene(&dir.join(format!("{base}.tmd")), meta_out.buf())
 }
 
+/// Lucene90 norms: one quantized norm long per doc per field. Dense fields (every
+/// doc carries a norm — the only shape this port writes) use the direct layout.
+pub(crate) struct LuceneNormsWriter {
+    nvd: LuceneOut,
+    nvm: LuceneOut,
+}
+
+impl LuceneNormsWriter {
+    pub(crate) fn new(id: &[u8; 16]) -> Self {
+        let mut nvd = LuceneOut::new();
+        index_header(&mut nvd, "Lucene90NormsData", NORMS_VERSION, id, "");
+        let mut nvm = LuceneOut::new();
+        index_header(&mut nvm, "Lucene90NormsMetadata", NORMS_VERSION, id, "");
+        Self { nvd, nvm }
+    }
+
+    /// `addNormsField` (dense: numDocsWithValue == maxDoc). `norms` holds the
+    /// `SmallFloat.intToByte4`-quantized byte per doc, in doc order.
+    pub(crate) fn add_field(&mut self, field_number: u32, max_doc: u32, norms: &[u8]) {
+        let values: Vec<i64> = norms.iter().map(|&b| i64::from(b)).collect();
+        let min = values.iter().copied().min().unwrap_or(0);
+        let max = values.iter().copied().max().unwrap_or(0);
+        self.nvm.write_int(field_number);
+        self.nvm.write_long(-1i64 as u64); // docsWithFieldOffset: dense
+        self.nvm.write_long(0); // docsWithFieldLength
+        self.nvm.write_short(u16::MAX - 1); // jumpTableEntryCount: -1 short
+        self.nvm.write_byte(u8::MAX); // denseRankPower: -1 byte
+        self.nvm.write_int(max_doc);
+        let num_bytes = num_bytes_per_value(min, max);
+        self.nvm.write_byte(num_bytes);
+        if num_bytes == 0 {
+            self.nvm.write_long(min as u64);
+        } else {
+            self.nvm
+                .write_long(u64::try_from(self.nvd.buf().len()).unwrap_or(u64::MAX));
+            for v in &values {
+                match num_bytes {
+                    1 => self.nvd.write_byte(*v as u8),
+                    2 => self.nvd.write_short(*v as u16),
+                    4 => self.nvd.write_int(*v as u32),
+                    _ => self.nvd.write_long(*v as u64),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close(mut self, dir: &Path, name: &str) -> Result<()> {
+        self.nvm.write_int(u32::MAX); // writeInt(-1): EOF marker
+        footer(&mut self.nvm);
+        footer(&mut self.nvd);
+        // norms are segment-level (not per-field dispatched): unsuffixed names
+        write_synced_lucene(&dir.join(format!("{name}.nvd")), self.nvd.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.nvm")), self.nvm.buf())?;
+        Ok(())
+    }
+}
+
+/// LZ4 for one stored-fields sub block: strips the trailing no-op literal token
+/// (lit 0, no match part) our encoder emits when a match ends at the boundary —
+/// Lucene's encoder never emits it and its reader decodes by production size,
+/// so a kept token would start the next sub block one byte early.
+fn compress_stored_block(input: &[u8]) -> Vec<u8> {
+    let mut out = crate::codec::lz4::compress(input);
+    // at most one trailing no-op token is ever emitted
+    if out.len() > 1
+        && out[out.len() - 1] == 0
+        && crate::codec::lz4::decompress(&out[..out.len() - 1], input.len())
+            .is_ok_and(|decoded| decoded == input)
+    {
+        out.pop();
+    }
+    out
+}
+
+/// `Lucene90NormsConsumer.numBytesPerValue`: width class of the value range.
+fn num_bytes_per_value(min: i64, max: i64) -> u8 {
+    if min >= max {
+        0
+    } else if min >= i64::from(i8::MIN) && max <= i64::from(i8::MAX) {
+        1
+    } else if min >= i64::from(i16::MIN) && max <= i64::from(i16::MAX) {
+        2
+    } else if min >= i64::from(i32::MIN) && max <= i64::from(i32::MAX) {
+        4
+    } else {
+        8
+    }
+}
+
 /// The on-disk files a docs-only Lucene104 segment references (incl. `.si`).
 /// Postings/terms files carry the per-field suffix; stored/container files do not.
 pub(crate) fn lucene_segment_files(
@@ -2613,6 +2752,7 @@ pub(crate) fn lucene_segment_files(
     postings_suffix: &str,
     positions: bool,
     offsets: bool,
+    norms: bool,
 ) -> Vec<String> {
     let mut files: Vec<String> = [".si", ".fnm", ".fdt", ".fdx", ".fdm"]
         .iter()
@@ -2624,6 +2764,11 @@ pub(crate) fn lucene_segment_files(
         if offsets {
             postings_exts.push(".pay");
         }
+    }
+    if norms {
+        // segment-level files: no postings suffix
+        files.push(format!("{name}.nvd"));
+        files.push(format!("{name}.nvm"));
     }
     for ext in postings_exts {
         files.push(format!("{name}_{postings_suffix}{ext}"));
@@ -2641,6 +2786,9 @@ const STORED_INDEX_VERSION: u32 = 0;
 const STORED_CHUNK_SIZE: u32 = 10 * 8 * 1024;
 const STORED_MAX_DOCS_PER_CHUNK: u32 = 10;
 const STORED_BLOCK_SHIFT: u32 = 10;
+const NUM_SUB_BLOCKS: usize = 10;
+const DICT_SIZE_FACTOR: usize = 2;
+const LZ4_MAX_DISTANCE: usize = 1 << 16;
 
 /// `StoredFieldsInts.writeInts` — the only shape this tier writes is all-equal
 /// (empty docs), but the general body is implemented for #49's content tier.
@@ -2700,6 +2848,9 @@ impl DirectMonotonic {
         if self.values.is_empty() {
             return;
         }
+        // block data offsets are relative to the table's data base (the reader
+        // slices the data stream at the pointer recorded in the .fdm)
+        let base = data.buf().len();
         let block_size = 1usize << self.block_shift;
         for chunk in self.values.chunks(block_size) {
             let first = chunk[0];
@@ -2718,11 +2869,14 @@ impl DirectMonotonic {
             }
             meta.write_long(min as u64);
             meta.write_int(avg_inc.to_bits());
-            meta.write_long(u64::try_from(data.buf().len()).unwrap_or(u64::MAX));
+            meta.write_long(u64::try_from(data.buf().len() - base).unwrap_or(u64::MAX));
             if max_delta == 0 {
                 meta.write_byte(0);
             } else {
-                let bits = 64u32 - (max_delta as u64 | 1).leading_zeros();
+                // DirectWriter only supports these widths; round up to the next
+                const SUPPORTED: [u32; 14] = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64];
+                let raw = 64u32 - (max_delta as u64 | 1).leading_zeros();
+                let bits = SUPPORTED.iter().copied().find(|&b| b >= raw).unwrap_or(64);
                 pack_direct(&adjusted, bits, data);
                 meta.write_byte(bits as u8);
             }
@@ -2786,6 +2940,10 @@ pub(crate) struct LuceneStoredFieldsWriter {
     num_chunks: u64,
     num_dirty_chunks: u64,
     num_dirty_docs: u64,
+    /// The buffered chunk body (documents concatenated) and per-doc counters.
+    buffered_body: Vec<u8>,
+    num_stored_fields: Vec<i32>,
+    end_offsets: Vec<i32>,
 }
 
 impl LuceneStoredFieldsWriter {
@@ -2812,19 +2970,42 @@ impl LuceneStoredFieldsWriter {
             num_chunks: 0,
             num_dirty_chunks: 0,
             num_dirty_docs: 0,
+            buffered_body: Vec::new(),
+            num_stored_fields: Vec::new(),
+            end_offsets: Vec::new(),
         }
     }
 
-    /// `startDocument` + `writeField`-less `finishDocument` for an empty doc.
+    /// `startDocument` for a doc with no stored fields.
     pub(crate) fn start_empty_document(&mut self) {
+        self.start_document();
+        self.finish_document();
+    }
+
+    /// `startDocument`: begins buffering one stored document.
+    pub(crate) fn start_document(&mut self) {
+        self.num_stored_fields.push(0);
+    }
+
+    /// `writeField` for a raw value blob (already type-tagged by the caller).
+    pub(crate) fn write_field(&mut self, bytes: &[u8]) {
+        *self.num_stored_fields.last_mut().unwrap_or(&mut 0) += 1;
+        self.buffered_body.extend_from_slice(bytes);
+    }
+
+    /// `finishDocument`: closes the buffered doc; flushes at chunk boundaries.
+    pub(crate) fn finish_document(&mut self) {
+        let doc_bytes = self.buffered_body.len();
+        self.end_offsets
+            .push(i32::try_from(doc_bytes).unwrap_or(i32::MAX));
         self.buffered_docs += 1;
         if self.buffered_docs >= STORED_MAX_DOCS_PER_CHUNK {
             self.flush(false);
         }
     }
 
-    /// `flush(force)`: chunk header + zero stored fields + zero lengths + LZ4 of
-    /// nothing (the empty corpus never trips the sliced path).
+    /// `flush(force)`: chunk header + stored-fields counts + lengths + LZ4 body.
+    /// The sliced path (bodies ≥ 2× chunk size) is never produced by this port.
     fn flush(&mut self, force: bool) {
         self.num_chunks += 1;
         if force {
@@ -2838,13 +3019,46 @@ impl LuceneStoredFieldsWriter {
         let dirty_bit = u32::from(force) << 1;
         self.fdt.write_vint(self.doc_base);
         self.fdt.write_vint(self.buffered_docs << 2 | dirty_bit);
-        let zeros = vec![0i32; usize::try_from(self.buffered_docs).unwrap_or(0)];
-        write_stored_ints(&zeros, &mut self.fdt);
-        write_stored_ints(&zeros, &mut self.fdt);
-        let compressed = crate::codec::lz4::compress(&[]);
-        self.fdt.write_bytes(&compressed);
+        let lengths: Vec<i32> = self
+            .end_offsets
+            .iter()
+            .scan(0i32, |prev, &end| {
+                let delta = end - *prev;
+                *prev = end;
+                Some(delta)
+            })
+            .collect();
+        write_stored_ints(&self.num_stored_fields, &mut self.fdt);
+        write_stored_ints(&lengths, &mut self.fdt);
+        // LZ4WithPresetDictCompressionMode framing: [vint dictLen][vint blockLen]
+        // [vint compressedLen per sub block][LZ4 streams]. Sub blocks compress
+        // standalone (their match offsets stay inside the block), which decodes
+        // identically to Lucene's dictionary-seeded variant.
+        let len = self.buffered_body.len();
+        let dict_len = usize::min(LZ4_MAX_DISTANCE, len / (NUM_SUB_BLOCKS * DICT_SIZE_FACTOR));
+        let block_len = (len - dict_len).div_ceil(NUM_SUB_BLOCKS);
+        self.fdt
+            .write_vint(u32::try_from(dict_len).unwrap_or(u32::MAX));
+        self.fdt
+            .write_vint(u32::try_from(block_len).unwrap_or(u32::MAX));
+        let mut streams = compress_stored_block(&self.buffered_body[..dict_len]);
+        self.fdt
+            .write_vint(u32::try_from(streams.len()).unwrap_or(u32::MAX));
+        let mut at = dict_len;
+        while at < len {
+            let l = usize::min(block_len, len - at);
+            let sub = compress_stored_block(&self.buffered_body[at..at + l]);
+            self.fdt
+                .write_vint(u32::try_from(sub.len()).unwrap_or(u32::MAX));
+            streams.extend_from_slice(&sub);
+            at += l;
+        }
+        self.fdt.write_bytes(&streams);
         self.doc_base += self.buffered_docs;
         self.buffered_docs = 0;
+        self.buffered_body.clear();
+        self.num_stored_fields.clear();
+        self.end_offsets.clear();
     }
 
     /// `finish` + both closes: builds `.fdx`, finishes `.fdm`, footers, writes all

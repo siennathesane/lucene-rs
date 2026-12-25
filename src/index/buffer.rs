@@ -182,7 +182,12 @@ fn encode_lucene_postings(
     let mut field_terms: FieldTerms = Vec::new();
     for (field_number, field_buffer) in fields.iter().enumerate() {
         let Some(fb) = field_buffer else { continue };
-        postings.set_field(fb.has_freqs, fb.has_positions, fb.has_offsets);
+        postings.set_field(crate::index::lucene_writer::FieldModes {
+            freqs: fb.has_freqs,
+            positions: fb.has_positions,
+            offsets: fb.has_offsets,
+            norms: fb.has_norms,
+        });
         let mut order: Vec<(Box<[u8]>, u32)> =
             fb.ids.iter().map(|(k, v)| (k.clone(), *v)).collect();
         order.sort_by(|a, b| a.0.cmp(&b.0));
@@ -226,7 +231,8 @@ fn encode_lucene_postings(
                 for ((d, f), (pos, offs)) in
                     docs.iter().zip(&freqs).zip(positions.iter().zip(&offsets))
                 {
-                    postings.write_doc(*d, *f);
+                    let norm = fb.norms.get(*d as usize).copied().unwrap_or(1);
+                    postings.write_doc(*d, *f, norm);
                     if fb.has_offsets {
                         for (p, (start, end)) in pos.iter().zip(offs) {
                             postings.write_position(*p, *start, *end);
@@ -239,7 +245,8 @@ fn encode_lucene_postings(
                 }
             } else {
                 for (d, f) in docs.iter().zip(&freqs) {
-                    postings.write_doc(*d, *f);
+                    let norm = fb.norms.get(*d as usize).copied().unwrap_or(1);
+                    postings.write_doc(*d, *f, norm);
                 }
             }
             let df = u32::try_from(docs.len()).unwrap_or(0);
@@ -254,6 +261,65 @@ fn encode_lucene_postings(
     }
     field_terms
 }
+/// The vint encoding of `v` (vints match our native convention).
+fn vint_bytes(v: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut value = v;
+    while value & !0x7F != 0 {
+        out.push(((value & 0x7F) | 0x80) as u8);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+/// The byte length of a vint encoding of `v` (vints match our native convention).
+/// Streams each buffered record's stored values into the Lucene90 chunk writer,
+/// re-tagging them with Lucene90's per-type tags (`STRING`/`BYTE_ARR`/`LONG`/`DOUBLE`).
+fn write_lucene_stored(
+    stored: &mut crate::index::lucene_writer::LuceneStoredFieldsWriter,
+    records: &[Vec<u8>],
+) -> Result<()> {
+    for record in records {
+        stored.start_document();
+        let mut input = crate::codec::store::In::new(record, 0);
+        let count = input.read_vint();
+        for _ in 0..count {
+            let _field_number = input.read_vint();
+            let tag = input.read_byte();
+            match tag {
+                // native record shape == Lucene90 STRING/BYTE_ARR shape, and the
+                // native tag values coincide numerically with Lucene90's
+                crate::index::stored::T_TEXT | crate::index::stored::T_BYTES => {
+                    let len = input.read_vint() as usize;
+                    let mut value = vec![tag];
+                    value.extend_from_slice(&vint_bytes(len as u32));
+                    value.extend_from_slice(&record[input.pos..input.pos + len]);
+                    input.pos += len;
+                    stored.write_field(&value);
+                }
+                crate::index::stored::T_I64 => {
+                    let v = input.read_zlong();
+                    let mut value = [0u8; 9];
+                    value[0] = 0x04; // Lucene90 NUMERIC_LONG tag
+                    value[1..].copy_from_slice(&v.to_le_bytes());
+                    stored.write_field(&value);
+                }
+                crate::index::stored::T_F64 => {
+                    let v = f64::from_bits(input.read_long());
+                    let mut value = [0u8; 9];
+                    value[0] = 0x05; // Lucene90 NUMERIC_DOUBLE tag
+                    value[1..].copy_from_slice(&v.to_bits().to_le_bytes());
+                    stored.write_field(&value);
+                }
+                _ => return Err(Error::Corrupt("unsupported stored value type".into())),
+            }
+        }
+        stored.finish_document();
+    }
+    Ok(())
+}
+
 /// One field's terms in dictionary order with their Lucene postings term states.
 type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)>)>;
 
@@ -714,12 +780,11 @@ impl DocumentsBuffer {
                     == crate::document::IndexOptions::DocsAndFreqsAndPositionsAndOffsets)
                 && info.doc_values.is_none()
                 && info.point_kind.is_none()
-                && info.vector.is_none()
-                && !info.has_norms;
+                && info.vector.is_none();
             if !supported {
                 return Err(Error::IllegalArgument(format!(
-                    "Lucene104 write format currently supports docs, docs+freqs and \
-                     docs+freqs+positions (norms-free) fields only: {}",
+                    "Lucene104 write format currently supports docs, docs+freqs, \
+                     positions and offsets (no dv/points/vectors) fields only: {}",
                     info.name
                 )));
             }
@@ -755,18 +820,42 @@ impl DocumentsBuffer {
             },
         )?;
 
-        // stored fields: empty-doc chunks (docs-only corpus)
+        // stored fields: decode each buffered record into the chunk writer; the
+        // Lucene90 per-value tags mirror our native ones for text/bytes/long/double
         let mut stored = crate::index::lucene_writer::LuceneStoredFieldsWriter::new(name, id);
-        for _ in 0..self.max_doc {
-            stored.start_empty_document();
-        }
+        write_lucene_stored(&mut stored, self.stored.records())?;
         stored.close(dir, name)?;
+
+        // norms: one dense quantized column per normed field
+        let normed: Vec<(u32, Vec<u8>)> = infos
+            .iter()
+            .filter(|f| f.has_norms)
+            .map(|f| {
+                let mut dense = self
+                    .fields
+                    .get(f.number as usize)
+                    .and_then(Option::as_ref)
+                    .map(|fb| fb.norms.clone())
+                    .unwrap_or_default();
+                dense.resize(self.max_doc as usize, 1);
+                (f.number, dense)
+            })
+            .collect();
+        if !normed.is_empty() {
+            let mut norms_writer = crate::index::lucene_writer::LuceneNormsWriter::new(id);
+            for (number, norms) in &normed {
+                norms_writer.add_field(*number, self.max_doc, norms);
+            }
+            norms_writer.close(dir, name)?;
+        }
 
         // .si (Lucene99SegmentInfoFormat) with the stored-format mode attribute
         let positions = infos.iter().any(|f| f.index_options.has_positions());
         let offsets = infos.iter().any(|f| f.index_options.has_offsets());
-        let files: Vec<String> =
-            crate::index::lucene_writer::lucene_segment_files(name, &suffix, positions, offsets);
+        let has_norms = infos.iter().any(|f| f.has_norms);
+        let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
+            name, &suffix, positions, offsets, has_norms,
+        );
         crate::index::lucene_writer::write_si_with_attributes(
             dir,
             name,
