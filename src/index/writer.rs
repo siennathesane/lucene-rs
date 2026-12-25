@@ -1079,6 +1079,7 @@ impl IndexWriter {
                         positions,
                         offsets,
                         norms,
+                        state.field_infos.iter().any(|f| f.doc_values.is_some()),
                     );
                     crate::index::lucene_writer::LuceneSegmentRef {
                         name: &seg.name,
@@ -1177,6 +1178,7 @@ impl IndexWriter {
                             positions,
                             offsets,
                             norms,
+                            state.field_infos.iter().any(|f| f.doc_values.is_some()),
                         ));
                     }
                 } else {
@@ -1201,6 +1203,7 @@ impl IndexWriter {
                     positions,
                     offsets,
                     norms,
+                    state.field_infos.iter().any(|f| f.doc_values.is_some()),
                 ));
             } else {
                 keep.extend(segment_files(s));
