@@ -880,6 +880,11 @@ impl IndexWriter {
                 live.encode()
             };
             write_unsynced(&dir.join(&file), &bytes)?;
+            // the deletion generation belongs to the segment's recorded file set
+            // (the Lucene cleanup keeps exactly those files)
+            if let Some(files) = state.segment_files.get_mut(&name) {
+                files.push(file.clone());
+            }
             state.pending_liv.push(file);
             if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
                 s.del_gen = del_gen;
@@ -1070,7 +1075,13 @@ impl IndexWriter {
                         name: &seg.name,
                         id,
                         codec_name: "Lucene104",
-                        del_gen: -1,
+                        // 0 means "no deletions yet" in the native bookkeeping;
+                        // Lucene encodes that as -1 (the first generation is 1)
+                        del_gen: if seg.del_gen == 0 {
+                            -1
+                        } else {
+                            i64::try_from(seg.del_gen).unwrap_or(-1)
+                        },
                         del_count: seg.del_count,
                         max_doc: seg.max_doc,
                         files,
