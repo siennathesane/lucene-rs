@@ -34,10 +34,10 @@ const DOCS_PER_CHUNK: usize = 128;
 /// Lucene's `DEFAULT_CHUNK_SIZE`.
 const CHUNK_SIZE: usize = 1 << 14;
 
-const T_TEXT: u8 = 0;
-const T_BYTES: u8 = 1;
-const T_I64: u8 = 2;
-const T_F64: u8 = 3;
+pub const T_TEXT: u8 = 0;
+pub const T_BYTES: u8 = 1;
+pub const T_I64: u8 = 2;
+pub const T_F64: u8 = 3;
 
 struct ChunkIndexEntry {
     file_offset: u64,
@@ -121,6 +121,12 @@ impl StoredFieldsWriter {
         full.write_bytes(&record.buf);
         self.records.push(full.buf);
         Ok(())
+    }
+
+    /// The per-document raw records (each leading with its field-count vInt), in
+    /// document order; the Lucene-format flush decodes them.
+    pub fn records(&self) -> &[Vec<u8>] {
+        &self.records
     }
 
     /// Appends an already-encoded record (used by merges); the record carries its
