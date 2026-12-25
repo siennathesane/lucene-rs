@@ -1078,6 +1078,7 @@ impl IndexWriter {
                                 .any(|f| f.index_options.has_offsets()),
                             norms: state.field_infos.iter().any(|f| f.has_norms),
                             doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                            points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
                         },
                     );
                     crate::index::lucene_writer::LuceneSegmentRef {
@@ -1179,6 +1180,7 @@ impl IndexWriter {
                                     .field_infos
                                     .iter()
                                     .any(|f| f.doc_values.is_some()),
+                                points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
                             },
                         ));
                     }
@@ -1203,6 +1205,7 @@ impl IndexWriter {
                             .any(|f| f.index_options.has_offsets()),
                         norms: state.field_infos.iter().any(|f| f.has_norms),
                         doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                        points: state.field_infos.iter().any(|f| f.point_kind.is_some()),
                     },
                 ));
             } else {

@@ -418,7 +418,27 @@ fn vint_bytes(v: u32) -> Vec<u8> {
     out
 }
 
-/// The byte length of a vint encoding of `v` (vints match our native convention).
+/// Writes the Lucene90 points files (`.kdd`/`.kdi`/`.kdm`) for every 1-D point field.
+fn write_lucene_points(
+    dir: &Path,
+    name: &str,
+    id: &[u8; 16],
+    points: &crate::index::points::PointFields,
+) -> Result<()> {
+    let point_fields: Vec<(u32, Vec<(u64, u32)>)> = points
+        .iter()
+        .map(|(number, pts)| (*number, pts.iter().map(|p| (p.value, p.doc)).collect()))
+        .collect();
+    if point_fields.is_empty() {
+        return Ok(());
+    }
+    let mut points_writer = crate::index::lucene_writer::LucenePointsWriter::new(id);
+    for (number, pts) in &point_fields {
+        points_writer.write_field(*number, pts.clone());
+    }
+    points_writer.close(dir, name)
+}
+
 /// Streams each buffered record's stored values into the Lucene90 chunk writer,
 /// re-tagging them with Lucene90's per-type tags (`STRING`/`BYTE_ARR`/`LONG`/`DOUBLE`).
 fn write_lucene_stored(
@@ -913,10 +933,11 @@ impl DocumentsBuffer {
         w.finish(dir)
     }
 
-    /// Lucene104-mode flush: docs-only fields (`IndexOptions::Docs`, no norms, no
-    /// stored values, no dv/points/vectors) into the Apache Lucene 10.6.1 formats.
-    /// Returns the segment's 16-byte Lucene id. Multi-field segments and
-    /// content-bearing stored fields are later tiers (#48/#49).
+    /// Lucene104-mode flush: indexed fields (docs through offsets), dense
+    /// numeric/keyword/binary dv, dense norms, stored bodies and 1-D points
+    /// into the Apache Lucene 10.6.1 formats. Returns the segment's 16-byte
+    /// Lucene id. Sparse dv, multi-valued dv and vectors are later tiers.
+    #[allow(clippy::too_many_lines)]
     pub fn flush_lucene(
         self,
         dir: &Path,
@@ -941,12 +962,24 @@ impl DocumentsBuffer {
                             | crate::document::DocValuesType::Binary,
                     )
                 );
+            let points_ok = info
+                .point_kind
+                .is_none_or(|k| matches!(k, crate::document::DocValuesType::I64));
             let supported = indexed_ok
                 && dv_ok
-                && info.point_kind.is_none()
+                && points_ok
                 && info.vector.is_none()
                 && (info.index_options != crate::document::IndexOptions::None
-                    || info.doc_values.is_some());
+                    || info.doc_values.is_some()
+                    || info.point_kind.is_some());
+            if !supported {
+                return Err(Error::IllegalArgument(format!(
+                    "Lucene104 write format currently supports indexed (docs through \
+                     offsets) fields, numeric/keyword dv fields, 1-D i64 points, or \
+                     both (no binary point dims, sparse dv, vectors) fields only: {}",
+                    info.name
+                )));
+            }
             if !supported {
                 return Err(Error::IllegalArgument(format!(
                     "Lucene104 write format currently supports indexed (docs through \
@@ -1005,6 +1038,8 @@ impl DocumentsBuffer {
 
         write_lucene_norms(dir, name, id, self.max_doc, &self.fields, infos)?;
 
+        write_lucene_points(dir, name, id, &self.points)?;
+
         // .si (Lucene99SegmentInfoFormat) with the stored-format mode attribute
         let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
             name,
@@ -1014,6 +1049,7 @@ impl DocumentsBuffer {
                 offsets: infos.iter().any(|f| f.index_options.has_offsets()),
                 norms: infos.iter().any(|f| f.has_norms),
                 doc_values: infos.iter().any(|f| f.doc_values.is_some()),
+                points: infos.iter().any(|f| f.point_kind.is_some()),
             },
         );
         crate::index::lucene_writer::write_si_with_attributes(
