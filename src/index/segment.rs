@@ -84,10 +84,167 @@ impl SegmentInfo {
 /// (`Lucene104`) are the only written format.
 pub(crate) struct SegmentData(pub(crate) Box<crate::index::lucene::LuceneSegmentData>);
 
-impl SegmentData {
-    /// The Lucene-format data (the only kind).
-    pub(crate) fn as_lucene(&self) -> &crate::index::lucene::LuceneSegmentData {
-        &self.0
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Out::new();
+        write_header(&mut out, SI_CODEC, self.format_version);
+        write_string(&mut out, &self.name);
+        out.write_vint(self.max_doc);
+        out.write_vint(u32_from(self.fields.len(), "fields")?);
+        for f in self.fields.iter() {
+            write_string(&mut out, &f.name);
+            out.write_vint(f.number);
+            out.write_byte(f.index_options.to_byte());
+            out.write_byte(u8::from(f.has_norms));
+            if self.format_version >= 2 {
+                out.write_byte(f.doc_values.map_or(0, DocValuesType::to_byte));
+            }
+            if self.format_version >= 4 {
+                out.write_byte(f.point_kind.map_or(0, DocValuesType::to_byte));
+            }
+            if self.format_version >= 5 {
+                match f.vector {
+                    None => out.write_byte(0),
+                    Some((dim, sim)) => {
+                        out.write_byte(1);
+                        out.write_vint(dim);
+                        out.write_byte(sim.to_byte());
+                    }
+                }
+            }
+            if let Some(s) = self.field_stats(f.number) {
+                out.write_byte(1);
+                out.write_vlong(s.doc_count);
+                out.write_vlong(s.sum_total_term_freq);
+                out.write_vlong(s.sum_doc_freq);
+                out.write_vlong(s.num_terms);
+                out.write_vlong(s.terms_index_fp);
+                out.write_vlong(s.norms_offset.map_or(0, |o| o.saturating_add(1)));
+            } else {
+                out.write_byte(0);
+            }
+        }
+        if self.format_version >= 6 {
+            let fields = self.index_sort.as_deref().unwrap_or(&[]);
+            out.write_vint(u32::try_from(fields.len()).unwrap_or(u32::MAX));
+            for f in fields {
+                write_string(&mut out, &f.field);
+                out.write_byte(match f.order {
+                    crate::search::SortOrder::Asc => 0,
+                    crate::search::SortOrder::Desc => 1,
+                });
+                out.write_byte(match f.missing {
+                    crate::search::MissingValue::First => 0,
+                    crate::search::MissingValue::Last => 1,
+                });
+                out.write_byte(match f.selector {
+                    crate::search::Selector::Min => 0,
+                    crate::search::Selector::Max => 1,
+                });
+            }
+        }
+        write_footer(&mut out);
+        Ok(out.buf)
+    }
+
+    fn decode(data: &[u8], file: &str) -> Result<Self> {
+        verify_checksum(data, file)?;
+        let (start, format_version) = match check_header(data, SI_CODEC, 6, file) {
+            Ok(start) => (start, 6),
+            Err(_) => match check_header(data, SI_CODEC, 5, file) {
+                Ok(start) => (start, 5),
+                Err(_) => match check_header(data, SI_CODEC, 4, file) {
+                    Ok(start) => (start, 4),
+                    Err(_) => match check_header(data, SI_CODEC, 3, file) {
+                        Ok(start) => (start, 3),
+                        Err(_) => match check_header(data, SI_CODEC, 2, file) {
+                            Ok(start) => (start, 2),
+                            Err(_) => (check_header(data, SI_CODEC, 1, file)?, 1),
+                        },
+                    },
+                },
+            },
+        };
+        let mut i = In::new(data, start);
+        let name = read_string(&mut i, file)?;
+        let max_doc = i.read_vint();
+        let n = i.read_vint();
+        let mut info = Self {
+            format_version,
+            name,
+            max_doc,
+            fields: FieldInfos::default(),
+            stats: Vec::new(),
+            index_sort: None,
+            files: Vec::new(),
+        };
+        for _ in 0..n {
+            let name = read_string(&mut i, file)?;
+            let number = i.read_vint();
+            let index_options = IndexOptions::from_byte(i.read_byte())
+                .ok_or_else(|| corrupt(format!("{file}: bad index options")))?;
+            let has_norms = i.read_byte() != 0;
+            let doc_values = if format_version >= 2 {
+                match i.read_byte() {
+                    0 => None,
+                    b => Some(
+                        DocValuesType::from_byte(b)
+                            .ok_or_else(|| corrupt("invalid doc values metadata"))?,
+                    ),
+                }
+            } else {
+                None
+            };
+            let point_kind = if format_version >= 4 {
+                match i.read_byte() {
+                    0 => None,
+                    b => Some(
+                        DocValuesType::from_byte(b)
+                            .ok_or_else(|| corrupt("invalid point metadata"))?,
+                    ),
+                }
+            } else {
+                None
+            };
+            let vector = if format_version >= 5 {
+                match i.read_byte() {
+                    0 => None,
+                    1 => {
+                        let dim = i.read_vint();
+                        let sim = crate::document::VectorSim::from_byte(i.read_byte())
+                            .ok_or_else(|| corrupt("invalid vector similarity"))?;
+                        Some((dim, sim))
+                    }
+                    _ => return Err(corrupt("invalid vector metadata")),
+                }
+            } else {
+                None
+            };
+            info.fields.insert(FieldInfo {
+                doc_values,
+                name,
+                number,
+                index_options,
+                has_norms,
+                point_kind,
+                vector,
+                dv_multi: false,
+            })?;
+            if i.read_byte() == 1 {
+                let stats = FieldStats {
+                    doc_count: i.read_vlong(),
+                    sum_total_term_freq: i.read_vlong(),
+                    sum_doc_freq: i.read_vlong(),
+                    num_terms: i.read_vlong(),
+                    terms_index_fp: i.read_vlong(),
+                    norms_offset: i.read_vlong().checked_sub(1),
+                };
+                info.set_field_stats(number, stats);
+            }
+        }
+        if format_version >= 6 {
+            info.index_sort = decode_sort_record(&mut i, file)?;
+        }
+        Ok(info)
     }
 }
 

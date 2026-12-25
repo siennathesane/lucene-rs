@@ -42,7 +42,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let points_mode = args
         .iter()
         .position(|a| a.starts_with("--points"))
-        .map(|p| args.get(p + 1).filter(|v| !v.starts_with("--")).map_or("dense", String::as_str));
+        .map(|p| {
+            args.get(p + 1)
+                .filter(|v| !v.starts_with("--"))
+                .map_or("dense", String::as_str)
+        });
     let stored_body = args.iter().any(|a| a == "--stored-body");
     let docs_only = args.iter().any(|a| a == "--docs-only");
     let omit_norms = args.iter().any(|a| a == "--omit-norms");
@@ -52,17 +56,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dv_multi = args.iter().any(|a| a == "--dv-multi");
     let stored_numeric = args.iter().any(|a| a == "--stored-numeric");
     let dv_large = args.iter().any(|a| a == "--dv-large");
-    let delete_term = args
-        .iter()
-        .position(|a| a == "--delete-term")
-        .and_then(|p| args.get(p + 1));
-    // commit every N documents: a multi-segment index for the container gates
-    let flush_every = args
-        .iter()
-        .position(|a| a == "--flush-every")
-        .and_then(|p| args.get(p + 1))
-        .and_then(|v| v.parse::<u64>().ok());
-    let force_merge = args.iter().any(|a| a == "--force-merge");
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -174,10 +167,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Store::No,
             ));
         }
-        if let Some(mode) = points_mode {
-            if let Some(v) = lucene_rs_bench::point_value(mode, docs) {
-                doc.add(Field::point_i64("n", v));
-            }
+        if let Some(mode) = points_mode
+            && let Some(v) = lucene_rs_bench::point_value(mode, docs)
+        {
+            doc.add(Field::point_i64("n", v));
         }
         if let Some(dim) = vectors_dim {
             doc.add(Field::knn_vector(
