@@ -8,7 +8,7 @@ pub mod deletion;
 pub mod doc_values;
 pub mod field_infos;
 pub mod live_docs;
-pub mod lucene_writer;
+pub mod lucene;
 pub mod merge;
 pub(crate) mod points;
 pub mod reader;

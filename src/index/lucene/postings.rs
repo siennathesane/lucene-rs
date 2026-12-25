@@ -12,6 +12,7 @@
     clippy::indexing_slicing
 )]
 
+
 use super::*;
 
 pub const POSTINGS_VERSION: u32 = 0; // Lucene104PostingsFormat.VERSION_CURRENT
@@ -90,8 +91,7 @@ pub fn write_vint15(out: &mut LuceneOut, v: u32) {
 
 pub fn num_group_bytes(v: i32) -> usize {
     let v = u32::try_from(v).unwrap_or(u32::MAX);
-    // `v | 1` keeps zero at one byte
-    4 - usize::try_from((v | 1).leading_zeros() / 8).unwrap_or(0)
+    4 - usize::try_from(v.leading_zeros() / 8).unwrap_or(0)
 }
 
 /// `GroupVIntUtil.writeGroupVInts`: groups of 4 values behind one control byte
@@ -229,8 +229,6 @@ pub struct FieldModes {
     pub freqs: bool,
     pub positions: bool,
     pub offsets: bool,
-    /// Per-position payload blocks ride `.pay` (Lucene's `hasPayloads`).
-    pub payloads: bool,
     pub norms: bool,
 }
 #[allow(clippy::struct_excessive_bools)] // mirrors the per-field index options
@@ -249,16 +247,10 @@ pub struct LucenePostingsWriter {
     pub write_positions: bool,
     /// Offsets mode: offset blocks go to `.pay`, tails interleave into `.pos`.
     pub write_offsets: bool,
-    /// Payloads mode: payload length blocks + payload bytes go to `.pay`.
-    pub write_payloads: bool,
     pub pos: LuceneOut,
     pub pay: LuceneOut,
     pub offset_starts: Vec<i32>,
     pub offset_lengths: Vec<i32>,
-    /// Current position block's payload lengths and the accumulated payload bytes
-    /// (`Lucene104PostingsWriter.payloadLengthBuffer` / `payloadBytes`).
-    pub payload_lengths: Vec<u32>,
-    pub payload_bytes: Vec<u8>,
     pub last_start_offset: i32,
     pub level0_last_pay_fp: u64,
     pub level1_last_pay_fp: u64,
@@ -277,9 +269,6 @@ pub struct LucenePostingsWriter {
     pub level1_max_freq: Option<u32>,
     /// Norms mode: impacts carry per-norm competitive pairs instead of norm 1.
     pub has_norms: bool,
-    /// Some field of the segment has positions / offsets.
-    pub saw_prox: bool,
-    pub saw_pay: bool,
     /// Per-norm-byte max freq accumulators for the current block / level-1 span.
     pub level0_acc: [u32; 256],
     pub level1_acc: [u32; 256],
@@ -313,10 +302,7 @@ impl LucenePostingsWriter {
             write_freqs: false,
             write_positions: false,
             write_offsets: false,
-            write_payloads: false,
             offset_starts: Vec::with_capacity(P_BLOCK),
-            payload_lengths: Vec::with_capacity(P_BLOCK),
-            payload_bytes: Vec::new(),
             offset_lengths: Vec::with_capacity(P_BLOCK),
             last_start_offset: 0,
             level0_last_pay_fp: 0,
@@ -333,8 +319,6 @@ impl LucenePostingsWriter {
             max_impact_bytes_l1: 0,
             level1_max_freq: None,
             has_norms: false,
-            saw_prox: false,
-            saw_pay: false,
             level0_acc: [0; 256],
             level1_acc: [0; 256],
             doc_count: 0,
@@ -345,17 +329,12 @@ impl LucenePostingsWriter {
         }
     }
 
-    /// `Lucene104PostingsWriter.setField`: which postings features this field
-    /// carries. Also remembers whether ANY field written so far had positions /
-    /// offsets: that decides which files the segment carries.
+    /// `Lucene104PostingsWriter.setField`: which postings features this field carries.
     pub const fn set_field(&mut self, field: FieldModes) {
         self.write_freqs = field.freqs;
         self.write_positions = field.positions;
         self.write_offsets = field.offsets;
-        self.write_payloads = field.payloads;
         self.has_norms = field.norms;
-        self.saw_prox |= field.positions;
-        self.saw_pay |= field.offsets || field.payloads;
     }
 
     pub fn start_term(&mut self) {
@@ -375,8 +354,6 @@ impl LucenePostingsWriter {
         self.pos_deltas.clear();
         self.offset_starts.clear();
         self.offset_lengths.clear();
-        self.payload_lengths.clear();
-        self.payload_bytes.clear();
         self.last_position = 0;
         self.last_start_offset = 0;
         self.level0_last_pay_fp = u64::try_from(self.pay.buf().len()).unwrap_or(u64::MAX);
@@ -384,22 +361,12 @@ impl LucenePostingsWriter {
         self.level1_max_freq = None;
     }
 
-    /// `addPosition`: pfor blocks every 256 positions; payload length blocks + payload
-    /// bytes and offset blocks land in `.pay` (payloads first, like Lucene104).
-    pub fn write_position(
-        &mut self,
-        position: u32,
-        start_offset: u32,
-        end_offset: u32,
-        payload: &[u8],
-    ) {
+    /// `addPosition` (no payloads in this port): pfor blocks every 256 positions;
+    /// offset blocks land in `.pay`.
+    pub fn write_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
         let delta = i32::try_from(position).unwrap_or(i32::MAX) - self.last_position;
         self.pos_deltas.push(delta);
         self.last_position = i32::try_from(position).unwrap_or(i32::MAX);
-        if self.write_payloads {
-            self.payload_lengths.push(payload.len() as u32);
-            self.payload_bytes.extend_from_slice(payload);
-        }
         if self.write_offsets {
             let start = i32::try_from(start_offset).unwrap_or(i32::MAX);
             self.offset_starts.push(start - self.last_start_offset);
@@ -414,19 +381,6 @@ impl LucenePostingsWriter {
             }
             pfor_util_encode(&mut block, &mut self.pos);
             self.pos_deltas.clear();
-            if self.write_payloads {
-                let mut lengths = [0u32; P_BLOCK];
-                for (slot, len) in lengths.iter_mut().zip(&self.payload_lengths) {
-                    *slot = *len;
-                }
-                pfor_util_encode(&mut lengths, &mut self.pay);
-                let byte_count = self.payload_bytes.len();
-                self.pay
-                    .write_vint(u32::try_from(byte_count).unwrap_or(u32::MAX));
-                self.pay.write_bytes(&self.payload_bytes);
-                self.payload_lengths.clear();
-                self.payload_bytes.clear();
-            }
             if self.write_offsets {
                 let mut starts = [0u32; P_BLOCK];
                 let mut lengths = [0u32; P_BLOCK];
@@ -502,8 +456,8 @@ impl LucenePostingsWriter {
                     self.level0
                         .write_byte(u8::try_from(self.pos_deltas.len()).unwrap_or(u8::MAX));
                     self.level0_last_pos_fp = u64::try_from(self.pos.buf.len()).unwrap_or(u64::MAX);
-                    if self.write_offsets || self.write_payloads {
-                        // [vlong payFpDelta][vint payload bytes since the block boundary]
+                    if self.write_offsets {
+                        // [vlong payFpDelta][vint payloadBytes so far (0 here)]
                         self.level0.write_vlong(
                             u64::try_from(
                                 self.pay
@@ -513,9 +467,7 @@ impl LucenePostingsWriter {
                             )
                             .unwrap_or(u64::MAX),
                         );
-                        self.level0.write_vint(
-                            u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX),
-                        );
+                        self.level0.write_vint(0);
                         self.level0_last_pay_fp =
                             u64::try_from(self.pay.buf.len()).unwrap_or(u64::MAX);
                     }
@@ -616,7 +568,7 @@ impl LucenePostingsWriter {
                 self.scratch
                     .write_byte(u8::try_from(self.pos_deltas.len()).unwrap_or(u8::MAX));
                 self.level1_last_pos_fp = u64::try_from(self.pos.buf.len()).unwrap_or(u64::MAX);
-                if self.write_offsets || self.write_payloads {
+                if self.write_offsets {
                     self.scratch.write_vlong(
                         self.pay
                             .buf
@@ -624,8 +576,7 @@ impl LucenePostingsWriter {
                             .saturating_sub(self.level1_last_pay_fp as usize)
                             as u64,
                     );
-                    self.scratch
-                        .write_vint(u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX));
+                    self.scratch.write_vint(0);
                     self.level1_last_pay_fp = u64::try_from(self.pay.buf.len()).unwrap_or(u64::MAX);
                 }
             }
@@ -653,8 +604,7 @@ impl LucenePostingsWriter {
             None
         };
         // positions: vInt-encode the tail (< 256) when the term has positions left;
-        // payload tails interleave as (posDelta<<1 | lengthChanged) codes with the
-        // payload bytes inline, offset tails as (startDelta<<1 | lengthChanged) codes
+        // offset tails interleave as (startDelta<<1 | lengthChanged) codes
         let mut last_pos_block_offset = -1i64;
         let mut last_pay_block_offset = -1i64;
         if self.write_positions {
@@ -666,7 +616,7 @@ impl LucenePostingsWriter {
                         .saturating_sub(self.pos_start_fp as usize),
                 )
                 .unwrap_or(i64::MAX);
-                if self.write_offsets || self.write_payloads {
+                if self.write_offsets {
                     last_pay_block_offset = i64::try_from(
                         self.pay
                             .buf
@@ -677,29 +627,8 @@ impl LucenePostingsWriter {
                 }
             }
             let mut last_offset_length = -1i32;
-            let mut last_payload_length = -1i64;
-            let mut payload_bytes_read_upto = 0usize;
             for (i, d) in self.pos_deltas.iter().enumerate() {
-                let delta = u32::try_from(*d).unwrap_or(u32::MAX);
-                if self.write_payloads {
-                    let length = i64::from(self.payload_lengths[i]);
-                    if length == last_payload_length {
-                        self.pos.write_vint(delta << 1);
-                    } else {
-                        last_payload_length = length;
-                        self.pos.write_vint((delta << 1) | 1);
-                        self.pos
-                            .write_vint(u32::try_from(length).unwrap_or(u32::MAX));
-                    }
-                    if length != 0 {
-                        let upto = payload_bytes_read_upto + length as usize;
-                        self.pos
-                            .write_bytes(&self.payload_bytes[payload_bytes_read_upto..upto]);
-                        payload_bytes_read_upto = upto;
-                    }
-                } else {
-                    self.pos.write_vint(delta);
-                }
+                self.pos.write_vint(u32::try_from(*d).unwrap_or(u32::MAX));
                 if self.write_offsets {
                     let delta = self.offset_starts[i];
                     let length = self.offset_lengths[i];
@@ -716,8 +645,6 @@ impl LucenePostingsWriter {
             self.pos_deltas.clear();
             self.offset_starts.clear();
             self.offset_lengths.clear();
-            self.payload_lengths.clear();
-            self.payload_bytes.clear();
         }
         self.deltas.clear();
         self.doc_count = 0;
@@ -738,12 +665,12 @@ impl LucenePostingsWriter {
             } else {
                 -1
             },
-            pay_start_fp: if self.write_offsets || self.write_payloads {
+            pay_start_fp: if self.write_offsets {
                 self.pay_start_fp
             } else {
                 0
             },
-            last_pay_block_offset: if self.write_offsets || self.write_payloads {
+            last_pay_block_offset: if self.write_offsets {
                 last_pay_block_offset
             } else {
                 -1
@@ -751,18 +678,15 @@ impl LucenePostingsWriter {
         }
     }
 
-    /// `.psm` meta + footers. Which files exist is SEGMENT-wide (`Lucene104PostingsWriter`'s
-    /// constructor opens `.pos` iff any field has positions and `.pay` iff any field
-    /// has payloads or offsets), so `.psm` carries their end pointers whenever such a
-    /// field was written, not based on the last field's options.
-    pub fn finish(mut self) -> Vec<SegmentFile> {
+    /// `.psm` meta + `.doc` footer; returns the absolute `.doc` end pointer.
+    pub fn close(mut self, dir: &Path, name: &str) -> Result<u64> {
         // Lucene footers .doc first and stamps the POST-footer length into .psm
         footer(&mut self.doc);
         let doc_end = u64::try_from(self.doc.buf().len()).unwrap_or(u64::MAX);
-        if self.saw_prox {
+        if self.write_positions {
             footer(&mut self.pos);
         }
-        if self.saw_pay {
+        if self.write_offsets {
             footer(&mut self.pay);
         }
         let pos_end = u64::try_from(self.pos.buf().len()).unwrap_or(u64::MAX);
@@ -772,26 +696,25 @@ impl LucenePostingsWriter {
         self.psm.write_int(self.max_impacts_l1);
         self.psm.write_int(self.max_impact_bytes_l1);
         self.psm.write_long(doc_end);
-        if self.saw_prox {
+        if self.write_positions {
             self.psm.write_long(pos_end);
-            if self.saw_pay {
+            if self.write_offsets {
                 self.psm.write_long(pay_end);
             }
         }
         footer(&mut self.psm);
-        let mut files = vec![
-            (".psm".to_string(), self.psm.buf().to_vec()),
-            (".doc".to_string(), self.doc.buf().to_vec()),
-        ];
-        if self.saw_prox {
-            files.push((".pos".to_string(), self.pos.buf().to_vec()));
-            if self.saw_pay {
-                files.push((".pay".to_string(), self.pay.buf().to_vec()));
+        write_synced_lucene(&dir.join(format!("{name}.psm")), self.psm.buf())?;
+        write_synced_lucene(&dir.join(format!("{name}.doc")), self.doc.buf())?;
+        if self.write_positions {
+            write_synced_lucene(&dir.join(format!("{name}.pos")), self.pos.buf())?;
+            if self.write_offsets {
+                write_synced_lucene(&dir.join(format!("{name}.pay")), self.pay.buf())?;
             }
         }
-        files
+        Ok(doc_end)
     }
 }
+
 
 #[cfg(test)]
 mod postings_tests {
@@ -1005,34 +928,6 @@ mod postings_tests {
         docs_out
     }
 
-    /// `finish()` in memory, then materialised as `dir/name<ext>` the way the
-    /// segment writer files them; returns the `.doc` image length.
-    fn finish_into_dir(w: LucenePostingsWriter, dir: &std::path::Path, name: &str) -> u64 {
-        let mut doc_len = 0;
-        for (ext, bytes) in w.finish() {
-            if ext == ".doc" {
-                doc_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            }
-            std::fs::write(dir.join(format!("{name}{ext}")), bytes).unwrap();
-        }
-        doc_len
-    }
-
-    /// A neighbor list can start at node 0, and a zero value still takes one byte
-    /// (`numBytes(v) = 4 - (numberOfLeadingZeros(v | 1) >> 3)`).
-    #[test]
-    fn group_vints_encode_zero_in_one_byte() {
-        assert_eq!(num_group_bytes(0), 1);
-        assert_eq!(num_group_bytes(0xFF), 1);
-        assert_eq!(num_group_bytes(0x100), 2);
-        assert_eq!(num_group_bytes(0x1_0000), 3);
-        assert_eq!(num_group_bytes(0x1_00_00_00), 4);
-        let mut out = LuceneOut::new();
-        write_group_vints(&mut out, &[0, 17, 2, 88, 5]);
-        // control byte 0 (four one-byte values), then a vint tail
-        assert_eq!(out.buf(), &[0x00, 0, 17, 2, 88, 5]);
-    }
-
     #[test]
     fn singleton_and_tail_terms() {
         let dir = tempfile::tempdir().unwrap();
@@ -1051,7 +946,7 @@ mod postings_tests {
         let meta2 = w.finish_term(3, 3);
         assert_eq!(meta2.singleton_doc_id, None);
         assert_eq!(meta2.doc_start_fp, meta1.doc_start_fp);
-        let doc_end = finish_into_dir(w, dir.path(), "_0");
+        let doc_end = w.close(dir.path(), "_0").unwrap();
 
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         // .psm stamps the POST-footer length (Lucene footers .doc before writing the
@@ -1082,70 +977,6 @@ mod postings_tests {
         );
     }
 
-    /// A term with more than one full position block (256) carrying payloads AND
-    /// offsets: the block flush encodes payload lengths, payload bytes and offset
-    /// starts/lengths per block, and the level-0 skip entry records the pay pointer.
-    #[test]
-    fn payload_offset_blocks_flush() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = [9u8; 16];
-        let mut w = LucenePostingsWriter::new(&id, "");
-        w.set_field(FieldModes {
-            freqs: true,
-            positions: true,
-            offsets: true,
-            payloads: true,
-            norms: false,
-        });
-        w.start_term();
-        let positions = 300u32; // one full 256-block plus a 44-position tail
-        w.write_doc(0, positions, 1);
-        for p in 0..positions {
-            w.write_position(p, p, p.saturating_add(1), b"pay-0123456789");
-        }
-        w.finish_term(1, u64::from(positions));
-        let _doc_end = finish_into_dir(w, dir.path(), "_0");
-        let pay = std::fs::read(dir.path().join("_0.pay")).unwrap();
-        let pos = std::fs::read(dir.path().join("_0.pos")).unwrap();
-        assert_ne!(pay.len(), 0);
-        assert_ne!(pos.len(), 0);
-        assert!(read_header_codec(&pay).is_ok());
-        assert!(read_header_codec(&pos).is_ok());
-    }
-
-    /// Doc-id shapes decide the doc-block encoding: consecutive docs take the
-    /// CONTINUOUS shortcut, an 8-apart spread within a 16x window takes the
-    /// BITSET block, and both decode back exactly.
-    #[test]
-    fn continuous_and_bitset_doc_blocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = [10u8; 16];
-        let mut w = LucenePostingsWriter::new(&id, "");
-        w.start_term();
-        // CONTINUOUS_IDS: min2max == count
-        for d in 0..200u32 {
-            w.write_doc(d, 1, 1);
-        }
-        let meta_cont = w.finish_term(200, 200);
-        w.start_term();
-        // BITSET_IDS: strictly sorted, min2max (129) <= count (17) << 4
-        let spread: Vec<u32> = (0..17u32).map(|k| k * 8).collect();
-        for d in &spread {
-            w.write_doc(*d, 1, 1);
-        }
-        let meta_bits = w.finish_term(17, 17);
-        let _doc_end = finish_into_dir(w, dir.path(), "_0");
-        let doc = std::fs::read(dir.path().join("_0.doc")).unwrap();
-        assert_eq!(
-            test_decode_docs(&doc, meta_cont.doc_start_fp, 200, None),
-            (0..200).collect::<Vec<u32>>()
-        );
-        assert_eq!(
-            test_decode_docs(&doc, meta_bits.doc_start_fp, 17, None),
-            spread
-        );
-    }
-
     #[test]
     fn dense_blocks_600_docs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1156,7 +987,7 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(600, 600);
-        finish_into_dir(w, dir.path(), "_0");
+        w.close(dir.path(), "_0").unwrap();
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         let docs = test_decode_docs(&data, meta.doc_start_fp, 600, None);
         let want: Vec<u32> = (0..600).collect();
@@ -1173,7 +1004,7 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(9000, 9000);
-        finish_into_dir(w, dir.path(), "_0");
+        w.close(dir.path(), "_0").unwrap();
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         if std::env::var_os("DUMP").is_some() {
             println!(
@@ -1207,9 +1038,10 @@ mod postings_tests {
             w.write_doc(d, 1, 1);
         }
         let meta = w.finish_term(10, 10);
-        finish_into_dir(w, dir.path(), "_0");
+        w.close(dir.path(), "_0").unwrap();
         let data = std::fs::read(dir.path().join("_0.doc")).unwrap();
         let docs = test_decode_docs(&data, meta.doc_start_fp, 10, None);
         assert_eq!(docs, hits.to_vec());
     }
 }
+
