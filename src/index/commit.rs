@@ -198,7 +198,25 @@ impl SegmentInfos {
             Err(e) => return Err(e.into()),
         };
         if crate::index::lucene::is_lucene_segments(&data) {
-            return Self::read_lucene(dir, generation);
+            let infos = crate::index::lucene::read_segments_n(dir, generation)?;
+            return Ok(Self {
+                generation,
+                counter: infos.counter,
+                next_del_gen: 0,
+                segments: infos
+                    .segments
+                    .iter()
+                    .map(|s| SegmentCommitInfo {
+                        name: s.name.clone(),
+                        max_doc: s.max_doc,
+                        del_gen: u64::try_from(s.del_gen).unwrap_or(0),
+                        del_count: s.del_count,
+                        soft_del_gen: 0,
+                        soft_del_count: s.soft_del_count,
+                    })
+                    .collect(),
+                user_data: infos.user_data.into_iter().collect(),
+            });
         }
         let _ = &file;
         let file = native_file;
@@ -347,6 +365,10 @@ impl IndexCommit {
         written: &HashMap<String, Vec<String>>,
     ) -> Self {
         let mut files = vec![segments_file(generation)];
+        let lucene_name = crate::index::lucene::lucene_segments_file(generation);
+        if lucene_name != segments_file(generation) {
+            files.push(lucene_name);
+        }
         for s in &infos.segments {
             files.extend(
                 written

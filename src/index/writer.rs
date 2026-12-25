@@ -917,7 +917,7 @@ impl IndexWriter {
                 }
             }
         }
-        Self::write_live_docs(state, dir)?;
+        Self::write_live_docs(state, dir, write_format)?;
         Self::write_soft_docs(state, dir)
     }
 
@@ -990,7 +990,11 @@ impl IndexWriter {
         Ok(())
     }
 
-    fn write_live_docs(state: &mut WriterState, dir: &Path) -> Result<()> {
+    fn write_live_docs(
+        state: &mut WriterState,
+        dir: &Path,
+        format: crate::index::lucene::WriteFormat,
+    ) -> Result<()> {
         let dirty: Vec<String> = state.dirty_live.drain().collect();
         for name in dirty {
             let Some(live) = state.live.get(&name).cloned() else {
@@ -1005,17 +1009,16 @@ impl IndexWriter {
             }
             let del_gen = state.infos.new_del_gen();
             let file = live_docs_file(&name, del_gen);
-            let bytes = crate::index::lucene::liv_image(
-                &crate::index::lucene::segment_id(&name),
-                del_gen,
-                live.words(),
-            );
+            let bytes = if format == crate::index::lucene::WriteFormat::Lucene104 {
+                crate::index::lucene::liv_image(
+                    &crate::index::lucene::segment_id(&name),
+                    del_gen,
+                    live.words(),
+                )
+            } else {
+                live.encode()
+            };
             write_unsynced(&dir.join(&file), &bytes)?;
-            // the deletion generation belongs to the segment's recorded file set
-            // (the Lucene cleanup keeps exactly those files)
-            if let Some(files) = state.segment_files.get_mut(&name) {
-                files.push(file.clone());
-            }
             state.pending_liv.push(file);
             if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
                 s.del_gen = del_gen;
@@ -1494,6 +1497,10 @@ impl IndexWriter {
         for commit in &state.commits {
             if !commit.is_deleted() {
                 keep.insert(commit.segments_file_name());
+                // Lucene names commits base-36; keep both namings when they differ
+                keep.insert(crate::index::lucene::lucene_segments_file(
+                    commit.generation(),
+                ));
                 keep.extend(commit.file_names().iter().cloned());
             }
         }

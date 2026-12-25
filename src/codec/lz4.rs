@@ -147,7 +147,7 @@ pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec
 /// dictionary. Returns only the newly produced bytes.
 ///
 /// # Errors
-/// Errors on truncated, malformed or out-of-range sequences.
+/// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
 pub fn decompress_with_dict(
     input: &[u8],
     expected_len: usize,
@@ -169,8 +169,8 @@ pub fn decompress_with_dict(
         if pos >= input.len() {
             // the stream ended right after a match: valid LZ4 when the production
             // matches the expected length
-            if out.len() == expected_len {
-                return Ok(out);
+            if out.len() - seed_len == expected_len {
+                return Ok(out.split_off(seed_len));
             }
             return Err(corrupt("lz4: truncated block"));
         }
@@ -205,16 +205,8 @@ pub fn decompress_with_dict(
             return Ok(out.split_off(seed_len));
         }
         if pos == input.len() {
-            // the last sequence carried no match; production is complete
+            // the last sequence: no match part
             return Ok(out.split_off(seed_len));
-        }
-        if pos == input.len() {
-            // the stream ended with a match whose production completes the block
-            // (valid LZ4; Lucene's stored-fields reader decodes such streams)
-            if out.len() == expected_len {
-                return Ok(out);
-            }
-            return Err(corrupt("lz4: truncated literals"));
         }
         // match
         let offset = usize::from(
