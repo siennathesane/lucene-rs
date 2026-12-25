@@ -37,6 +37,7 @@ pub(crate) mod postings;
 pub(crate) mod segment_writer;
 pub(crate) mod stored;
 pub(crate) mod terms;
+pub(crate) mod vectors;
 
 pub(crate) use doc_values::*;
 pub(crate) use points::*;
@@ -44,6 +45,7 @@ pub(crate) use postings::*;
 pub(crate) use segment_writer::*;
 pub(crate) use stored::*;
 pub(crate) use terms::*;
+pub(crate) use vectors::*;
 
 /// Which on-disk format a writer produces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -510,6 +512,16 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
             ));
             attributes.push(("PerFieldPostingsFormat.suffix".to_string(), "0".to_string()));
         }
+        if f.vector.is_some() {
+            attributes.push((
+                "PerFieldKnnVectorsFormat.format".to_string(),
+                VECTORS_FORMAT.to_string(),
+            ));
+            attributes.push((
+                "PerFieldKnnVectorsFormat.suffix".to_string(),
+                "0".to_string(),
+            ));
+        }
         if f.doc_values.is_some() {
             attributes.push((
                 "PerFieldDocValuesFormat.format".to_string(),
@@ -528,7 +540,7 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         }
         let (dim, sim) = f.vector.unwrap_or((0, crate::VectorSim::Euclidean));
         out.write_vint(dim);
-        out.write_byte(0); // VectorEncoding.FLOAT32
+        out.write_byte(1); // VectorEncoding.FLOAT32
         out.write_byte(match sim {
             crate::VectorSim::Euclidean => 0,
             crate::VectorSim::DotProduct => 1,

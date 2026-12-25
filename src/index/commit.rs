@@ -9,6 +9,7 @@ use crate::index::codec_util::{
 use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
 use crate::num::{u32_from, usize_from};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -270,9 +271,26 @@ impl IndexCommit {
     }
 
     pub(crate) fn from_infos(dir: &Path, generation: u64, infos: &SegmentInfos) -> Self {
+        Self::from_infos_with(dir, generation, infos, &HashMap::new())
+    }
+
+    /// Like [`Self::from_infos`], taking each segment's files from `written` (the
+    /// lists the writer recorded as it laid the segments out) and falling back to
+    /// the native extension set for segments it does not know.
+    pub(crate) fn from_infos_with(
+        dir: &Path,
+        generation: u64,
+        infos: &SegmentInfos,
+        written: &HashMap<String, Vec<String>>,
+    ) -> Self {
         let mut files = vec![segments_file(generation)];
         for s in &infos.segments {
-            files.extend(segment_files(s));
+            files.extend(
+                written
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| segment_files(s)),
+            );
         }
         Self {
             dir: dir.to_path_buf(),
