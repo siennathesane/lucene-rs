@@ -1426,11 +1426,13 @@ impl IndexWriter {
                         .field_infos
                         .iter()
                         .any(|f| f.index_options.has_offsets());
+                    let norms = state.field_infos.iter().any(|f| f.has_norms);
                     let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
                         &seg.name,
                         &crate::index::lucene_writer::postings_suffix(0),
                         positions,
                         offsets,
+                        norms,
                     );
                     crate::index::lucene_writer::LuceneSegmentRef {
                         name: &seg.name,
@@ -1531,11 +1533,13 @@ impl IndexWriter {
                             .field_infos
                             .iter()
                             .any(|f| f.index_options.has_offsets());
+                        let norms = state.field_infos.iter().any(|f| f.has_norms);
                         keep.extend(crate::index::lucene_writer::lucene_segment_files(
                             &seg.name,
                             &crate::index::lucene_writer::postings_suffix(0),
                             positions,
                             offsets,
+                            norms,
                         ));
                     }
                 } else {
@@ -1557,11 +1561,13 @@ impl IndexWriter {
                     .field_infos
                     .iter()
                     .any(|f| f.index_options.has_offsets());
+                let norms = state.field_infos.iter().any(|f| f.has_norms);
                 keep.extend(crate::index::lucene_writer::lucene_segment_files(
                     &s.name,
                     &crate::index::lucene_writer::postings_suffix(0),
                     positions,
                     offsets,
+                    norms,
                 ));
             } else {
                 keep.extend(segment_files(s));

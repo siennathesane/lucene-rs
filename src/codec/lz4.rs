@@ -167,6 +167,11 @@ pub fn decompress_with_dict(
             return Ok(out.split_off(seed_len));
         }
         if pos >= input.len() {
+            // the stream ended right after a match: valid LZ4 when the production
+            // matches the expected length
+            if out.len() == expected_len {
+                return Ok(out);
+            }
             return Err(corrupt("lz4: truncated block"));
         }
         let token = input[pos];
@@ -202,6 +207,14 @@ pub fn decompress_with_dict(
         if pos == input.len() {
             // the last sequence carried no match; production is complete
             return Ok(out.split_off(seed_len));
+        }
+        if pos == input.len() {
+            // the stream ended with a match whose production completes the block
+            // (valid LZ4; Lucene's stored-fields reader decodes such streams)
+            if out.len() == expected_len {
+                return Ok(out);
+            }
+            return Err(corrupt("lz4: truncated literals"));
         }
         // match
         let offset = usize::from(
