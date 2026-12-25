@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let positions = args.iter().any(|a| a == "--positions");
     let offsets = args.iter().any(|a| a == "--offsets");
     let doc_values = args.iter().any(|a| a == "--doc-values");
+    let binary_dv = args.iter().any(|a| a == "--binary-dv");
     let points = args.iter().any(|a| a == "--points");
     let stored_body = args.iter().any(|a| a == "--stored-body");
     let docs_only = args.iter().any(|a| a == "--docs-only");
@@ -96,6 +97,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             doc.add(Field::sorted_keyword(
                 "tag",
                 format!("t{:03}", docs % 1000),
+                Store::No,
+            ));
+        }
+        if binary_dv {
+            doc.add(Field::sorted_binary(
+                "bin",
+                format!("b{:04}", docs % 10000).into_bytes(),
                 Store::No,
             ));
         }
