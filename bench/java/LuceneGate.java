@@ -64,6 +64,38 @@ public class LuceneGate {
       }
       System.out.println("matchAll=" + all.length);
 
+      // stored bodies: every doc's stored "body" must equal its corpus line
+      org.apache.lucene.index.StoredFields storedFields = reader.storedFields();
+      String body0 = storedFields.document(0).get(field);
+      if (body0 != null) {
+        for (int d = 0; d < corpus.size(); d++) {
+          String got = storedFields.document(d).get(field);
+          if (!corpus.get(d).equals(got)) {
+            throw new AssertionError("stored body mismatch at doc " + d + ": got "
+                + (got == null ? "null" : "'" + got.substring(0, Math.min(40, got.length())) + "…'"));
+          }
+        }
+        System.out.println("stored=" + corpus.size());
+      }
+
+      // norms: quantized token count per doc (intToByte4), when the field has them
+      org.apache.lucene.index.NumericDocValues norms =
+          reader.leaves().get(0).reader().getNormValues(field);
+      if (norms != null) {
+        for (int d = 0; d < corpus.size(); d++) {
+          if (norms.nextDoc() != d) {
+            throw new AssertionError("norms: expected doc " + d + " got " + norms.docID());
+          }
+          int tokens = corpus.get(d).isBlank() ? 0 : corpus.get(d).split("\\s+").length;
+          byte want = org.apache.lucene.util.SmallFloat.intToByte4(tokens);
+          if (norms.longValue() != (want & 0xFFL)) {
+            throw new AssertionError("norms: doc " + d + " norm " + norms.longValue()
+                + " expected " + (want & 0xFFL));
+          }
+        }
+        System.out.println("norms=" + corpus.size());
+      }
+
       org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);
       org.apache.lucene.index.TermsEnum te = terms.iterator();
       for (String expect : expects) {

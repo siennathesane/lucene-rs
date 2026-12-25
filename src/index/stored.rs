@@ -28,10 +28,19 @@ const FDT_CODEC: &str = "LuceneRsStoredFieldsData";
 const VERSION: u32 = 2;
 
 /// Lucene's `DEFAULT_DOCS_PER_CHUNK`.
+const DOCS_PER_CHUNK: usize = 128;
+/// Lucene's `DEFAULT_CHUNK_SIZE`.
+const CHUNK_SIZE: usize = 1 << 14;
+
 pub const T_TEXT: u8 = 0;
 pub const T_BYTES: u8 = 1;
 pub const T_I64: u8 = 2;
 pub const T_F64: u8 = 3;
+
+struct ChunkIndexEntry {
+    file_offset: u64,
+    uncompressed_len: u32,
+}
 
 pub struct StoredFieldsWriter {
     /// Encoded record per document (leading field-count vInt included), in document
