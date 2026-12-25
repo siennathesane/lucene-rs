@@ -330,7 +330,9 @@ enum DvStore {
 ///
 /// `Send + Sync`: shared between concurrent search threads; the stored-fields chunk cache
 /// is mutex-guarded (contention is negligible — document fetches happen after scoring).
-pub struct SegmentReader {
+/// The native-format state of a segment (the project's own files). Replaced by
+/// [`SegmentData::Lucene`] once a segment carries the Lucene codecs.
+pub(crate) struct NativeData {
     dvm: Option<Mmap>,
     dv: DvStore,
     pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
@@ -338,13 +340,6 @@ pub struct SegmentReader {
     stored_index: crate::index::stored::StoredIndex,
     stored_cache: std::sync::Mutex<(u32, Vec<u8>)>,
     numeric: HashMap<u32, NumericIndex>,
-    pub(crate) info: SegmentInfo,
-    pub(crate) del_gen: u64,
-    pub(crate) soft_del_gen: u64,
-    /// Raw soft-delete marks (set = soft-deleted); `None` when the segment has none.
-    soft: Option<crate::index::live_docs::SoftDeletes>,
-    /// Recovery mode: `live_docs` ignores soft marks when set.
-    include_soft: bool,
     doc: Mmap,
     pos: Mmap,
     tim: Mmap,
@@ -352,6 +347,24 @@ pub struct SegmentReader {
     fdt: Mmap,
     fdx: Mmap,
     terms: HashMap<u32, FieldTerms>,
+}
+
+/// The per-format state of an opened segment.
+pub(crate) enum SegmentData {
+    Native(Box<NativeData>),
+    /// Apache Lucene's codecs (`Lucene104`); filled in by the compat reader tiers.
+    Lucene(crate::index::lucene::LuceneSegmentData),
+}
+
+pub struct SegmentReader {
+    pub(crate) info: SegmentInfo,
+    pub(crate) del_gen: u64,
+    pub(crate) soft_del_gen: u64,
+    /// Raw soft-delete marks (set = soft-deleted); `None` when the segment has none.
+    soft: Option<crate::index::live_docs::SoftDeletes>,
+    /// Recovery mode: `live_docs` ignores soft marks when set.
+    include_soft: bool,
+    data: SegmentData,
     live_docs: Option<LiveDocs>,
 }
 
@@ -376,6 +389,15 @@ impl SegmentReader {
         check_header(data, codec, last, file).map(|_| last)
     }
 
+    /// A Lucene-format segment's `.liv` deletions (absent when `del_gen` is 0).
+    fn load_liv(dir: &Path, name: &str, del_gen: u64, max_doc: u32) -> Result<Option<LiveDocs>> {
+        if del_gen == 0 {
+            return Ok(None);
+        }
+        let data = fs::read(dir.join(live_docs_file(name, del_gen)))?;
+        Ok(Some(crate::index::lucene::read_liv(&data, max_doc)?))
+    }
+
     pub(crate) fn open(dir: &Path, name: &str, del_gen: u64, soft_del_gen: u64) -> Result<Self> {
         Self::open_impl(dir, name, del_gen, soft_del_gen, false)
     }
@@ -390,6 +412,19 @@ impl SegmentReader {
         Self::open_impl(dir, name, del_gen, soft_del_gen, true)
     }
 
+    /// The native-format state; the caller has checked the segment is native.
+    pub(crate) fn native(&self) -> &NativeData {
+        // every caller has dispatched on `self.data` first; a Lucene segment never
+        // reaches here (its methods return early with the Lucene results)
+        #[allow(clippy::unreachable)] // explicit format string, not a bare panic
+        {
+            match &self.data {
+                SegmentData::Native(n) => n,
+                SegmentData::Lucene(_) => unreachable!("native() on a Lucene segment"),
+            }
+        }
+    }
+
     fn open_impl(
         dir: &Path,
         name: &str,
@@ -400,6 +435,7 @@ impl SegmentReader {
         Self::open_impl_inner(dir, name, del_gen, soft_del_gen, include_soft)
     }
 
+    #[allow(clippy::too_many_lines)] // one linear open path per format
     fn open_impl_inner(
         dir: &Path,
         name: &str,
@@ -408,7 +444,22 @@ impl SegmentReader {
         include_soft: bool,
     ) -> Result<Self> {
         let si_file = format!("{name}.si");
-        let info = SegmentInfo::decode(&fs::read(dir.join(&si_file))?, &si_file)?;
+        let si_bytes = fs::read(dir.join(&si_file))?;
+        if crate::index::lucene::is_lucene_si(&si_bytes) {
+            // Apache Lucene's codecs: the compat reader tiers parse the files
+            let (info, data) = crate::index::lucene::LuceneSegmentData::open(dir, name)?;
+            let live_docs = Self::load_liv(dir, name, del_gen, info.max_doc)?;
+            return Ok(Self {
+                info,
+                del_gen,
+                soft_del_gen,
+                soft: None,
+                include_soft,
+                data: SegmentData::Lucene(data),
+                live_docs,
+            });
+        }
+        let info = SegmentInfo::decode(&si_bytes, &si_file)?;
         let doc = map(dir, &format!("{name}.doc"))?;
         let pos = map(dir, &format!("{name}.pos"))?;
         let tim = map(dir, &format!("{name}.tim"))?;
@@ -482,25 +533,27 @@ impl SegmentReader {
         let (live_docs, soft) =
             Self::load_delete_state(dir, name, info.max_doc, del_gen, soft_del_gen, include_soft)?;
         Ok(Self {
-            dvm,
-            dv,
-            pts,
-            vec,
-            stored_index,
-            stored_cache: std::sync::Mutex::new((u32::MAX, Vec::new())),
-            numeric,
             info,
             del_gen,
             soft_del_gen,
             soft,
             include_soft,
-            doc,
-            pos,
-            tim,
-            nrm,
-            fdt,
-            fdx,
-            terms,
+            data: SegmentData::Native(Box::new(NativeData {
+                dvm,
+                dv,
+                pts,
+                vec,
+                stored_index,
+                stored_cache: std::sync::Mutex::new((u32::MAX, Vec::new())),
+                numeric,
+                doc,
+                pos,
+                tim,
+                nrm,
+                fdt,
+                fdx,
+                terms,
+            })),
             live_docs,
         })
     }
@@ -663,7 +716,7 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<Vec<u32>> {
-        let (data, layouts) = self.pts.as_ref()?;
+        let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         let view = crate::index::points::PointsView::new(layout, data);
         let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
@@ -691,8 +744,12 @@ impl SegmentReader {
 
     /// The segment's HNSW vector field of `name`, for knn search.
     pub(crate) fn vector_field(&self, name: &str) -> Option<&crate::index::vector::VectorField> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene vectors reader lands with the #45 card
+            return None;
+        }
         let number = self.info.fields.get(name)?.number;
-        self.vec.as_ref()?.1.get(&number)
+        self.native().vec.as_ref()?.1.get(&number)
     }
 
     /// Distinct document count with a point of `field` inside the bounds (sortable bits),
@@ -703,7 +760,7 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<u64> {
-        let (data, layouts) = self.pts.as_ref()?;
+        let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         let view = crate::index::points::PointsView::new(layout, data);
         let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
@@ -731,19 +788,23 @@ impl SegmentReader {
 
     /// Per-document point values of `field` (ascending), for merges.
     pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
-        let (data, layouts) = self.pts.as_ref()?;
+        let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         Some(crate::index::points::PointsView::new(layout, data).rows(self.info.max_doc))
     }
 
     /// Key access over a field's column, in either storage generation.
     pub(crate) fn column_keys(&self, field: &str) -> Option<ColumnKeys<'_>> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene doc values reader lands with the #44 card
+            return None;
+        }
         let number = self.info.fields.get(field)?.number;
-        match &self.dv {
+        match &self.native().dv {
             DvStore::Ram(columns) => Some(ColumnKeys::Ram(columns.get(&number)?)),
             DvStore::Mmap(layouts) => Some(ColumnKeys::View(doc_values::ColumnView::new(
                 layouts.get(&number)?,
-                self.dvm.as_deref()?,
+                self.native().dvm.as_deref()?,
             ))),
         }
     }
@@ -770,7 +831,7 @@ impl SegmentReader {
         let Some(number) = self.info.fields.get(field).map(|f| f.number) else {
             return Vec::new();
         };
-        match (&self.dv, self.dvm.as_deref()) {
+        match (&self.native().dv, self.native().dvm.as_deref()) {
             (DvStore::Mmap(layouts), Some(data)) => layouts
                 .get(&number)
                 .map(|layout| doc_values::ColumnView::new(layout, data).docs_with_values())
@@ -796,12 +857,16 @@ impl SegmentReader {
         self.info
             .fields
             .get(field)
-            .and_then(|f| self.numeric.get(&f.number))
+            .and_then(|f| self.native().numeric.get(&f.number))
             .map_or_else(Vec::new, |index| index.range(lower, upper))
     }
 
     /// The term dictionary of `field` by name (for multi-term query expansion).
     pub(crate) fn field_terms_by_name(&self, field: &str) -> Option<&FieldTerms> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene terms reader lands with the #43 card
+            return None;
+        }
         self.field_terms(self.info.fields.get(field)?.number)
     }
 
@@ -816,28 +881,33 @@ impl SegmentReader {
         let Some(terms) = self.field_terms_by_name(field) else {
             return 0;
         };
-        terms.doc_freq_sum(aut, &self.tim)
+        terms.doc_freq_sum(aut, &self.native().tim)
     }
 
     /// The mapped `.tim` bytes (term dictionary payloads).
     pub(crate) fn tim_bytes(&self) -> &[u8] {
-        &self.tim
+        &self.native().tim
     }
 
     pub(crate) fn field_terms(&self, number: u32) -> Option<&FieldTerms> {
-        self.terms.get(&number)
+        if let SegmentData::Lucene(_) = &self.data {
+            return None;
+        }
+        self.native().terms.get(&number)
     }
 
     /// Postings metadata of `term` in `field`, if present.
     #[must_use]
     pub fn term_meta(&self, field: &str, term: &[u8]) -> Option<(FieldInfo, TermMeta)> {
         let f = self.info.fields.get(field)?;
-        let meta = self.field_terms(f.number)?.lookup(&self.tim, term)?;
+        let meta = self
+            .field_terms(f.number)?
+            .lookup(&self.native().tim, term)?;
         Some((f.clone(), meta))
     }
 
     pub(crate) fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
-        Some(self.field_terms(number)?.cursor(&self.tim))
+        Some(self.field_terms(number)?.cursor(&self.native().tim))
     }
 
     #[must_use]
@@ -848,14 +918,32 @@ impl SegmentReader {
         needs_positions: bool,
         needs_offsets: bool,
     ) -> Box<PostingsEnum<'_>> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene postings reader lands with the #43 card: empty results
+            // until then (this segment's terms are not readable yet)
+            let meta = TermMeta {
+                doc_freq: 0,
+                total_term_freq: 0,
+                doc_start_fp: 0,
+                pos_start_fp: 0,
+                last_pos_block_offset: -1,
+                singleton_doc_id: -1,
+            };
+            let features = IndexedFeatures {
+                freqs: false,
+                positions: false,
+                offsets: false,
+            };
+            return PostingsEnum::new(&[], &[], &meta, features, false, false);
+        }
         let features = IndexedFeatures {
             freqs: field.index_options.has_freqs(),
             positions: field.index_options.has_positions(),
             offsets: field.index_options.has_offsets(),
         };
         PostingsEnum::new(
-            &self.doc,
-            &self.pos,
+            &self.native().doc,
+            &self.native().pos,
             meta,
             features,
             needs_positions,
@@ -866,14 +954,26 @@ impl SegmentReader {
     /// One norm byte per document, if the field has norms.
     #[must_use]
     pub fn norms(&self, number: u32) -> Option<&[u8]> {
-        self.nrm.get(norms_range(
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene norms reader lands with the #44 card
+            return None;
+        }
+        self.native().nrm.get(norms_range(
             self.info.field_stats(number)?,
             self.info.max_doc,
         )?)
     }
 
     pub(crate) fn stored_raw(&self, doc: u32) -> Result<Vec<u8>> {
-        StoredFieldsReader::open(&self.fdt, &self.stored_index, &self.stored_cache)?.raw(doc)
+        if let SegmentData::Lucene(data) = &self.data {
+            return data.stored_raw(doc);
+        }
+        StoredFieldsReader::open(
+            &self.native().fdt,
+            &self.native().stored_index,
+            &self.native().stored_cache,
+        )?
+        .raw(doc)
     }
 
     /// The stored fields of `doc` (segment-local ID).
@@ -882,8 +982,17 @@ impl SegmentReader {
     /// [`Error::Corrupt`](crate::Error::Corrupt) if the stored fields are damaged, or
     /// `IllegalArgument`-style corruption errors for out-of-range doc IDs.
     pub fn document(&self, doc: u32) -> Result<Document> {
-        let values = StoredFieldsReader::open(&self.fdt, &self.stored_index, &self.stored_cache)?
-            .document(doc)?;
+        let values = match &self.data {
+            SegmentData::Lucene(data) => {
+                crate::index::stored::decode_record(&data.stored_raw(doc)?)?
+            }
+            SegmentData::Native(_) => StoredFieldsReader::open(
+                &self.native().fdt,
+                &self.native().stored_index,
+                &self.native().stored_cache,
+            )?
+            .document(doc)?,
+        };
         let mut d = Document::new();
         for (number, value) in values {
             let name = self
@@ -901,19 +1010,22 @@ impl SegmentReader {
     /// # Errors
     /// [`Error::Corrupt`](crate::Error::Corrupt) naming the first file that fails.
     pub fn check_integrity(&self) -> Result<()> {
-        if let Some(data) = &self.dvm {
+        if let SegmentData::Lucene(data) = &self.data {
+            return data.check_integrity();
+        }
+        if let Some(data) = &self.native().dvm {
             verify_checksum(data, &format!("{}.dvm", self.info.name))?;
         }
-        if let Some((data, _)) = &self.pts {
+        if let Some((data, _)) = &self.native().pts {
             verify_checksum(data, &format!("{}.pts", self.info.name))?;
         }
         for (data, ext) in [
-            (&self.doc, "doc"),
-            (&self.pos, "pos"),
-            (&self.tim, "tim"),
-            (&self.nrm, "nrm"),
-            (&self.fdt, "fdt"),
-            (&self.fdx, "fdx"),
+            (&self.native().doc, "doc"),
+            (&self.native().pos, "pos"),
+            (&self.native().tim, "tim"),
+            (&self.native().nrm, "nrm"),
+            (&self.native().fdt, "fdt"),
+            (&self.native().fdx, "fdx"),
         ] {
             verify_checksum(data, &format!("{}.{ext}", self.info.name))?;
         }

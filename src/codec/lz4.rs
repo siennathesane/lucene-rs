@@ -138,16 +138,34 @@ fn push_len(out: &mut Vec<u8>, mut len: usize) {
 /// # Errors
 /// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
 pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec<u8>> {
+    decompress_with_dict(input, expected_len, &[])
+}
+
+/// Decompresses one LZ4 block whose matches may reference a preset dictionary.
+///
+/// Lucene's `LZ4WithPresetDict` mode seeds every sub block's window with the chunk
+/// dictionary. Returns only the newly produced bytes.
+///
+/// # Errors
+/// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
+pub fn decompress_with_dict(
+    input: &[u8],
+    expected_len: usize,
+    dict: &[u8],
+) -> crate::error::Result<Vec<u8>> {
     use crate::error::{Error, corrupt};
     let _ = Error::Corrupt; // keep the import honest if the macro path changes
-    let mut out = Vec::with_capacity(expected_len);
+    let seed_len = dict.len().min(1 << 16);
+    let seed = &dict[dict.len() - seed_len..];
+    let mut out = Vec::with_capacity(expected_len + seed_len);
+    out.extend_from_slice(seed);
     let mut pos = 0usize;
     loop {
         if pos >= input.len() {
             // the stream ended right after a match: valid LZ4 when the production
             // matches the expected length
-            if out.len() == expected_len {
-                return Ok(out);
+            if out.len() - seed_len == expected_len {
+                return Ok(out.split_off(seed_len));
             }
             return Err(corrupt("lz4: truncated block"));
         }
@@ -177,15 +195,7 @@ pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec
         }
         if pos == input.len() {
             // the last sequence: no match part
-            return Ok(out);
-        }
-        if pos == input.len() {
-            // the stream ended with a match whose production completes the block
-            // (valid LZ4; Lucene's stored-fields reader decodes such streams)
-            if out.len() == expected_len {
-                return Ok(out);
-            }
-            return Err(corrupt("lz4: truncated literals"));
+            return Ok(out.split_off(seed_len));
         }
         // match
         let offset = usize::from(

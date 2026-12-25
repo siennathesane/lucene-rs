@@ -75,15 +75,43 @@ impl SegmentInfos {
 
     /// Generation of the newest `segments_N` in `dir`, if any.
     pub fn latest_generation(dir: &Path) -> Result<Option<u64>> {
+        // Native commits name files `segments_{gen}` in decimal; Lucene's are
+        // base-36. The header content decides: the codec name in the header and
+        // (for Lucene) the header suffix, which carries the generation in base 36.
         let mut best = None;
         for e in fs::read_dir(dir)? {
             let name = e?.file_name();
-            let name = name.to_string_lossy();
-            if let Some(g) = name
-                .strip_prefix(PREFIX)
-                .and_then(|g| g.parse::<u64>().ok())
-            {
-                best = best.max(Some(g));
+            let name = name.to_string_lossy().into_owned();
+            let Some(suffix) = name.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let candidates: Vec<u64> = suffix.parse::<u64>().map_or_else(
+                |_| u64::from_str_radix(suffix, 36).map_or_else(|_| Vec::new(), |g| vec![g]),
+                |dec| {
+                    let base36 = u64::from_str_radix(suffix, 36).unwrap_or(dec);
+                    if base36 == dec {
+                        vec![dec]
+                    } else {
+                        // all-decimal suffix: both readings possible, decide by content
+                        vec![dec, base36]
+                    }
+                },
+            );
+            let is_real = |generation: u64| {
+                std::fs::read(dir.join(&name)).is_ok_and(|data| {
+                    if crate::index::lucene::is_lucene_segments(&data) {
+                        crate::index::lucene::segments_generation_from_header(&data)
+                            == Some(generation)
+                    } else {
+                        // native files only ever exist under decimal names
+                        suffix.parse::<u64>() == Ok(generation)
+                    }
+                })
+            };
+            for g in candidates {
+                if is_real(g) {
+                    best = best.max(Some(g));
+                }
             }
         }
         Ok(best)
@@ -97,8 +125,38 @@ impl SegmentInfos {
     }
 
     pub fn read(dir: &Path, generation: u64) -> Result<Self> {
-        let file = segments_file(generation);
-        let data = fs::read(dir.join(&file))?;
+        let native_file = segments_file(generation);
+        let (file, data) = match fs::read(dir.join(&native_file)) {
+            Ok(data) => (native_file.clone(), data),
+            Err(_) if native_file != crate::index::lucene::lucene_segments_file(generation) => {
+                let f = crate::index::lucene::lucene_segments_file(generation);
+                (f.clone(), fs::read(dir.join(&f))?)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if crate::index::lucene::is_lucene_segments(&data) {
+            let infos = crate::index::lucene::read_segments_n(dir, generation)?;
+            return Ok(Self {
+                generation,
+                counter: infos.counter,
+                next_del_gen: 0,
+                segments: infos
+                    .segments
+                    .iter()
+                    .map(|s| SegmentCommitInfo {
+                        name: s.name.clone(),
+                        max_doc: s.max_doc,
+                        del_gen: u64::try_from(s.del_gen).unwrap_or(0),
+                        del_count: s.del_count,
+                        soft_del_gen: 0,
+                        soft_del_count: s.soft_del_count,
+                    })
+                    .collect(),
+                user_data: infos.user_data.into_iter().collect(),
+            });
+        }
+        let _ = &file;
+        let file = native_file;
         verify_checksum(&data, &file)?;
         // v2 adds per-segment soft-delete fields, v3 adds commit user data; older files
         // read with the missing fields empty/zeroed
@@ -284,6 +342,10 @@ impl IndexCommit {
         written: &HashMap<String, Vec<String>>,
     ) -> Self {
         let mut files = vec![segments_file(generation)];
+        let lucene_name = crate::index::lucene::lucene_segments_file(generation);
+        if lucene_name != segments_file(generation) {
+            files.push(lucene_name);
+        }
         for s in &infos.segments {
             files.extend(
                 written
