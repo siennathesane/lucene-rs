@@ -248,6 +248,101 @@ pub(crate) struct SegmentData(pub(crate) Box<crate::index::lucene::LuceneSegment
     }
 }
 
+/// The v6 index-sort record: `None` for insertion order, otherwise one entry per sort
+/// field (name, direction, missing placement, multi-value selector).
+fn decode_sort_record(i: &mut In<'_>, file: &str) -> Result<Option<Vec<crate::search::SortField>>> {
+    let count = i.read_vint();
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(usize_from(count));
+    for _ in 0..count {
+        let field = read_string(i, file)?;
+        let order = match i.read_byte() {
+            0 => crate::search::SortOrder::Asc,
+            1 => crate::search::SortOrder::Desc,
+            _ => return Err(corrupt(format!("{file}: bad sort order"))),
+        };
+        let missing = match i.read_byte() {
+            0 => crate::search::MissingValue::First,
+            1 => crate::search::MissingValue::Last,
+            _ => return Err(corrupt(format!("{file}: bad sort missing flag"))),
+        };
+        let selector = match i.read_byte() {
+            0 => crate::search::Selector::Min,
+            1 => crate::search::Selector::Max,
+            _ => return Err(corrupt(format!("{file}: bad sort selector"))),
+        };
+        fields.push(crate::search::SortField {
+            field,
+            order,
+            missing,
+            selector,
+        });
+    }
+    Ok(Some(fields))
+}
+
+/// Byte range of a field's norms in the `.nrm` file.
+fn norms_range(stats: &FieldStats, max_doc: u32) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(stats.norms_offset?).ok()?;
+    Some(start..start.checked_add(usize_from(max_doc))?)
+}
+
+#[allow(unsafe_code)]
+fn map(dir: &Path, file: &str) -> Result<Mmap> {
+    let f = File::open(dir.join(file))?;
+    // SAFETY: index files are written once and never modified in place.
+    Ok(unsafe { Mmap::map(&f)? })
+}
+
+/// [`map`] for files that may be absent (added in newer format versions).
+fn map_opt(dir: &Path, file: &str) -> Result<Option<Mmap>> {
+    if dir.join(file).exists() {
+        map(dir, file).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Doc values of one segment, in the layout of its format version.
+enum DvStore {
+    /// v1/v2: columns decoded to RAM at open (at most one value per document).
+    Ram(Columns),
+    /// v3: parsed layouts sliced out of the mapped `.dvm`.
+    Mmap(BTreeMap<u32, ColumnLayout>),
+}
+
+/// An open, immutable segment plus its current deletions.
+///
+/// `Send + Sync`: shared between concurrent search threads; the stored-fields chunk cache
+/// is mutex-guarded (contention is negligible — document fetches happen after scoring).
+/// The native-format state of a segment (the project's own files). Replaced by
+/// [`SegmentData::Lucene`] once a segment carries the Lucene codecs.
+pub(crate) struct NativeData {
+    dvm: Option<Mmap>,
+    dv: DvStore,
+    pts: Option<(Mmap, BTreeMap<u32, crate::index::points::PointsLayout>)>,
+    vec: Option<(Mmap, BTreeMap<u32, crate::index::vector::VectorField>)>,
+    stored_index: crate::index::stored::StoredIndex,
+    stored_cache: std::sync::Mutex<(u32, Vec<u8>)>,
+    numeric: HashMap<u32, NumericIndex>,
+    doc: Mmap,
+    pos: Mmap,
+    tim: Mmap,
+    nrm: Mmap,
+    fdt: Mmap,
+    fdx: Mmap,
+    terms: HashMap<u32, FieldTerms>,
+}
+
+/// The per-format state of an opened segment.
+pub(crate) enum SegmentData {
+    Native(Box<NativeData>),
+    /// Apache Lucene's codecs (`Lucene104`); filled in by the compat reader tiers.
+    Lucene(crate::index::lucene::LuceneSegmentData),
+}
+
 pub struct SegmentReader {
     pub(crate) info: SegmentInfo,
     pub(crate) del_gen: u64,
@@ -297,23 +392,17 @@ impl SegmentReader {
         Ok(Some(crate::index::lucene::read_liv(&data, max_doc)?))
     }
 
-    pub(crate) fn open(
-        dir: &Path,
-        name: &str,
-        del_gen: u64,
-        soft_del_gen: u64,
-        field_infos_gen: i64,
-        doc_values_gen: i64,
-    ) -> Result<Self> {
-        Self::open_impl(
-            dir,
-            name,
-            del_gen,
-            soft_del_gen,
-            field_infos_gen,
-            doc_values_gen,
-            false,
-        )
+    /// A Lucene-format segment's `.liv` deletions (absent when `del_gen` is 0).
+    fn load_liv(dir: &Path, name: &str, del_gen: u64, max_doc: u32) -> Result<Option<LiveDocs>> {
+        if del_gen == 0 {
+            return Ok(None);
+        }
+        let data = fs::read(dir.join(live_docs_file(name, del_gen)))?;
+        Ok(Some(crate::index::lucene::read_liv(&data, max_doc)?))
+    }
+
+    pub(crate) fn open(dir: &Path, name: &str, del_gen: u64, soft_del_gen: u64) -> Result<Self> {
+        Self::open_impl(dir, name, del_gen, soft_del_gen, false)
     }
 
     /// Opens the segment with soft-deleted documents visible again (recovery mode).
@@ -334,6 +423,19 @@ impl SegmentReader {
             doc_values_gen,
             true,
         )
+    }
+
+    /// The native-format state; the caller has checked the segment is native.
+    pub(crate) fn native(&self) -> &NativeData {
+        // every caller has dispatched on `self.data` first; a Lucene segment never
+        // reaches here (its methods return early with the Lucene results)
+        #[allow(clippy::unreachable)] // explicit format string, not a bare panic
+        {
+            match &self.data {
+                SegmentData::Native(n) => n,
+                SegmentData::Lucene(_) => unreachable!("native() on a Lucene segment"),
+            }
+        }
     }
 
     fn open_impl(
@@ -370,14 +472,34 @@ impl SegmentReader {
         let si_bytes = fs::read(dir.join(&si_file))?;
         if crate::index::lucene::is_lucene_si(&si_bytes) {
             // Apache Lucene's codecs: the compat reader tiers parse the files
-            let (mut info, data) = crate::index::lucene::LuceneSegmentData::open(dir, name)?;
-            // a field-infos update generation replaces the segment's base
-            // field infos wholesale (a Lucene94FieldInfos image, all fields —
-            // this is where Lucene designates its soft-deletes field)
-            if field_infos_gen >= 0 {
-                let update_file = format!("{name}_{field_infos_gen}.fnm");
-                let bytes = fs::read(dir.join(&update_file))?;
-                info.fields = crate::index::lucene::read_fnm(&bytes)?;
+            let (info, data) = crate::index::lucene::LuceneSegmentData::open(dir, name)?;
+            let live_docs = Self::load_liv(dir, name, del_gen, info.max_doc)?;
+            return Ok(Self {
+                info,
+                del_gen,
+                soft_del_gen,
+                soft: None,
+                include_soft,
+                data: SegmentData::Lucene(data),
+                live_docs,
+            });
+        }
+        let info = SegmentInfo::decode(&si_bytes, &si_file)?;
+        let doc = map(dir, &format!("{name}.doc"))?;
+        let pos = map(dir, &format!("{name}.pos"))?;
+        let tim = map(dir, &format!("{name}.tim"))?;
+        let nrm = map(dir, &format!("{name}.nrm"))?;
+        let fdt = map(dir, &format!("{name}.fdt"))?;
+        let fdx = map(dir, &format!("{name}.fdx"))?;
+        let dvm = if info.format_version >= 2 {
+            Some(map(dir, &format!("{name}.dvm"))?)
+        } else {
+            None
+        };
+        let pts = match map_opt(dir, &format!("{name}.pts"))? {
+            Some(data) => {
+                let parsed = crate::index::points::parse(&data, &info.fields)?;
+                Some((data, parsed.fields))
             }
             let hard = Self::load_liv(dir, name, del_gen, info.max_doc)?;
             // soft marks ride the shared .sdel sidecar the commit references
@@ -473,9 +595,32 @@ impl SegmentReader {
                 live_docs,
             });
         }
-        Err(crate::error::corrupt(
-            "segment: non-Lucene metadata (native formats deleted)",
-        ))
+        let (live_docs, soft) =
+            Self::load_delete_state(dir, name, info.max_doc, del_gen, soft_del_gen, include_soft)?;
+        Ok(Self {
+            info,
+            del_gen,
+            soft_del_gen,
+            soft,
+            include_soft,
+            data: SegmentData::Native(Box::new(NativeData {
+                dvm,
+                dv,
+                pts,
+                vec,
+                stored_index,
+                stored_cache: std::sync::Mutex::new((u32::MAX, Vec::new())),
+                numeric,
+                doc,
+                pos,
+                tim,
+                nrm,
+                fdt,
+                fdx,
+                terms,
+            })),
+            live_docs,
+        })
     }
 
     #[must_use]
@@ -542,17 +687,40 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<Vec<u32>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.field(info.number)?;
-        Some(points.range_docs(&Self::to_bits_bound(lower)?, &Self::to_bits_bound(upper)?))
+        let (data, layouts) = self.native().pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        let view = crate::index::points::PointsView::new(layout, data);
+        let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
+            match b {
+                std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
+                std::ops::Bound::Included(SortValue::I64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Excluded(SortValue::I64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                std::ops::Bound::Excluded(SortValue::F64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                _ => None,
+            }
+        };
+        let lower = bound_u64(lower)?;
+        let upper = bound_u64(upper)?;
+        Some(view.range_docs(&lower, &upper))
     }
 
     /// The segment's HNSW vector field of `name`, for knn search.
     pub(crate) fn vector_field(&self, name: &str) -> Option<&crate::index::vector::VectorField> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(name)?;
-        data.vectors.as_ref()?.field(info.number)
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene vectors reader lands with the #45 card
+            return None;
+        }
+        let number = self.info.fields.get(name)?.number;
+        self.native().vec.as_ref()?.1.get(&number)
     }
 
     /// Distinct document count with a point of `field` inside the bounds (sortable bits),
@@ -563,101 +731,26 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<u64> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.field(info.number)?;
-        Some(points.count_range(&Self::to_bits_bound(lower)?, &Self::to_bits_bound(upper)?))
-    }
-
-    /// Documents with ANY N-dimensional point of `field` inside the box.
-    pub(crate) fn points_box_docs(
-        &self,
-        field: &str,
-        lower: &[i64],
-        upper: &[i64],
-    ) -> Option<Vec<u32>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.nd_field(info.number)?;
-        Some(points.box_docs(lower, upper))
-    }
-
-    /// Documents with ANY geo point of `field` within the radius (meters) of
-    /// the coordinate, by Lucene's clobbered haversin sort key.
-    pub(crate) fn points_geo_distance_docs(
-        &self,
-        field: &str,
-        latitude: f64,
-        longitude: f64,
-        radius_meters: f64,
-    ) -> Option<Vec<u32>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.nd_field(info.number)?;
-        let sort_key = crate::index::points::distance_query_sort_key(radius_meters);
-        let mut docs: Vec<u32> = points
-            .points
-            .iter()
-            .filter(|(packed, _)| {
-                crate::index::points::geo_distance_matches(packed, latitude, longitude, sort_key)
-            })
-            .map(|(_, doc)| *doc)
-            .collect();
-        docs.sort_unstable();
-        docs.dedup();
-        Some(docs)
-    }
-
-    /// Distinct documents with a geo point of `field` within the radius.
-    #[allow(dead_code)] // wired through the count fast path in search
-    pub(crate) fn points_geo_distance_count(
-        &self,
-        field: &str,
-        latitude: f64,
-        longitude: f64,
-        radius_meters: f64,
-    ) -> Option<u64> {
-        let docs = self.points_geo_distance_docs(field, latitude, longitude, radius_meters)?;
-        Some(u64::try_from(docs.len()).unwrap_or(u64::MAX))
-    }
-
-    /// Count of documents matching BOTH a term and a points-backed contiguous
-    /// range: the range's matching points form a value-sorted slice, so the
-    /// intersection builds the smaller side's doc bitset and walks the other's
-    /// postings sequentially — no per-document advances and no materialized
-    /// doc list (the wall the conjunction chase hit).
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::as_conversions,
-        clippy::cast_sign_loss,
-        clippy::indexing_slicing,
-        clippy::too_many_lines
-    )] // the bitset indexing mirrors the codec's hot-path shapes; a corrupt
-    // slice panics, it never reads out of bounds
-    pub(crate) fn count_term_points_conjunction(
-        &self,
-        term_field: &str,
-        term_bytes: &[u8],
-        range_field: &str,
-        lower: &std::ops::Bound<SortValue>,
-        upper: &std::ops::Bound<SortValue>,
-    ) -> Option<u64> {
-        use crate::codec::postings_reader::NO_MORE_DOCS;
-        let data = self.data.as_lucene();
-        let range_info = self.info.fields.get(range_field)?;
-        let points = data.points.as_ref()?.field(range_info.number)?;
-        let lo_bits = Self::to_bits_bound(lower)?;
-        let hi_bits = Self::to_bits_bound(upper)?;
-        let (lo, hi) = points.matching_slice(&lo_bits, &hi_bits);
-        // lo <= hi by construction: matching_slice returns a valid span
-        #[allow(clippy::indexing_slicing)]
-        let slice = &points.points[lo..hi];
-        let term_info = self.info.fields.get(term_field)?;
-        let Some((_, meta)) = self
-            .term_meta(term_field, term_bytes)
-            .map(|(f, m)| (f.number, m))
-        else {
-            return Some(0); // the term occurs nowhere: the conjunction is empty
+        let (data, layouts) = self.native().pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        let view = crate::index::points::PointsView::new(layout, data);
+        let bound_u64 = |b: &std::ops::Bound<SortValue>| -> Option<std::ops::Bound<u64>> {
+            match b {
+                std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
+                std::ops::Bound::Included(SortValue::I64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Excluded(SortValue::I64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_i64(*v),
+                )),
+                std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                std::ops::Bound::Excluded(SortValue::F64(v)) => Some(std::ops::Bound::Excluded(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                )),
+                _ => None,
+            }
         };
         let mut postings = self.postings(term_info, &meta, false, false);
         let live = self.live_docs();
@@ -728,57 +821,25 @@ impl SegmentReader {
 
     /// Per-document point values of `field` (ascending), for merges.
     pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.field(info.number)?;
-        Some(points.rows(self.info.max_doc))
-    }
-
-    /// The decoded N-dimensional point fields (test/merge access).
-    #[cfg(test)]
-    pub(crate) fn points_nd_for_test(
-        &self,
-    ) -> &std::collections::HashMap<u32, crate::index::lucene::points_reader::NdPointsField> {
-        let data = self.data.as_lucene();
-        data.points
-            .as_ref()
-            .map(|p| &p.nd_fields)
-            .expect("nd points decode")
-    }
-
-    /// Per-document packed N-dimensional point rows for the merge path.
-    pub(crate) fn points_nd_rows(&self, field: &str) -> Option<Vec<Vec<Vec<u8>>>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        let points = data.points.as_ref()?.nd_field(info.number)?;
-        Some(points.rows_by_doc(self.info.max_doc))
-    }
-
-    /// A point bound's sortable bits: only numeric values carry points.
-    const fn to_bits_bound(bound: &std::ops::Bound<SortValue>) -> Option<std::ops::Bound<u64>> {
-        match bound {
-            std::ops::Bound::Unbounded => Some(std::ops::Bound::Unbounded),
-            std::ops::Bound::Included(SortValue::I64(v)) => Some(std::ops::Bound::Included(
-                crate::index::doc_values::sortable_i64(*v),
-            )),
-            std::ops::Bound::Excluded(SortValue::I64(v)) => Some(std::ops::Bound::Excluded(
-                crate::index::doc_values::sortable_i64(*v),
-            )),
-            std::ops::Bound::Included(SortValue::F64(v)) => Some(std::ops::Bound::Included(
-                crate::index::doc_values::sortable_f64_bits(v.to_bits()),
-            )),
-            std::ops::Bound::Excluded(SortValue::F64(v)) => Some(std::ops::Bound::Excluded(
-                crate::index::doc_values::sortable_f64_bits(v.to_bits()),
-            )),
-            _ => None,
-        }
+        let (data, layouts) = self.native().pts.as_ref()?;
+        let layout = layouts.get(&self.info.fields.get(field)?.number)?;
+        Some(crate::index::points::PointsView::new(layout, data).rows(self.info.max_doc))
     }
 
     /// Key access over a field's column, in either storage generation.
     pub(crate) fn column_keys(&self, field: &str) -> Option<ColumnKeys<'_>> {
-        let data = self.data.as_lucene();
-        let info = self.info.fields.get(field)?;
-        data.dv_column(info.number).map(ColumnKeys::Ram)
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene doc values reader lands with the #44 card
+            return None;
+        }
+        let number = self.info.fields.get(field)?.number;
+        match &self.native().dv {
+            DvStore::Ram(columns) => Some(ColumnKeys::Ram(columns.get(&number)?)),
+            DvStore::Mmap(layouts) => Some(ColumnKeys::View(doc_values::ColumnView::new(
+                layouts.get(&number)?,
+                self.native().dvm.as_deref()?,
+            ))),
+        }
     }
 
     /// Smallest doc value of a segment-local document (all values are stored ascending).
@@ -803,18 +864,21 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return Vec::new();
         };
-        data.dv
-            .columns
-            .get(&info.number)
-            .map(|values| {
-                values
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| !v.is_empty())
-                    .filter_map(|(k, _)| u32::try_from(k).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
+        match (&self.native().dv, self.native().dvm.as_deref()) {
+            (DvStore::Mmap(layouts), Some(data)) => layouts
+                .get(&number)
+                .map(|layout| doc_values::ColumnView::new(layout, data).docs_with_values())
+                .unwrap_or_default(),
+            (DvStore::Ram(columns), _) => columns
+                .get(&number)
+                .map(|column| {
+                    (0..self.info.max_doc)
+                        .filter(|&d| column.get(usize_from(d)).is_some_and(|v| !v.is_empty()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     pub(crate) fn range_docs(
@@ -823,37 +887,20 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Vec<u32> {
-        // Lucene segments keep columns in RAM: the range scan walks them
-        let data = self.data.as_lucene();
-        let Some(info) = self.info.fields.get(field) else {
-            return Vec::new();
-        };
-        let Some(column) = data.dv_column(info.number) else {
-            return Vec::new();
-        };
-        let in_range = |v: &SortValue| -> bool {
-            let lower_ok = match lower {
-                std::ops::Bound::Unbounded => true,
-                std::ops::Bound::Included(b) => v.compare(b) != std::cmp::Ordering::Less,
-                std::ops::Bound::Excluded(b) => v.compare(b) == std::cmp::Ordering::Greater,
-            };
-            let upper_ok = match upper {
-                std::ops::Bound::Unbounded => true,
-                std::ops::Bound::Included(b) => v.compare(b) != std::cmp::Ordering::Greater,
-                std::ops::Bound::Excluded(b) => v.compare(b) == std::cmp::Ordering::Less,
-            };
-            lower_ok && upper_ok
-        };
-        column
-            .iter()
-            .enumerate()
-            .filter_map(|(doc, values)| {
-                values
-                    .iter()
-                    .any(in_range)
-                    .then_some(u32::try_from(doc).unwrap_or(u32::MAX))
-            })
-            .collect()
+        self.info
+            .fields
+            .get(field)
+            .and_then(|f| self.native().numeric.get(&f.number))
+            .map_or_else(Vec::new, |index| index.range(lower, upper))
+    }
+
+    /// The term dictionary of `field` by name (for multi-term query expansion).
+    pub(crate) fn field_terms_by_name(&self, field: &str) -> Option<&FieldTerms> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene terms reader lands with the #43 card
+            return None;
+        }
+        self.field_terms(self.info.fields.get(field)?.number)
     }
 
     /// Lucene-style count for multi-term queries: the sum of the matching terms' document
@@ -868,46 +915,33 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return 0;
         };
-        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
-            return 0;
-        };
-        aut.walk_doc_freqs(field_terms)
+        terms.doc_freq_sum(aut, &self.native().tim)
     }
 
-    /// Every (term, meta) whose term the automaton accepts, in dictionary order.
-    pub(crate) fn terms_intersect(
-        &self,
-        field: &str,
-        aut: &crate::automaton::Automaton,
-    ) -> Vec<(Vec<u8>, TermMeta)> {
-        let data = self.data.as_lucene();
-        let Some(info) = self.info.fields.get(field) else {
-            return Vec::new();
-        };
-        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
-            return Vec::new();
-        };
-        aut.intersect_terms(field_terms)
+    /// The mapped `.tim` bytes (term dictionary payloads).
+    pub(crate) fn tim_bytes(&self) -> &[u8] {
+        &self.native().tim
+    }
+
+    pub(crate) fn field_terms(&self, number: u32) -> Option<&FieldTerms> {
+        if let SegmentData::Lucene(_) = &self.data {
+            return None;
+        }
+        self.native().terms.get(&number)
     }
 
     /// Postings metadata of `term` in `field`, if present.
     #[must_use]
     pub fn term_meta(&self, field: &str, term: &[u8]) -> Option<(FieldInfo, TermMeta)> {
         let f = self.info.fields.get(field)?;
-        let data = self.data.as_lucene();
-        let meta = data.term_meta(f.number, term)?;
+        let meta = self
+            .field_terms(f.number)?
+            .lookup(&self.native().tim, term)?;
         Some((f.clone(), meta))
     }
 
-    #[must_use]
-    pub fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
-        let data = self.data.as_lucene();
-        let field = data.terms.field(number)?;
-        let terms = data.terms.iter_terms(field);
-        // `current` starts empty: it only serves the lending contract (the
-        // returned slice lives until the next call); seeding it from the
-        // iterator would swallow the first term of the field
-        Some(TermsIter::materialized(terms))
+    pub(crate) fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
+        Some(self.field_terms(number)?.cursor(&self.native().tim))
     }
 
     #[must_use]
@@ -918,7 +952,24 @@ impl SegmentReader {
         needs_positions: bool,
         needs_offsets: bool,
     ) -> Box<PostingsEnum<'_>> {
-        let data = self.data.as_lucene();
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene postings reader lands with the #43 card: empty results
+            // until then (this segment's terms are not readable yet)
+            let meta = TermMeta {
+                doc_freq: 0,
+                total_term_freq: 0,
+                doc_start_fp: 0,
+                pos_start_fp: 0,
+                last_pos_block_offset: -1,
+                singleton_doc_id: -1,
+            };
+            let features = IndexedFeatures {
+                freqs: false,
+                positions: false,
+                offsets: false,
+            };
+            return PostingsEnum::new(&[], &[], &meta, features, false, false);
+        }
         let features = IndexedFeatures {
             freqs: field.index_options.has_freqs(),
             positions: field.index_options.has_positions(),
@@ -927,9 +978,8 @@ impl SegmentReader {
         };
         let empty: &[u8] = &[];
         PostingsEnum::new(
-            &data.terms.doc,
-            data.terms.pos.as_ref().map_or(empty, |p| &p[..]),
-            data.terms.pay.as_ref().map_or(empty, |p| &p[..]),
+            &self.native().doc,
+            &self.native().pos,
             meta,
             features,
             needs_positions,
@@ -940,13 +990,26 @@ impl SegmentReader {
     /// One norm byte per document, if the field has norms.
     #[must_use]
     pub fn norms(&self, number: u32) -> Option<&[u8]> {
-        let data = self.data.as_lucene();
-        data.norms(number)
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene norms reader lands with the #44 card
+            return None;
+        }
+        self.native().nrm.get(norms_range(
+            self.info.field_stats(number)?,
+            self.info.max_doc,
+        )?)
     }
 
     pub(crate) fn stored_raw(&self, doc: u32) -> Result<Vec<u8>> {
-        let data = self.data.as_lucene();
-        data.stored_raw(doc)
+        if let SegmentData::Lucene(data) = &self.data {
+            return data.stored_raw(doc);
+        }
+        StoredFieldsReader::open(
+            &self.native().fdt,
+            &self.native().stored_index,
+            &self.native().stored_cache,
+        )?
+        .raw(doc)
     }
 
     /// The stored fields of `doc` (segment-local ID).
@@ -955,8 +1018,17 @@ impl SegmentReader {
     /// [`Error::Corrupt`](crate::Error::Corrupt) if the stored fields are damaged, or
     /// `IllegalArgument`-style corruption errors for out-of-range doc IDs.
     pub fn document(&self, doc: u32) -> Result<Document> {
-        let data = self.data.as_lucene();
-        let values = crate::index::stored::decode_record(&data.stored_raw(doc)?)?;
+        let values = match &self.data {
+            SegmentData::Lucene(data) => {
+                crate::index::stored::decode_record(&data.stored_raw(doc)?)?
+            }
+            SegmentData::Native(_) => StoredFieldsReader::open(
+                &self.native().fdt,
+                &self.native().stored_index,
+                &self.native().stored_cache,
+            )?
+            .document(doc)?,
+        };
         let mut d = Document::new();
         for (number, value) in values {
             let name = self
@@ -974,6 +1046,25 @@ impl SegmentReader {
     /// # Errors
     /// [`Error::Corrupt`](crate::Error::Corrupt) naming the first file that fails.
     pub fn check_integrity(&self) -> Result<()> {
-        self.data.as_lucene().check_integrity()
+        if let SegmentData::Lucene(data) = &self.data {
+            return data.check_integrity();
+        }
+        if let Some(data) = &self.native().dvm {
+            verify_checksum(data, &format!("{}.dvm", self.info.name))?;
+        }
+        if let Some((data, _)) = &self.native().pts {
+            verify_checksum(data, &format!("{}.pts", self.info.name))?;
+        }
+        for (data, ext) in [
+            (&self.native().doc, "doc"),
+            (&self.native().pos, "pos"),
+            (&self.native().tim, "tim"),
+            (&self.native().nrm, "nrm"),
+            (&self.native().fdt, "fdt"),
+            (&self.native().fdx, "fdx"),
+        ] {
+            verify_checksum(data, &format!("{}.{ext}", self.info.name))?;
+        }
+        Ok(())
     }
 }

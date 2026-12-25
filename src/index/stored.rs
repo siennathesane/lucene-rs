@@ -171,7 +171,84 @@ pub fn decode_record(rec: &[u8]) -> Result<Vec<(u32, FieldValue)>> {
             T_F64 => FieldValue::F64(f64::from_bits(i.read_long())),
             t => return Err(corrupt(format!("stored fields: unknown type {t}"))),
         };
+        let start =
+            usize::try_from(off).map_err(|_| corrupt("stored fields: offset out of range"))?;
+        data.1
+            .get(start..end.max(start))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| corrupt("stored fields: truncated record"))
+    }
+
+    pub fn document(&self, doc: u32) -> Result<Vec<(u32, FieldValue)>> {
+        decode_record(&self.raw(doc)?)
+    }
+}
+
+/// Decodes one native stored record into (field number, value) pairs.
+pub fn decode_record(rec: &[u8]) -> Result<Vec<(u32, FieldValue)>> {
+    let mut i = In::new(rec, 0);
+    let take = |i: &mut In<'_>| -> Result<Vec<u8>> {
+        let len = usize_from(i.read_vint());
+        let end = i.pos.saturating_add(len);
+        let b = rec
+            .get(i.pos..end)
+            .ok_or_else(|| corrupt("stored fields: truncated value"))?
+            .to_vec();
+        i.pos = end;
+        Ok(b)
+    };
+    let n = i.read_vint();
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let number = i.read_vint();
+        let v = match i.read_byte() {
+            T_TEXT => FieldValue::Text(
+                String::from_utf8(take(&mut i)?)
+                    .map_err(|_| corrupt("stored fields: bad UTF-8"))?,
+            ),
+            T_BYTES => FieldValue::Bytes(take(&mut i)?),
+            T_I64 => FieldValue::I64(i.read_zlong()),
+            T_F64 => FieldValue::F64(f64::from_bits(i.read_long())),
+            t => return Err(corrupt(format!("stored fields: unknown type {t}"))),
+        };
         out.push((number, v));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::document::Field;
+
+    #[test]
+    fn stored_v2_roundtrip_single_chunk() {
+        let mut w = StoredFieldsWriter::new();
+        let doc = crate::document::Document::new()
+            .with(Field::text(
+                "title",
+                "Hello Wörld",
+                crate::document::Store::Yes,
+            ))
+            .with(Field::stored("n", -42i64));
+        w.add_document(doc.fields().iter().map(|f| {
+            let num = match f.name.as_str() {
+                "title" => 1,
+                _ => 2,
+            };
+            (num, &f.value)
+        }))
+        .unwrap();
+        let (fdt, fdx) = w.finish().unwrap();
+        let index = StoredIndex::parse(&fdx, 1).unwrap();
+        let cache = std::sync::Mutex::new((u32::MAX, Vec::new()));
+        let r = StoredFieldsReader::open(&fdt, &index, &cache).unwrap();
+        let got = r.document(0).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, 1);
+        assert_eq!(got[0].1.as_str(), Some("Hello Wörld"));
+        assert_eq!(got[1].1.as_i64(), Some(-42));
     }
     Ok(out)
 }

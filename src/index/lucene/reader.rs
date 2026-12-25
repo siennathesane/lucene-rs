@@ -25,212 +25,13 @@ use crate::index::field_infos::{FieldInfo, FieldInfos};
 use crate::index::live_docs::LiveDocs;
 use crate::index::segment::{FieldStats, SegmentInfo};
 use crate::search::{MissingValue, Selector, SortField, SortOrder};
-use memmap2::{Mmap, MmapOptions};
-use std::collections::HashMap;
+use memmap2::Mmap;
 use std::path::Path;
 
-/// How a segment's files resolve: plain files in the index directory, or slices
-/// of the segment's compound file. Lucene packs every segment file except `.si`
-/// (and the deletions it gains later) into the `.cfs`; the `.cfe` entry table
-/// maps the segment-name-stripped file name to an offset/length of the `.cfs`.
-pub enum SegmentFiles {
-    Plain {
-        dir: std::path::PathBuf,
-        name: String,
-    },
-    Compound {
-        cfs: std::fs::File,
-        entries: HashMap<String, (u64, u64)>,
-        name: String,
-    },
-}
-
-/// Whether the `.si` marks the segment compound — parsed ahead of the full read
-/// because the `.fnm` it precedes lives inside the `.cfs`.
-fn si_uses_compound(data: &[u8]) -> Result<bool> {
-    let (codec, version, _, _, pos) = parse_index_header(data, ".si")?;
-    if codec != "Lucene90SegmentInfo" || version != 0 {
-        return Err(corrupt(format!(".si: unsupported {codec} v{version}")));
-    }
-    let mut i = In::new(data, pos);
-    let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-    let has_min_version = i.read_byte();
-    if has_min_version != 0 {
-        let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-    }
-    let _max_doc = i.read_int_le();
-    Ok(i.read_byte() == 1)
-}
-
-impl SegmentFiles {
-    /// Opens the accessor, following the compound flag from the segment's `.si`.
-    ///
-    /// # Errors
-    /// On missing files or malformed `.cfe`.
-    pub fn open(dir: &Path, name: &str) -> Result<Self> {
-        let si_data = std::fs::read(dir.join(format!("{name}.si")))?;
-        if !si_uses_compound(&si_data)? {
-            return Ok(Self::Plain {
-                dir: dir.to_path_buf(),
-                name: name.to_string(),
-            });
-        }
-        let cfe = std::fs::read(dir.join(format!("{name}.cfe")))?;
-        verify_lucene_footer(&cfe, ".cfe")?;
-        let (codec, version, _, _, pos) = parse_index_header(&cfe, ".cfe")?;
-        if codec != "Lucene90CompoundEntries" || version != 0 {
-            return Err(corrupt(format!(".cfe: unsupported {codec} v{version}")));
-        }
-        let mut i = In::new(&cfe, pos);
-        let count = i.read_vint();
-        let mut entries = HashMap::with_capacity(count as usize);
-        for _ in 0..count {
-            let file = read_lucene_string(&mut i, ".cfe")?;
-            let offset = i.read_long();
-            let len = i.read_long();
-            entries.insert(file, (offset, len));
-        }
-        let cfs = std::fs::File::open(dir.join(format!("{name}.cfs")))?;
-        Ok(Self::Compound {
-            cfs,
-            entries,
-            name: name.to_string(),
-        })
-    }
-
-    /// The segment's name (with its leading underscore).
-    #[must_use]
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Plain { name, .. } | Self::Compound { name, .. } => name,
-        }
-    }
-
-    /// Maps the segment file with `part` (`.fnm`, `_{suffix}.doc`).
-    ///
-    /// # Errors
-    /// When the file is absent or the OS map fails.
-    pub fn mmap(&self, part: &str) -> Result<Mmap> {
-        match self {
-            Self::Plain { dir, .. } => {
-                let path = dir.join(format!("{}{}", self.name(), part));
-                // the OS error names the segment file: a map failure on Windows
-                // (e.g. a zero-length file) is meaningless without it
-                let f = std::fs::File::open(&path).map_err(|e| {
-                    crate::error::Error::Corrupt(format!(
-                        "{}{}: open failed: {e}",
-                        self.name(),
-                        part
-                    ))
-                })?;
-                // SAFETY: index files are written once and never modified in place.
-                // SAFETY: index files are written once and never modified in place.
-                unsafe { Mmap::map(&f) }.map_err(|e| {
-                    crate::error::Error::Corrupt(format!(
-                        "{}{}: map failed: {e}",
-                        self.name(),
-                        part
-                    ))
-                })
-            }
-            Self::Compound { cfs, entries, .. } => {
-                // compound entries carry full segment file names, like the part
-                // the Plain arm builds
-                let key = format!("{}{}", self.name(), part);
-                let Some(&(offset, len)) = entries.get(&key) else {
-                    return Err(corrupt(format!(
-                        ".cfs: {}{} is not in the compound file",
-                        self.name(),
-                        part
-                    )));
-                };
-                let len = usize::try_from(len).map_err(|_| corrupt(".cfs: entry too large"))?;
-                // SAFETY: compound entries are read-only slices of a read-only
-                // file; memmap2 rounds non-page-aligned offsets itself.
-                Ok(unsafe { MmapOptions::new().offset(offset).len(len).map(cfs)? })
-            }
-        }
-    }
-
-    /// Maps the segment file with `part`, `None` when it does not exist.
-    ///
-    /// # Errors
-    /// When the OS map fails.
-    pub fn mmap_opt(&self, part: &str) -> Result<Option<Mmap>> {
-        match self {
-            Self::Plain { dir, .. } => {
-                match std::fs::File::open(dir.join(format!("{}{}", self.name(), part))) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(crate::error::Error::Corrupt(format!(
-                        "{}{}: open failed: {e}",
-                        self.name(),
-                        part
-                    ))),
-                    Ok(f) => {
-                        // SAFETY: index files are written once and never modified in place.
-                        unsafe { Mmap::map(&f) }.map(Some).map_err(|e| {
-                            crate::error::Error::Corrupt(format!(
-                                "{}{}: map failed: {e}",
-                                self.name(),
-                                part
-                            ))
-                        })
-                    }
-                }
-            }
-            Self::Compound { entries, .. } => {
-                let key = format!("{}{}", self.name(), part);
-                if entries.contains_key(&key) {
-                    Ok(Some(self.mmap(part)?))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-
-    /// Reads the segment file with `part`.
-    ///
-    /// # Errors
-    /// When the file is absent or the OS read fails.
-    pub fn read(&self, part: &str) -> Result<Vec<u8>> {
-        Ok(self.mmap(part)?.to_vec())
-    }
-
-    /// Reads the segment file with `part`, `None` when it does not exist.
-    ///
-    /// # Errors
-    /// When the OS read fails.
-    pub fn read_opt(&self, part: &str) -> Result<Option<Vec<u8>>> {
-        match self {
-            Self::Plain { dir, .. } => {
-                match std::fs::read(dir.join(format!("{}{}", self.name(), part))) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(e.into()),
-                    Ok(data) => Ok(Some(data)),
-                }
-            }
-            Self::Compound { entries, .. } => {
-                let key = format!("{}{}", self.name(), part);
-                if entries.contains_key(&key) {
-                    Ok(Some(self.read(part)?))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-
-    /// Whether the segment carries the file with `part`.
-    #[must_use]
-    pub fn exists(&self, part: &str) -> bool {
-        match self {
-            Self::Plain { dir, .. } => dir.join(format!("{}{}", self.name(), part)).is_file(),
-            Self::Compound { entries, .. } => {
-                entries.contains_key(&format!("{}{}", self.name(), part))
-            }
-        }
-    }
+fn map(dir: &Path, file: &str) -> Result<Mmap> {
+    let f = std::fs::File::open(dir.join(file))?;
+    // SAFETY: index files are written once and never modified in place.
+    Ok(unsafe { Mmap::map(&f)? })
 }
 
 /// One segment of a `segments_N` commit point (Lucene's `SegmentCommitInfo`).
@@ -241,19 +42,9 @@ pub struct LuceneSegmentCommit {
     pub codec: String,
     pub del_gen: i64,
     pub del_count: u32,
-    /// The field-infos update generation (-1 = none): `>= 0` selects the
-    /// `_X_N.fnm` update file that replaces the segment's base field infos.
-    pub field_infos_gen: i64,
-    /// The doc-values update generation (-1 = none): `>= 0` selects the
-    /// `_X_N_{suffix}.dvd/.dvm` update files carrying updated columns.
-    pub doc_values_gen: i64,
-    pub soft_del_count: u32,
     pub max_doc: u32,
-    /// The commit's per-segment file set: Lucene records the field-infos update
-    /// files here (deletions ride `del_gen`).
+    pub soft_del_count: u32,
     pub files: Vec<String>,
-    /// Per field number, the doc-values update generations (dvUpdatesFiles).
-    pub dv_updates: Vec<(u32, Vec<String>)>,
 }
 
 /// A parsed commit point (Lucene's `SegmentInfos`).
@@ -267,10 +58,7 @@ pub struct LuceneInfos {
 
 /// Parses the index header every Lucene file starts with: BE magic, codec name,
 /// BE version, 16-byte id, suffix string. Returns the fields and the body start.
-pub fn parse_index_header(
-    data: &[u8],
-    file: &str,
-) -> Result<(String, u32, [u8; 16], String, usize)> {
+fn parse_index_header(data: &[u8], file: &str) -> Result<(String, u32, [u8; 16], String, usize)> {
     if data.len() < 4 || data.get(..4) != Some(&LUCENE_MAGIC.to_be_bytes()[..]) {
         return Err(corrupt(format!("{file}: bad header magic")));
     }
@@ -299,7 +87,7 @@ fn header_codec(data: &[u8]) -> Option<String> {
 }
 
 /// Lucene's `writeString`: vint length + UTF-8 bytes.
-pub fn read_lucene_string(i: &mut In<'_>, file: &str) -> Result<String> {
+fn read_lucene_string(i: &mut In<'_>, file: &str) -> Result<String> {
     let len = i.read_vint() as usize;
     let bytes = i
         .data
@@ -333,7 +121,7 @@ fn read_string_set(i: &mut In<'_>, file: &str) -> Result<Vec<String>> {
 
 /// Validates a Lucene footer: BE ~magic + BE algorithm 0 + BE CRC32 over the file
 /// bytes plus the footer's own magic and algorithm bytes.
-pub fn verify_lucene_footer(data: &[u8], file: &str) -> Result<()> {
+fn verify_lucene_footer(data: &[u8], file: &str) -> Result<()> {
     let n = data.len();
     if n < 16 {
         return Err(corrupt(format!("{file}: too short for a footer")));
@@ -390,20 +178,18 @@ pub fn lucene_segments_file(generation: u64) -> String {
     format!("segments_{}", base36(generation))
 }
 
-/// A `u64` in base 36 (Lucene's `Long.toString(generation, MAX_RADIX)`): most
-/// significant digit first.
+/// A `u64` in base 36 (Lucene's `Long.toString(generation, MAX_RADIX)`).
 #[must_use]
 pub fn base36(mut g: u64) -> String {
-    let mut digits = Vec::new();
+    let mut suffix = String::new();
     loop {
-        digits.push(BASE36[usize::try_from(g % 36).unwrap_or(0)]);
+        suffix.push(BASE36[usize::try_from(g % 36).unwrap_or(0)] as char);
         g /= 36;
         if g == 0 {
             break;
         }
     }
-    digits.reverse();
-    String::from_utf8(digits).unwrap_or_default()
+    suffix
 }
 
 /// Reads a `segments_N` commit point in Lucene's v11 layout. Every segment's
@@ -453,8 +239,8 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
         if del_count < 0 {
             return Err(corrupt(format!("{file}: negative delCount for {name}")));
         }
-        let field_infos_gen = be_long(&mut i)?;
-        let doc_values_gen = be_long(&mut i)?;
+        let _field_infos_gen = be_long(&mut i)?;
+        let _dv_gen = be_long(&mut i)?;
         let soft_del_count = be_int(&mut i)?;
         if soft_del_count < 0 {
             return Err(corrupt(format!("{file}: negative softDelCount for {name}")));
@@ -464,13 +250,10 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
             let _ = take_bytes(&mut i, 16)?;
         }
         let files = read_string_set(&mut i, &file)?;
-        let dv_updates_len = be_int(&mut i)?;
-        let mut dv_updates = Vec::with_capacity(usize::try_from(dv_updates_len).unwrap_or(0));
-        for _ in 0..dv_updates_len {
-            let field = be_int(&mut i)?;
-            let gens = read_string_set(&mut i, &file)?;
-            let field = u32::try_from(field).unwrap_or(u32::MAX);
-            dv_updates.push((field, gens));
+        let dv_updates = be_int(&mut i)?;
+        for _ in 0..dv_updates {
+            let _field = be_int(&mut i)?;
+            let _gens = read_string_set(&mut i, &file)?;
         }
         let dv_overlays = be_int(&mut i)?;
         for _ in 0..dv_overlays {
@@ -487,12 +270,9 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
             codec,
             del_gen,
             del_count: u32::try_from(del_count).unwrap_or(u32::MAX),
-            field_infos_gen,
-            doc_values_gen,
             max_doc,
             soft_del_count: u32::try_from(soft_del_count).unwrap_or(u32::MAX),
             files,
-            dv_updates,
         });
     }
     let user_data = read_string_map(&mut i, &file)?;
@@ -516,33 +296,6 @@ fn be_int(i: &mut In<'_>) -> Result<i32> {
     <[u8; 4]>::try_from(b)
         .map(i32::from_be_bytes)
         .map_err(|_| corrupt("truncated meta"))
-}
-
-/// A `.si`'s recorded file set (the segment's base files, `.si` included) —
-/// parsed without the field infos because the sort section that needs them
-/// comes after the files.
-///
-/// # Errors
-/// On malformed files.
-pub fn read_si_files(dir: &Path, name: &str) -> Result<Vec<String>> {
-    let file = format!("{name}.si");
-    let data = std::fs::read(dir.join(&file))?;
-    verify_lucene_footer(&data, &file)?;
-    let (codec, _, _, _, pos) = parse_index_header(&data, &file)?;
-    if codec != "Lucene90SegmentInfo" {
-        return Err(corrupt(format!(".si: unsupported {codec}")));
-    }
-    let mut i = In::new(&data, pos);
-    let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-    let has_min_version = i.read_byte();
-    if has_min_version != 0 {
-        let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-    }
-    let _max_doc = i.read_int_le();
-    let _compound = i.read_byte();
-    let _has_blocks = i.read_byte();
-    let _diagnostics = read_string_map(&mut i, &file)?;
-    read_string_set(&mut i, &file)
 }
 
 /// Just a `.si`'s maxDoc (header + version fields + the int after hasMinVersion).
@@ -603,34 +356,6 @@ pub fn read_si(data: &[u8], fields: &FieldInfos) -> Result<LuceneSi> {
     })
 }
 
-/// Restores the missing placement from a numeric sentinel. The sentinel sits
-/// at the requested END OF RESULTS after the reverse flag flips the comparison
-/// (see `write_sort_field`): a low sentinel sorts first ascending but last
-/// descending.
-fn apply_numeric_missing(
-    field: &mut SortField,
-    i: &mut In<'_>,
-    type_name: &str,
-    reverse: i32,
-) -> Result<()> {
-    let low = match type_name {
-        "LONG" => i.read_long() as i64 == i64::MIN,
-        "DOUBLE" => {
-            // the stored bits are the sortable transform of the f64 bits,
-            // which is its own inverse
-            f64::from_bits(crate::index::doc_values::sortable_f64_bits(i.read_long()))
-                == f64::NEG_INFINITY
-        }
-        _ => return Err(corrupt(".si: unsupported sort type")),
-    };
-    if low == (reverse == 0) {
-        field.missing = MissingValue::First;
-    } else {
-        field.missing = MissingValue::Last;
-    }
-    Ok(())
-}
-
 /// Inverts [`super::write_sort_field`]: provider name already consumed.
 fn read_sort_field(i: &mut In<'_>, fields: &FieldInfos) -> Result<SortField> {
     let provider = read_lucene_string(i, ".si")?;
@@ -648,48 +373,46 @@ fn read_sort_field(i: &mut In<'_>, fields: &FieldInfos) -> Result<SortField> {
         } else {
             SortOrder::Asc
         };
-        let missing_flag = i.read_int_le();
         if numeric {
             if multi {
                 let _max_selector = i.read_int_le();
             }
-            if missing_flag == 1 {
-                apply_numeric_missing(&mut field, i, &type_name, reverse)?;
+            let _missing_kind = i.read_int_le();
+            match type_name.as_str() {
+                "LONG" => {
+                    let missing = i.read_long() as i64;
+                    field.missing = if missing == i64::MIN {
+                        MissingValue::First
+                    } else {
+                        MissingValue::Last
+                    };
+                }
+                "DOUBLE" => {
+                    // the stored bits are the sortable transform of the f64 bits,
+                    // which is its own inverse
+                    let bits = crate::index::doc_values::sortable_f64_bits(i.read_long());
+                    let missing = f64::from_bits(bits);
+                    field.missing = if missing == f64::NEG_INFINITY {
+                        MissingValue::First
+                    } else {
+                        MissingValue::Last
+                    };
+                }
+                _ => return Err(corrupt(".si: unsupported sort type")),
             }
         } else {
             if type_name != "STRING" {
                 return Err(corrupt(".si: unsupported sort type"));
             }
-            // 1 = STRING_FIRST, anything else STRING_LAST (or no missing value)
-            field.missing = if missing_flag == 1 {
+            let missing_kind = i.read_int_le();
+            field.missing = if missing_kind == 1 {
                 MissingValue::First
             } else {
                 MissingValue::Last
             };
         }
         Ok(field)
-    } else if provider == "SortedNumericSortField" {
-        // the numeric provider serializes its type name and, when a missing
-        // value is set, the concrete sentinel after the selector
-        let type_name = read_lucene_string(i, ".si")?;
-        let reverse = i.read_int_le();
-        let selector = i.read_int_le();
-        let missing_flag = i.read_int_le();
-        field.order = if reverse == 1 {
-            SortOrder::Desc
-        } else {
-            SortOrder::Asc
-        };
-        field.selector = if selector == 1 {
-            Selector::Max
-        } else {
-            Selector::Min
-        };
-        if missing_flag == 1 {
-            apply_numeric_missing(&mut field, i, &type_name, reverse)?;
-        }
-        Ok(field)
-    } else if provider == "SortedSetSortField" {
+    } else if provider == "SortedNumericSortField" || provider == "SortedSetSortField" {
         let reverse = i.read_int_le();
         let selector = i.read_int_le();
         let missing_kind = i.read_int_le();
@@ -703,7 +426,6 @@ fn read_sort_field(i: &mut In<'_>, fields: &FieldInfos) -> Result<SortField> {
         } else {
             Selector::Min
         };
-        // 1 = STRING_FIRST, 2 = STRING_LAST, 0 = unset
         field.missing = if missing_kind == 1 {
             MissingValue::First
         } else {
@@ -714,95 +436,6 @@ fn read_sort_field(i: &mut In<'_>, fields: &FieldInfos) -> Result<SortField> {
         Err(corrupt(format!(
             ".si: unsupported sort provider {provider}"
         )))
-    }
-}
-
-/// Restores the crate's doc-values kind from the field's attribute map: the
-/// f64/binary distinctions ride the attributes (Lucene treats them as opaque;
-/// binary restores multi-valued `SORTED_SET` fields whose default reopen type is
-/// keyword).
-fn restore_dv_kind(
-    attributes: &[(String, String)],
-    doc_values: Option<DocValuesType>,
-) -> Option<DocValuesType> {
-    let has = |v: &str| {
-        attributes
-            .iter()
-            .any(|(k, val)| k == "lucene-rs.dv" && val == v)
-    };
-    if has("f64") {
-        Some(DocValuesType::F64)
-    } else if has("binary") {
-        Some(DocValuesType::Binary)
-    } else {
-        doc_values
-    }
-}
-
-/// Per-field codec dispatch: this engine writes (and reads) exactly one format
-/// per tier — reject anything else loudly instead of silently dropping the
-/// field at open.
-///
-/// # Errors
-fn validate_per_field_formats(attributes: &[(String, String)]) -> Result<()> {
-    for (key, value) in attributes {
-        let unsupported = match key.as_str() {
-            "PerFieldPostingsFormat.format" => value != "Lucene104",
-            "PerFieldDocValuesFormat.format" => value != "Lucene90",
-            "PerFieldKnnVectorsFormat.format" => {
-                value != crate::index::lucene::vectors::VECTORS_FORMAT
-                    && value != crate::index::lucene::quantized::QUANT_FORMAT
-            }
-            "PerFieldPostingsFormat.suffix"
-            | "PerFieldDocValuesFormat.suffix"
-            | "PerFieldKnnVectorsFormat.suffix" => value != "0",
-            _ => false,
-        };
-        if unsupported {
-            return Err(corrupt(format!(
-                ".fnm: unsupported per-field format {key}={value}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The field's point value kind and dimension count: 8-byte points are i64
-/// unless the attribute map restores the crate's f64 distinction (the on-disk
-/// bytes are the same domain).
-///
-/// # Errors
-fn read_point_kind(
-    i: &mut In<'_>,
-    attributes: &[(String, String)],
-) -> Result<(Option<DocValuesType>, u32, u32)> {
-    let dims = i.read_vint();
-    if dims == 0 {
-        return Ok((None, 0, 0));
-    }
-    let index_dims = i.read_vint();
-    if index_dims != dims {
-        return Err(corrupt(format!(
-            ".fnm: point index dims {index_dims} != dims {dims}"
-        )));
-    }
-    match i.read_vint() {
-        8 => {
-            let f64_points = attributes
-                .iter()
-                .any(|(k, v)| k == "lucene-rs.point" && v == "f64");
-            Ok((
-                Some(if f64_points {
-                    DocValuesType::F64
-                } else {
-                    DocValuesType::I64
-                }),
-                dims,
-                8,
-            ))
-        }
-        4 => Ok((Some(DocValuesType::I64), dims, 4)),
-        v => Err(corrupt(format!(".fnm: bad point num bytes {v}"))),
     }
 }
 
@@ -832,14 +465,11 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             4 => IndexOptions::DocsAndFreqsAndPositionsAndOffsets,
             v => return Err(corrupt(format!(".fnm: bad index options {v}"))),
         };
-        // OMIT_NORMS (0x2) is only meaningful for indexed fields; 0x8 marks the
-        // soft-deletes field (Lucene94FieldInfosFormat.SOFT_DELETES_FIELD)
+        // OMIT_NORMS (0x2) is only meaningful for indexed fields
         let omits_norms = bits & 0x2 != 0;
-        let soft_deletes = bits & 0x8 != 0;
-        let store_payloads = bits & 0x4 != 0; // STORE_PAYLOADS
         let has_norms = index_options == IndexOptions::None || !omits_norms;
         let dv_type = i.read_byte();
-        let (mut doc_values, dv_multi) = match dv_type {
+        let (doc_values, dv_multi) = match dv_type {
             0 => (None, false),
             1 => (Some(DocValuesType::I64), false),
             2 => (Some(DocValuesType::Binary), false),
@@ -850,13 +480,18 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         };
         let _dv_skip_index = i.read_byte();
         let _dv_gen = i.read_long();
-        let attributes = read_string_map(&mut i, file)?;
-        doc_values = restore_dv_kind(&attributes, doc_values);
-        validate_per_field_formats(&attributes)?;
-        let vector_quantized = attributes.iter().any(|(k, v)| {
-            k == "PerFieldKnnVectorsFormat.format" && v == "Lucene104ScalarQuantizedVectorsFormat"
-        });
-        let (point_kind, point_dims, point_num_bytes) = read_point_kind(&mut i, &attributes)?;
+        let _attributes = read_string_map(&mut i, file)?;
+        let point_dims = i.read_vint();
+        let point_kind = if point_dims > 0 {
+            let _index_dims = i.read_vint();
+            let num_bytes = i.read_vint();
+            match num_bytes {
+                8 => Some(DocValuesType::I64),
+                v => return Err(corrupt(format!(".fnm: bad point num bytes {v}"))),
+            }
+        } else {
+            None
+        };
         let vector_dim = i.read_vint();
         // encoding and similarity follow unconditionally (Lucene's reader reads
         // them even for dimension 0)
@@ -885,13 +520,8 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             index_options,
             has_norms,
             point_kind,
-            point_dims,
-            point_num_bytes,
             vector,
-            vector_quantized,
             dv_multi,
-            soft_deletes,
-            store_payloads,
         })?;
     }
     Ok(infos)
@@ -931,64 +561,24 @@ pub fn liv_image(id: &[u8; 16], del_gen: u64, words: &[u64]) -> Vec<u8> {
     out.buf().to_vec()
 }
 
-/// The Lucene-backed state of an opened segment. Points and vectors are
-/// optional: a segment carries them only when it has such fields.
+/// The Lucene-backed state of an opened segment: stored fields for now; the
+/// terms/doc-values/points/vectors tiers join as their reader cards land.
 pub struct LuceneSegmentData {
-    /// The segment's file access (plain directory files or `.cfs` slices).
-    files: SegmentFiles,
-    name: String,
-    id: [u8; 16],
     stored: LuceneStoredReader,
-    pub(crate) terms: LuceneTermsReader,
-    /// Doc values and norms, materialized at open.
-    pub(crate) dv: LuceneDvReader,
-    /// BKD points, decoded at open (`None` for segments without points).
-    pub(crate) points: Option<points_reader::LucenePointsReader>,
-    /// Dense vectors with their HNSW graphs (`None` for segments without).
-    pub(crate) vectors: Option<vectors_reader::LuceneVectorsReader>,
 }
 
 impl LuceneSegmentData {
-    /// The segment's file access (plain or compound slices).
-    #[must_use]
-    pub const fn files(&self) -> &SegmentFiles {
-        &self.files
-    }
-
-    /// The segment's 16-byte id (every file header carries it).
-    #[must_use]
-    pub const fn id(&self) -> &[u8; 16] {
-        &self.id
-    }
-
     /// Opens the Lucene-format files of segment `name`, returning the segment's
-    /// [`SegmentInfo`] (from `.si` + `.fnm`) and the readable state. Compound
-    /// segments (the `.si` flag) resolve every file but `.si` through the
-    /// segment's `.cfs`.
+    /// [`SegmentInfo`] (from `.si` + `.fnm`) and the readable state.
     ///
     /// # Errors
     /// On malformed files.
     pub fn open(dir: &Path, name: &str) -> Result<(SegmentInfo, Self)> {
-        // `.si` always stands alone; it says whether the rest rides in `.cfs`
         let si_bytes = std::fs::read(dir.join(format!("{name}.si")))?;
-        let files = SegmentFiles::open(dir, name)?;
-        let fnm_bytes = files.read(".fnm")?;
+        let fnm_bytes = std::fs::read(dir.join(format!("{name}.fnm")))?;
         let fields = read_fnm(&fnm_bytes)?;
         let si = read_si(&si_bytes, &fields)?;
-        // the postings files are per-field dispatched under one suffix group
-        let postings_suffix = postings_suffix(0);
-        let terms = LuceneTermsReader::open(&files, &si.id, &postings_suffix, &fields)?;
-        // per-field term stats from the .tmd records; field numbers are
-        // index-wide and sparse, so the slots follow the highest number
-        let max_number = fields.iter().map(|f| f.number).max().unwrap_or(0);
-        let mut stats: Vec<Option<FieldStats>> =
-            vec![None; usize::try_from(max_number).unwrap_or(0) + 1];
-        for (number, field_terms) in &terms.fields {
-            let at = usize::try_from(*number).unwrap_or(usize::MAX);
-            if at < stats.len() {
-                stats[at] = Some(field_terms.stats());
-            }
-        }
+        let stats: Vec<Option<FieldStats>> = (0..fields.len()).map(|_| None).collect();
         let info = SegmentInfo {
             format_version: LUCENE_FORMAT_VERSION,
             name: name.to_string(),
@@ -998,40 +588,8 @@ impl LuceneSegmentData {
             index_sort: si.index_sort,
             files: si.files,
         };
-        let stored = LuceneStoredReader::open(&files, &si.id, si.max_doc)?;
-        let dv = LuceneDvReader::open(&files, &si.id, &dv_suffix(0), &info.fields, si.max_doc)?;
-        // points have no per-format suffix; vectors ride the per-field one —
-        // the HNSW group for plain fields, the quantized format's raw-float
-        // delegate for quantized fields (both are Lucene99 flat layouts)
-        let points = points_reader::LucenePointsReader::open(&files, &si.id)?;
-        let mut vectors = vectors_reader::LuceneVectorsReader::open(
-            &files,
-            &si.id,
-            &crate::index::lucene::vectors::vectors_suffix(0),
-        )?;
-        if let Some(quant) = vectors_reader::LuceneVectorsReader::open(
-            &files,
-            &si.id,
-            &crate::index::lucene::quantized::quantized_suffix(0),
-        )? {
-            match &mut vectors {
-                Some(v) => v.fields.extend(quant.fields),
-                None => vectors = Some(quant),
-            }
-        }
-        Ok((
-            info,
-            Self {
-                files,
-                name: name.to_string(),
-                id: si.id,
-                stored,
-                terms,
-                dv,
-                points,
-                vectors,
-            },
-        ))
+        let stored = LuceneStoredReader::open(dir, name, &si.id, si.max_doc)?;
+        Ok((info, Self { stored }))
     }
 
     /// One document's stored fields as a native-format record.
@@ -1042,78 +600,12 @@ impl LuceneSegmentData {
         self.stored.raw(doc)
     }
 
-    /// Verifies the stored fields' footers and body checksums, plus the
-    /// checksummed footer of every postings and doc values file.
+    /// Verifies the stored fields' footers and body checksums.
     ///
     /// # Errors
     /// On malformed files.
     pub fn check_integrity(&self) -> Result<()> {
-        self.stored.check_integrity()?;
-        for part in [
-            format!("{}_{}.doc", self.name, postings_suffix(0)),
-            format!("{}_{}.pos", self.name, postings_suffix(0)),
-            format!("{}_{}.pay", self.name, postings_suffix(0)),
-            format!("{}_{}.tim", self.name, postings_suffix(0)),
-            format!("{}_{}.tip", self.name, postings_suffix(0)),
-            format!("{}_{}.tmd", self.name, postings_suffix(0)),
-            format!("{}_{}.dvd", self.name, dv_suffix(0)),
-            format!("{}_{}.dvm", self.name, dv_suffix(0)),
-            format!("{}.nvd", self.name),
-            format!("{}.nvm", self.name),
-        ] {
-            let Some(data) = self.files.read_opt(&part)? else {
-                continue; // optional per field set
-            };
-            verify_lucene_footer(&data, &format!("{}{}", self.name, part))?;
-        }
-        Ok(())
-    }
-
-    /// The field's terms structures.
-    #[must_use]
-    pub fn terms_field(&self, number: u32) -> Option<&LuceneFieldTerms> {
-        self.terms.field(number)
-    }
-
-    /// The decoded doc values column of a field.
-    #[must_use]
-    pub fn dv_column(&self, number: u32) -> Option<&[Vec<crate::index::doc_values::SortValue>]> {
-        self.dv.columns.get(&number).map(Vec::as_slice)
-    }
-
-    /// The field's decoded norms.
-    #[must_use]
-    pub fn norms(&self, number: u32) -> Option<&[u8]> {
-        self.dv.norms(number)
-    }
-
-    /// Looks up a term's postings state.
-    ///
-    /// # Errors
-    /// On malformed blocks.
-    #[must_use]
-    pub fn term_meta(
-        &self,
-        number: u32,
-        term: &[u8],
-    ) -> Option<crate::codec::postings_reader::TermMeta> {
-        self.terms
-            .field(number)
-            .and_then(|f| self.terms.lookup(f, term))
-    }
-
-    /// Every (term, meta) of the field in dictionary order.
-    ///
-    /// # Errors
-    /// On malformed blocks.
-    #[must_use]
-    pub fn iter_terms(
-        &self,
-        number: u32,
-    ) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
-        self.terms
-            .field(number)
-            .map_or_else(Vec::new, |f| self.terms.iter_terms(f))
+        self.stored.check_integrity()
     }
 }
 
@@ -1196,7 +688,7 @@ fn take8(i: &mut In<'_>) -> Result<[u8; 8]> {
     <[u8; 8]>::try_from(b).map_err(|_| corrupt("truncated meta"))
 }
 
-pub fn take_bytes<'a>(i: &mut In<'a>, len: usize) -> Result<&'a [u8]> {
+fn take_bytes<'a>(i: &mut In<'a>, len: usize) -> Result<&'a [u8]> {
     i.data
         .get(i.pos..i.pos + len)
         .ok_or_else(|| corrupt("truncated data"))
@@ -1238,14 +730,12 @@ struct LuceneStoredReader {
 }
 
 impl LuceneStoredReader {
-    /// Opens the stored fields files (`.fdm`/`.fdx`/`.fdt`).
-    ///
     /// # Errors
     /// On malformed files.
-    fn open(files: &SegmentFiles, id: &[u8; 16], max_doc: u32) -> Result<Self> {
-        let fdm = files.read(".fdm")?;
-        let fdx = files.mmap(".fdx")?;
-        let fdt = files.mmap(".fdt")?;
+    fn open(dir: &Path, name: &str, id: &[u8; 16], max_doc: u32) -> Result<Self> {
+        let fdm = std::fs::read(dir.join(format!("{name}.fdm")))?;
+        let fdx = map(dir, &format!("{name}.fdx"))?;
+        let fdt = map(dir, &format!("{name}.fdt"))?;
         verify_lucene_footer(&fdm, ".fdm")?;
         verify_lucene_footer(&fdx, ".fdx")?;
         verify_lucene_footer(&fdt, ".fdt")?;
@@ -1635,113 +1125,5 @@ mod liv_tests {
         for doc in 0..max_doc {
             assert_eq!(parsed.get(doc), doc != 5 && doc != 129, "doc {doc}");
         }
-    }
-}
-
-/// Repacks a written plain segment into compound form: `_0.cfs` concatenates the
-/// segment's files, `_0.cfe` carries `Lucene90CompoundEntries`, and the `.si`
-/// compound flag flips (with the footer CRC re-stamped). Exercises the whole
-/// Compound mmap/read path, which the writer itself never produces.
-#[cfg(test)]
-mod compound_tests {
-    use super::*;
-
-    fn repack_into_compound(dir: &std::path::Path) {
-        // every file of the segment except the ones compound excludes
-        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
-            .filter(|n| {
-                n.starts_with('_')
-                    && !n.to_lowercase().ends_with(".si")
-                    && !n.to_lowercase().ends_with(".cfe")
-                    && !n.to_lowercase().ends_with(".cfs")
-            })
-            .collect();
-        names.sort();
-        for name in &names {
-            let data = std::fs::read(dir.join(name)).unwrap();
-            parts.push((name.clone(), data));
-        }
-        // cfs: raw concatenation
-        let mut cfs = Vec::new();
-        let mut cfe = LuceneOut::new();
-        index_header(&mut cfe, "Lucene90CompoundEntries", 0, &[3u8; 16], "");
-        cfe.write_vint(u32::try_from(parts.len()).unwrap_or(u32::MAX));
-        let mut running = 0u64;
-        for (name, data) in &parts {
-            cfs.extend_from_slice(data);
-            cfe.write_string(name);
-            cfe.write_long(running);
-            cfe.write_long(u64::try_from(data.len()).unwrap_or(u64::MAX));
-            running += u64::try_from(data.len()).unwrap_or(u64::MAX);
-        }
-        footer(&mut cfe);
-        std::fs::write(dir.join("_0.cfs"), &cfs).unwrap();
-        crate::index::commit::write_unsynced(&dir.join("_0.cfe"), cfe.buf()).unwrap();
-
-        // flip the .si compound byte and re-stamp its footer
-        let mut si = std::fs::read(dir.join("_0.si")).unwrap();
-        let (_, _, _, _, pos) = parse_index_header(&si, ".si").unwrap();
-        let mut i = In::new(&si, pos);
-        let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-        let has_min_version = i.read_byte();
-        if has_min_version != 0 {
-            let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
-        }
-        let _max_doc = i.read_int_le();
-        let compound_at = i.pos;
-        si[compound_at] = 1;
-        // re-stamp: strip the old footer (16 bytes), recompute the CRC
-        let content = &si[..si.len() - 16];
-        let mut cs = Vec::with_capacity(content.len() + 8);
-        cs.extend_from_slice(content);
-        cs.extend_from_slice(&LUCENE_FOOTER_MAGIC.to_be_bytes());
-        cs.extend_from_slice(&0u32.to_be_bytes());
-        let mut restamped = content.to_vec();
-        restamped.extend_from_slice(&LUCENE_FOOTER_MAGIC.to_be_bytes());
-        restamped.extend_from_slice(&0u32.to_be_bytes());
-        restamped.extend_from_slice(&u64::from(crc32fast::hash(&cs)).to_be_bytes());
-        crate::index::commit::write_unsynced(&dir.join("_0.si"), &restamped).unwrap();
-    }
-
-    #[test]
-    fn compound_segment_opens_and_serves_queries() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let w = crate::IndexWriter::open(
-                dir.path(),
-                crate::IndexWriterConfig::new(crate::analysis::WhitespaceAnalyzer)
-                    .open_mode(crate::index::OpenMode::Create),
-            )
-            .unwrap();
-            for i in 0..12 {
-                let doc = crate::Document::new().with(crate::Field::text(
-                    "body",
-                    if i % 3 == 0 {
-                        "alpha beta"
-                    } else {
-                        "gamma delta"
-                    },
-                    crate::Store::Yes,
-                ));
-                w.add_document(&doc).unwrap();
-            }
-            w.commit().unwrap();
-            w.close().unwrap();
-        }
-        repack_into_compound(dir.path());
-
-        let r = crate::DirectoryReader::open(dir.path()).unwrap();
-        assert_eq!(r.segments().len(), 1);
-        let s = crate::IndexSearcher::new(r);
-        let hits_alpha = s.search(&crate::Query::term("body", "alpha"), 100).unwrap();
-        assert_eq!(hits_alpha.total_hits.value, 4);
-        let hits_gamma = s.search(&crate::Query::term("body", "gamma"), 100).unwrap();
-        assert_eq!(hits_gamma.total_hits.value, 8);
-        // stored fields ride the compound entries too
-        let doc = s.doc(0).unwrap();
-        assert!(!doc.is_empty());
     }
 }
