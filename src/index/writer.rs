@@ -1418,22 +1418,21 @@ impl IndexWriter {
                 .iter()
                 .map(|seg| {
                     let id = crate::index::lucene_writer::segment_id(&seg.name);
-                    let positions = state
-                        .field_infos
-                        .iter()
-                        .any(|f| f.index_options.has_positions());
-                    let offsets = state
-                        .field_infos
-                        .iter()
-                        .any(|f| f.index_options.has_offsets());
-                    let norms = state.field_infos.iter().any(|f| f.has_norms);
                     let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
                         &seg.name,
                         &crate::index::lucene_writer::postings_suffix(0),
-                        positions,
-                        offsets,
-                        norms,
-                        state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                        crate::index::lucene_writer::SegmentFileFlags {
+                            positions: state
+                                .field_infos
+                                .iter()
+                                .any(|f| f.index_options.has_positions()),
+                            offsets: state
+                                .field_infos
+                                .iter()
+                                .any(|f| f.index_options.has_offsets()),
+                            norms: state.field_infos.iter().any(|f| f.has_norms),
+                            doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                        },
                     );
                     crate::index::lucene_writer::LuceneSegmentRef {
                         name: &seg.name,
@@ -1526,22 +1525,24 @@ impl IndexWriter {
                 keep.insert(commit.segments_file_name());
                 if lucene {
                     for seg in &state.infos.segments {
-                        let positions = state
-                            .field_infos
-                            .iter()
-                            .any(|f| f.index_options.has_positions());
-                        let offsets = state
-                            .field_infos
-                            .iter()
-                            .any(|f| f.index_options.has_offsets());
-                        let norms = state.field_infos.iter().any(|f| f.has_norms);
                         keep.extend(crate::index::lucene_writer::lucene_segment_files(
                             &seg.name,
                             &crate::index::lucene_writer::postings_suffix(0),
-                            positions,
-                            offsets,
-                            norms,
-                            state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                            crate::index::lucene_writer::SegmentFileFlags {
+                                positions: state
+                                    .field_infos
+                                    .iter()
+                                    .any(|f| f.index_options.has_positions()),
+                                offsets: state
+                                    .field_infos
+                                    .iter()
+                                    .any(|f| f.index_options.has_offsets()),
+                                norms: state.field_infos.iter().any(|f| f.has_norms),
+                                doc_values: state
+                                    .field_infos
+                                    .iter()
+                                    .any(|f| f.doc_values.is_some()),
+                            },
                         ));
                     }
                 } else {
@@ -1555,22 +1556,21 @@ impl IndexWriter {
         let mut unknown = Vec::new();
         for s in &state.infos.segments {
             if lucene {
-                let positions = state
-                    .field_infos
-                    .iter()
-                    .any(|f| f.index_options.has_positions());
-                let offsets = state
-                    .field_infos
-                    .iter()
-                    .any(|f| f.index_options.has_offsets());
-                let norms = state.field_infos.iter().any(|f| f.has_norms);
                 keep.extend(crate::index::lucene_writer::lucene_segment_files(
                     &s.name,
                     &crate::index::lucene_writer::postings_suffix(0),
-                    positions,
-                    offsets,
-                    norms,
-                    state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                    crate::index::lucene_writer::SegmentFileFlags {
+                        positions: state
+                            .field_infos
+                            .iter()
+                            .any(|f| f.index_options.has_positions()),
+                        offsets: state
+                            .field_infos
+                            .iter()
+                            .any(|f| f.index_options.has_offsets()),
+                        norms: state.field_infos.iter().any(|f| f.has_norms),
+                        doc_values: state.field_infos.iter().any(|f| f.doc_values.is_some()),
+                    },
                 ));
             } else {
                 keep.extend(segment_files(s));
