@@ -320,6 +320,12 @@ fn write_lucene_stored(
     Ok(())
 }
 
+/// The doc-values kinds the Lucene writer emits (dense single-valued).
+enum DocValuesKind {
+    Numeric,
+    Sorted,
+}
+
 /// One field's terms in dictionary order with their Lucene postings term states.
 type FieldTerms = Vec<(u32, Vec<(Vec<u8>, crate::index::lucene_writer::TermMeta)>)>;
 
@@ -773,18 +779,30 @@ impl DocumentsBuffer {
         id: &[u8; 16],
     ) -> Result<[u8; 16]> {
         for info in infos.iter() {
-            let supported = (info.index_options == crate::document::IndexOptions::Docs
+            let indexed_ok = (info.index_options == crate::document::IndexOptions::Docs
                 || info.index_options == crate::document::IndexOptions::DocsAndFreqs
                 || info.index_options == crate::document::IndexOptions::DocsAndFreqsAndPositions
                 || info.index_options
                     == crate::document::IndexOptions::DocsAndFreqsAndPositionsAndOffsets)
-                && info.doc_values.is_none()
+                || info.index_options == crate::document::IndexOptions::None;
+            let dv_ok = info.doc_values.is_none()
+                || matches!(
+                    info.doc_values,
+                    Some(crate::document::DocValuesType::I64)
+                        | Some(crate::document::DocValuesType::F64)
+                        | Some(crate::document::DocValuesType::Keyword)
+                );
+            let supported = indexed_ok
+                && dv_ok
                 && info.point_kind.is_none()
-                && info.vector.is_none();
+                && info.vector.is_none()
+                && (info.index_options != crate::document::IndexOptions::None
+                    || info.doc_values.is_some());
             if !supported {
                 return Err(Error::IllegalArgument(format!(
-                    "Lucene104 write format currently supports docs, docs+freqs, \
-                     positions and offsets (no dv/points/vectors) fields only: {}",
+                    "Lucene104 write format currently supports indexed (docs through \
+                     offsets) fields, numeric/keyword dv fields, or both (no binary \
+                     dv, sparse dv, points, vectors) fields only: {}",
                     info.name
                 )));
             }
@@ -826,6 +844,81 @@ impl DocumentsBuffer {
         write_lucene_stored(&mut stored, self.stored.records())?;
         stored.close(dir, name)?;
 
+        // doc values: dense numeric (DELTA) and dense sorted (ords + terms dict)
+        let dv_fields: Vec<(u32, DocValuesKind)> = infos
+            .iter()
+            .filter(|f| f.doc_values.is_some())
+            .map(|f| {
+                let kind = match f.doc_values {
+                    Some(crate::document::DocValuesType::Keyword) => DocValuesKind::Sorted,
+                    _ => DocValuesKind::Numeric,
+                };
+                (f.number, kind)
+            })
+            .collect();
+        if !dv_fields.is_empty() {
+            let mut dv_writer = crate::index::lucene_writer::LuceneDocValuesWriter::new(id);
+            for (number, kind) in &dv_fields {
+                let rows = self
+                    .columns
+                    .get(number)
+                    .cloned()
+                    .unwrap_or_else(|| vec![Vec::new(); self.max_doc as usize]);
+                let mut dense = vec![Vec::new(); self.max_doc as usize];
+                for (doc, row) in rows.iter().enumerate() {
+                    if doc < self.max_doc as usize {
+                        dense[doc] = row.clone();
+                    }
+                }
+                match kind {
+                    DocValuesKind::Numeric => {
+                        let mut values = Vec::with_capacity(self.max_doc as usize);
+                        for row in &dense {
+                            let Some(first) = row.first() else {
+                                return Err(Error::IllegalArgument(
+                                    "Lucene104 write format needs dense numeric dv".into(),
+                                ));
+                            };
+                            values.push(match first {
+                                crate::index::doc_values::SortValue::I64(v) => *v,
+                                crate::index::doc_values::SortValue::F64(v) => v.to_bits() as i64,
+                                _ => 0,
+                            });
+                        }
+                        dv_writer.numeric(*number, &values);
+                    }
+                    DocValuesKind::Sorted => {
+                        let mut unique: Vec<Vec<u8>> = Vec::new();
+                        let mut ords = Vec::with_capacity(self.max_doc as usize);
+                        for row in &dense {
+                            let Some(first) = row.first() else {
+                                return Err(Error::IllegalArgument(
+                                    "Lucene104 write format needs dense sorted dv".into(),
+                                ));
+                            };
+                            let bytes = match first {
+                                crate::index::doc_values::SortValue::Keyword(s) => {
+                                    s.clone().into_bytes()
+                                }
+                                crate::index::doc_values::SortValue::Binary(b) => b.clone(),
+                                _ => Vec::new(),
+                            };
+                            let ord = match unique.binary_search(&bytes) {
+                                Ok(o) => o,
+                                Err(at) => {
+                                    unique.insert(at, bytes.clone());
+                                    at
+                                }
+                            };
+                            ords.push(u32::try_from(ord).unwrap_or(u32::MAX));
+                        }
+                        dv_writer.sorted(*number, &ords, &unique);
+                    }
+                }
+            }
+            dv_writer.close(dir, name, &crate::index::lucene_writer::dv_suffix(0))?;
+        }
+
         // norms: one dense quantized column per normed field
         let normed: Vec<(u32, Vec<u8>)> = infos
             .iter()
@@ -853,8 +946,9 @@ impl DocumentsBuffer {
         let positions = infos.iter().any(|f| f.index_options.has_positions());
         let offsets = infos.iter().any(|f| f.index_options.has_offsets());
         let has_norms = infos.iter().any(|f| f.has_norms);
+        let doc_values = infos.iter().any(|f| f.doc_values.is_some());
         let files: Vec<String> = crate::index::lucene_writer::lucene_segment_files(
-            name, &suffix, positions, offsets, has_norms,
+            name, &suffix, positions, offsets, has_norms, doc_values,
         );
         crate::index::lucene_writer::write_si_with_attributes(
             dir,
