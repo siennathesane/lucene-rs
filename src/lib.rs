@@ -1,8 +1,9 @@
 //! A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6: the
 //! Lucene104 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based
 //! indexing with deletes and merges, BKD-style 1-D points, HNSW vector search, automaton
-//! queries (wildcard/fuzzy/regexp/prefix), sloppy phrases, LZ4-compressed stored fields,
-//! highlighting, soft deletes with a recovery reader, index-time sorting, commit
+//! queries (wildcard/fuzzy/regexp/prefix), span queries (near/or/first), sloppy phrases,
+//! LZ4-compressed stored fields, highlighting, soft deletes with a recovery reader,
+//! index-time sorting, commit
 //! snapshots with deletion policies, doc values, analyzers and the classic query parser.
 //! Indexing is thread-safe
 //! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
@@ -85,6 +86,6 @@ pub use index::{
 pub use queryparser::QueryParser;
 pub use search::{
     BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,
-    ScoreDoc, TopDocs,
+    ScoreDoc, SpanQuery, TopDocs,
 };
 pub use search::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};
