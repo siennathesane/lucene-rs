@@ -338,12 +338,28 @@ impl IndexWriter {
             // every on-disk commit point becomes a policy-managed commit (Lucene's
             // IndexFileDeleter + onInit); cleanup then honors the policy's flags
             for g in crate::index::commit::all_commit_generations(&w.dir)? {
+                // the exact per-segment file lists live in the commit point's
+                // segments_N; restore them so cleanup keeps exactly what each
+                // commit references (the in-memory lists of the current session
+                // take precedence)
+                let mut written = std::collections::HashMap::new();
+                if let Ok(lucene) = crate::index::lucene::read_segments_n(&w.dir, g) {
+                    for s in lucene.segments {
+                        written.insert(s.name.clone(), s.files);
+                    }
+                }
                 let infos = SegmentInfos::read(&w.dir, g)?;
                 state
                     .commits
-                    .push(crate::index::commit::IndexCommit::from_infos(
-                        &w.dir, g, &infos,
+                    .push(crate::index::commit::IndexCommit::from_infos_with(
+                        &w.dir,
+                        g,
+                        &infos,
+                        &written,
                     ));
+                for (name, files) in written {
+                    state.segment_files.entry(name).or_insert(files);
+                }
             }
             w.config.index_deletion_policy.on_init(&state.commits);
             Self::delete_unreferenced_files(&state, &w.dir)?;
