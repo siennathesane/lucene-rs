@@ -108,11 +108,22 @@ impl LuceneDocValuesWriter {
     /// `addSortedSetField`: any number of sorted terms per document. When every
     /// listed document carries at most one term the single-valued layout is used.
     pub fn sorted_set(&mut self, field_number: u32, rows: &DvRows<Vec<u8>>, max_doc: u32) {
+        // sorted-set columns hold DISTINCT values per document: dedupe like
+        // Lucene's SortedSetDocValuesWriter before choosing the layout
+        let deduped: Vec<(u32, Vec<Vec<u8>>)> = rows
+            .iter()
+            .map(|(doc, values)| {
+                let mut values = values.clone();
+                values.sort();
+                values.dedup();
+                (*doc, values)
+            })
+            .collect();
         self.dvm.write_int(field_number);
         self.dvm.write_byte(DV_SORTED_SET_TYPE);
-        let (terms, ords) = Self::dictionary(rows);
-        let ord_rows = Self::ord_rows(rows, &ords);
-        if rows.iter().all(|(_, values)| values.len() <= 1) {
+        let (terms, ords) = Self::dictionary(&deduped);
+        let ord_rows = Self::ord_rows(&deduped, &ords);
+        if deduped.iter().all(|(_, values)| values.len() <= 1) {
             self.dvm.write_byte(0); // multiValued: single-valued
             self.write_values(&ord_rows, true, max_doc);
         } else {
@@ -137,12 +148,14 @@ impl LuceneDocValuesWriter {
             u32::try_from(terms.binary_search_by(|t| t.as_slice().cmp(v)).unwrap_or(0))
                 .unwrap_or(u32::MAX)
         };
-        // ords must ascend within a document, whatever order the values arrived in
+        // ords must ascend and stay distinct within a document, whatever order
+        // the values arrived in
         let ords = rows
             .iter()
             .map(|(_, values)| {
                 let mut list: Vec<u32> = values.iter().map(|v| ord_of(v)).collect();
                 list.sort_unstable();
+                list.dedup();
                 list
             })
             .collect();
@@ -369,7 +382,11 @@ impl LuceneDocValuesWriter {
             let mut max_block = 0usize;
             for (ord, term) in terms.iter().enumerate() {
                 if ord % DV_TERMS_DICT_BLOCK_SIZE == 0 {
-                    if !block_body.is_empty() {
+                    // flush the previous block when it holds suffix bytes beyond
+                    // its dictionary term (`bufferedOutput.getPosition() >
+                    // dictLength`): a lone first term — including the empty
+                    // keyword — carries no marker
+                    if block_body.len() > dict_len {
                         max_block = max_block.max(self.write_term_block(&block_body, dict_len));
                     }
                     dmw.add(self.dvd.buf().len() as u64 - start);
@@ -395,7 +412,7 @@ impl LuceneDocValuesWriter {
                     block_body.extend_from_slice(&term[prefix..]);
                 }
             }
-            if !block_body.is_empty() {
+            if block_body.len() > dict_len {
                 max_block = max_block.max(self.write_term_block(&block_body, dict_len));
             }
             dmw.finish();

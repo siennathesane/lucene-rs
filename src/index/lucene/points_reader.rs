@@ -17,9 +17,7 @@
 use super::*;
 use crate::codec::store::In;
 use crate::error::{Result, corrupt};
-use memmap2::Mmap;
 use std::ops::Bound;
-use std::path::Path;
 
 fn read_int_le(i: &mut In<'_>) -> u32 {
     let mut b = [0u8; 4];
@@ -113,17 +111,16 @@ pub struct LucenePointsReader {
 
 impl LucenePointsReader {
     /// Opens `.kdm`/`.kdd` when present; a segment without points yields `None`.
+    /// A `.kdm` without its companion `.kdd` is corruption, not an absence.
     ///
     /// # Errors
     /// On malformed files.
-    pub fn open(dir: &Path, name: &str, id: &[u8; 16], suffix: &str) -> Result<Option<Self>> {
+    pub fn open(files: &super::reader::SegmentFiles, id: &[u8; 16]) -> Result<Option<Self>> {
         // points carry no per-format infix: `_0.kdm`, `_0.kdd`
-        let Some(kdm) = map_opt_file(dir, &format!("{name}{suffix}.kdm"))? else {
+        let Some(kdm) = files.mmap_opt(".kdm")? else {
             return Ok(None);
         };
-        let Some(kdd) = map_opt_file(dir, &format!("{name}{suffix}.kdd"))? else {
-            return Ok(None);
-        };
+        let kdd = files.mmap(".kdd")?;
         verify_lucene_footer(&kdm, ".kdm")?;
         verify_lucene_footer(&kdd, ".kdd")?;
         let (codec, version, header_id, _, at) = parse_index_header(&kdm, ".kdm")?;
@@ -326,15 +323,15 @@ fn decode_doc_ids(input: &mut In<'_>, count: usize) -> Result<Vec<u32>> {
             let mut i = one_third * 3;
             while i + 2 < count {
                 let packed = input.read_long();
-                docs.push((packed & 0x1F_FFFF) as u32);
-                docs.push(((packed >> 21) & 0x1F_FFFF) as u32);
-                docs.push(((packed >> 42) & 0x1F_FFFF) as u32);
+                docs[i] = (packed & 0x1F_FFFF) as u32;
+                docs[i + 1] = ((packed >> 21) & 0x1F_FFFF) as u32;
+                docs[i + 2] = ((packed >> 42) & 0x1F_FFFF) as u32;
                 i += 3;
             }
             while i < count {
                 let doc =
                     u32::from(input.read_short() as u16) | (u32::from(input.read_byte()) << 16);
-                docs.push(doc);
+                docs[i] = doc;
                 i += 1;
             }
         }
@@ -376,12 +373,4 @@ fn decode_doc_ids(input: &mut In<'_>, count: usize) -> Result<Vec<u32>> {
         return Err(corrupt(".kdd: doc id count mismatch"));
     }
     Ok(docs)
-}
-
-fn map_opt_file(dir: &Path, file: &str) -> Result<Option<Mmap>> {
-    match std::fs::File::open(dir.join(file)) {
-        // SAFETY: index files are written once and never modified in place.
-        Ok(f) => Ok(Some(unsafe { Mmap::map(&f)? })),
-        Err(_) => Ok(None),
-    }
 }
