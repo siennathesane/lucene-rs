@@ -523,3 +523,37 @@ mod tests {
         assert_eq!(p.find_merges(&sizes), vec![1..11]);
     }
 }
+
+#[cfg(test)]
+mod probe53 {
+    use crate::index::segment::SegmentReader;
+
+    #[test]
+    fn probe_term_iters() {
+        let Ok(dir) = std::env::var("PROBE53") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(&dir);
+        for seg in ["_0", "_1", "_2"] {
+            let r = SegmentReader::open(&dir, seg, 0, 0).unwrap();
+            let binfo = r.info.fields.get("body").unwrap();
+            let Some(mut iter) = r.terms_iter(binfo.number) else {
+                println!("{seg}: no terms");
+                continue;
+            };
+            let mut first = None;
+            let mut ubi = 0u32;
+            let mut n = 0usize;
+            while let Some((t, m)) = iter.next() {
+                if n == 0 {
+                    first = Some(String::from_utf8_lossy(t).to_string());
+                }
+                if t == b"ubiquitous" {
+                    ubi = m.doc_freq;
+                }
+                n += 1;
+            }
+            println!("{seg}: walked {n} first {first:?} ubiquitous df {ubi}");
+        }
+    }
+}
