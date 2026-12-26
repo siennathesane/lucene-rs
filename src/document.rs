@@ -35,25 +35,6 @@ impl IndexOptions {
     pub const fn has_offsets(self) -> bool {
         matches!(self, Self::DocsAndFreqsAndPositionsAndOffsets)
     }
-    pub(crate) const fn to_byte(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Docs => 1,
-            Self::DocsAndFreqs => 2,
-            Self::DocsAndFreqsAndPositions => 3,
-            Self::DocsAndFreqsAndPositionsAndOffsets => 4,
-        }
-    }
-    pub(crate) const fn from_byte(b: u8) -> Option<Self> {
-        Some(match b {
-            0 => Self::None,
-            1 => Self::Docs,
-            2 => Self::DocsAndFreqs,
-            3 => Self::DocsAndFreqsAndPositions,
-            4 => Self::DocsAndFreqsAndPositionsAndOffsets,
-            _ => return None,
-        })
-    }
 }
 
 /// How a field is indexed and stored.
@@ -71,23 +52,6 @@ pub enum DocValuesType {
 }
 
 impl DocValuesType {
-    pub(crate) const fn to_byte(self) -> u8 {
-        match self {
-            Self::I64 => 1,
-            Self::F64 => 2,
-            Self::Keyword => 3,
-            Self::Binary => 4,
-        }
-    }
-    pub(crate) const fn from_byte(b: u8) -> Option<Self> {
-        Some(match b {
-            1 => Self::I64,
-            2 => Self::F64,
-            3 => Self::Keyword,
-            4 => Self::Binary,
-            _ => return None,
-        })
-    }
     /// Numeric kinds compare by value; the others by their dictionary bytes.
     pub(crate) const fn is_numeric(self) -> bool {
         matches!(self, Self::I64 | Self::F64)

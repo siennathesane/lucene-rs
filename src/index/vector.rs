@@ -24,10 +24,7 @@
     clippy::manual_midpoint
 )]
 
-use crate::codec::store::{In, Out};
 use crate::document::VectorSim;
-use crate::error::{Result, corrupt};
-use std::collections::BTreeMap;
 
 /// Maximum connections per node on upper layers (Lucene's `DEFAULT_MAX_CONN`); layer 0
 /// allows twice this.
@@ -35,7 +32,6 @@ pub(crate) const DEFAULT_M: u32 = 16;
 /// Size of the candidate queue maintained while searching during construction
 /// (Lucene's `DEFAULT_BEAM_WIDTH`).
 pub(crate) const DEFAULT_BEAM_WIDTH: u32 = 100;
-const FORMAT_VERSION: u32 = 1;
 const NO_ENTRY: u32 = u32::MAX;
 
 /// One graph edge: neighbor node ordinal plus the similarity between the two endpoint
@@ -152,12 +148,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         acc = a[i].mul_add(b[i], acc);
     }
     acc
-}
-
-fn read_f32(input: &mut In) -> f32 {
-    let d = &input.data[input.pos..input.pos + 4];
-    input.pos += 4;
-    f32::from_bits(u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
 }
 
 fn us(node: u32) -> usize {
@@ -942,177 +932,4 @@ pub(crate) fn build_graph(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> (Vec
         entry: builder.entry,
     };
     (field, builder.node_levels)
-}
-
-/// Builds a complete [`VectorField`] over row-major `vectors` (`count` rows of `dim`).
-pub(crate) fn build_field(vectors: Vec<f32>, dim: usize, sim: VectorSim) -> VectorField {
-    build_graph(vectors, dim, sim).0
-}
-
-/// Writes the field as `.vec` (project format v1): header, flat vectors, per-level
-/// adjacency (scores are not serialized).
-pub(crate) fn encode(field: &VectorField, out: &mut Out) {
-    let count = field.len();
-    out.write_vint(FORMAT_VERSION);
-    out.write_vint(u32::try_from(count).unwrap_or(u32::MAX));
-    out.write_vint(u32::try_from(field.dim).unwrap_or(u32::MAX));
-    out.write_byte(field.sim.to_byte());
-    out.write_vint(u32::try_from(field.levels.len()).unwrap_or(u32::MAX));
-    out.write_vint(field.entry);
-    for v in &field.vectors {
-        out.write_int(v.to_bits());
-    }
-    for level in &field.levels {
-        out.write_vint(u32::try_from(level.len()).unwrap_or(u32::MAX));
-        for (ord, nbrs) in level.iter().enumerate() {
-            out.write_vint(u32::try_from(ord).unwrap_or(u32::MAX));
-            out.write_vint(u32::try_from(nbrs.len()).unwrap_or(u32::MAX));
-            for &(n, _) in nbrs {
-                out.write_vint(n);
-            }
-        }
-    }
-}
-
-/// Per-segment container: every field's payload prefixed by its field number
-/// (`number vint`, then [`encode`]'s self-delimiting bytes).
-pub(crate) fn encode_all(
-    mut fields: BTreeMap<u32, Vec<f32>>,
-    infos: &crate::index::field_infos::FieldInfos,
-    out: &mut Out,
-) {
-    for (number, vectors) in fields.iter_mut().collect::<Vec<_>>() {
-        let Some(info) = infos.by_number(*number) else {
-            continue;
-        };
-        let Some((dim, sim)) = info.vector else {
-            continue;
-        };
-        out.write_vint(*number);
-        let field = build_field(
-            std::mem::take(vectors),
-            usize::try_from(dim).unwrap_or(1),
-            sim,
-        );
-        encode(&field, out);
-    }
-}
-
-/// Parses a whole `.vec` payload into field-numbered [`VectorField`]s.
-pub(crate) fn parse_all(data: &[u8]) -> Result<BTreeMap<u32, VectorField>> {
-    let mut input = In::new(data, 0);
-    let mut out = BTreeMap::new();
-    while input.pos < data.len() {
-        let number = input.read_vint();
-        let field = parse_rest(&mut input)?;
-        out.insert(number, field);
-    }
-    Ok(out)
-}
-
-/// [`parse`] continuing from an existing cursor (the container stores payloads back to
-/// back with no lengths).
-fn parse_rest(input: &mut In) -> Result<VectorField> {
-    if input.read_vint() != FORMAT_VERSION {
-        return Err(corrupt("unsupported .vec format version"));
-    }
-    let count = input.read_vint() as usize;
-    let dim = input.read_vint() as usize;
-    let sim = VectorSim::from_byte(input.read_byte())
-        .ok_or_else(|| corrupt("unknown vector similarity"))?;
-    let num_levels = input.read_vint() as usize;
-    let entry = input.read_vint();
-    let mut vectors = Vec::with_capacity(count.saturating_mul(dim));
-    for _ in 0..count.saturating_mul(dim) {
-        vectors.push(read_f32(input));
-    }
-    let mut levels = Vec::with_capacity(num_levels);
-    for _ in 0..num_levels {
-        let n = input.read_vint() as usize;
-        let mut level = vec![Vec::new(); n];
-        for _ in 0..n {
-            let ord = input.read_vint() as usize;
-            let degree = input.read_vint() as usize;
-            let mut nbrs = Vec::with_capacity(degree);
-            for _ in 0..degree {
-                nbrs.push((input.read_vint(), f32::NAN));
-            }
-            if ord < n {
-                level[ord] = nbrs;
-            }
-        }
-        levels.push(level);
-    }
-    Ok(VectorField {
-        dim,
-        sim,
-        vectors,
-        levels,
-        entry,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(
-        clippy::suboptimal_flops,
-        clippy::arithmetic_side_effects,
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    use super::*;
-
-    fn vec_for(doc: usize, dim: usize) -> Vec<f32> {
-        let mut state = (doc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF;
-        let mut out = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            out.push(((z >> 40) as f32 / (1 << 24) as f32) * 2.0 - 1.0);
-        }
-        out
-    }
-
-    #[test]
-    fn graph_structure_sanity() {
-        let dim = 8usize;
-        let n = 300usize;
-        let mut flat = Vec::new();
-        for d in 0..n {
-            flat.extend_from_slice(&vec_for(d, dim));
-        }
-        let field = build_field(flat, dim, VectorSim::Euclidean);
-        // degree stats on layer 0
-        let degs: Vec<usize> = field.levels[0].iter().map(Vec::len).collect();
-        let avg: f64 = degs.iter().sum::<usize>() as f64 / degs.len() as f64;
-        eprintln!(
-            "DBG avg degree {avg:.2} min {} max {}",
-            degs.iter().min().unwrap_or(&0),
-            degs.iter().max().unwrap_or(&0)
-        );
-        // reachability from the entry on layer 0
-        let mut seen = vec![false; n];
-        let mut stack = vec![field.entry];
-        while let Some(x) = stack.pop() {
-            if seen[us(x)] {
-                continue;
-            }
-            seen[us(x)] = true;
-            for &(nb, _) in &field.levels[0][us(x)] {
-                stack.push(nb);
-            }
-        }
-        let reach = seen.iter().filter(|x| **x).count();
-        eprintln!(
-            "DBG entry {} reachable {reach}/{n} levels {}",
-            field.entry,
-            field.levels.len()
-        );
-        assert!(reach * 10 >= n * 9, "graph poorly connected: {reach}/{n}");
-    }
 }

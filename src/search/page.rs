@@ -7,10 +7,7 @@
 use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::document::DocValuesType;
 use crate::error::{Error, Result};
-use crate::index::doc_values::{
-    ColumnKeys, DvKey, Missing, SortScanner, SortValue, compare_keys, sortable_f64_bits,
-    sortable_i64,
-};
+use crate::index::doc_values::{ColumnKeys, DvKey, SortValue, compare_keys};
 use crate::search::searcher::{Weight, is_live, scorer};
 use crate::{IndexSearcher, Query};
 use std::cmp::Ordering;
@@ -346,14 +343,6 @@ impl IndexSearcher {
     }
 }
 
-fn boundary_bytes(v: &SortValue) -> &[u8] {
-    match v {
-        SortValue::Keyword(s) => s.as_bytes(),
-        SortValue::Binary(b) => b,
-        _ => &[],
-    }
-}
-
 /// Everything `collect_segment` needs beyond the weight, segment and base.
 struct WalkContext<'a> {
     sort: &'a Sort,
@@ -361,146 +350,6 @@ struct WalkContext<'a> {
     after_keys: &'a [Option<DvKey<'a>>],
     after: Option<&'a FieldDoc>,
     size: usize,
-}
-
-/// A single-field sort hit: the order-preserving key, the global doc ID and the score.
-/// Ordered by (key, doc) ascending, so a `BinaryHeap`'s peak is the worst hit.
-struct KeyHit {
-    key: u128,
-    doc: u32,
-    score: f32,
-}
-impl Ord for KeyHit {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key.cmp(&other.key).then(self.doc.cmp(&other.doc))
-    }
-}
-impl PartialEq for KeyHit {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for KeyHit {}
-impl PartialOrd for KeyHit {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// The single-field fast path: decode one integer key per visiting document and drop it
-/// immediately when it cannot beat the heap's worst entry; only competitive hits build a
-/// [`FieldDoc`].
-fn collect_segment_u64(
-    weight: &Weight,
-    seg: &crate::index::segment::SegmentReader,
-    base: u32,
-    ctx: &WalkContext<'_>,
-    scanner: &mut SortScanner<'_>,
-) -> Result<Vec<FieldDoc>> {
-    let Some(f) = ctx.fields.first() else {
-        return Ok(Vec::new());
-    };
-    let invert = f.order == SortOrder::Desc;
-    let missing = if f.missing == MissingValue::First {
-        Missing::First
-    } else {
-        Missing::Last
-    };
-    let want_max = f.selector == Selector::Max;
-    let after_key: Result<Option<u128>> = match ctx
-        .after
-        .and_then(|a| a.sort_values.first())
-        .and_then(Option::as_ref)
-    {
-        Some(v) => {
-            let raw = match v {
-                SortValue::I64(x) => sortable_i64(*x),
-                SortValue::F64(f64v) => sortable_f64_bits(f64v.to_bits()),
-                SortValue::Keyword(_) | SortValue::Binary(_) => {
-                    let bytes = boundary_bytes(v);
-                    let Some(ord) = scanner.ord_of(bytes) else {
-                        return Err(invalid("boundary value not in the dictionary"));
-                    };
-                    u64::from(ord)
-                }
-            };
-            let low = if invert { !raw } else { raw };
-            let real_group: u128 = if missing == Missing::First {
-                1 << 64
-            } else {
-                0
-            };
-            Ok(Some(real_group | u128::from(low)))
-        }
-        // absent value: the boundary itself is a missing key (or score sort, where the
-        // key is unused)
-        None => Ok(if ctx.after.is_some() {
-            Some(if missing == Missing::First {
-                0
-            } else {
-                1 << 64
-            })
-        } else {
-            None
-        }),
-    };
-    let after_key = after_key?;
-    let after_doc = ctx.after.map_or(0, |a| a.doc);
-    let Some(mut scorer) = scorer(weight, seg)? else {
-        return Ok(Vec::new());
-    };
-    // Lucene's early-terminating sorted collector: when the segment stores documents in
-    // exactly the queried order, keys are non-decreasing along the scan and one
-    // non-competitive document ends the segment.
-    let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
-    let mut heap: BinaryHeap<KeyHit> = BinaryHeap::new();
-    loop {
-        let doc = scorer.next_doc();
-        if doc == NO_MORE_DOCS {
-            break;
-        }
-        if !is_live(seg.live_docs(), doc) {
-            continue;
-        }
-        let Ok(local) = u32::try_from(doc) else {
-            return Err(invalid("negative doc ID"));
-        };
-        let key = scanner.walk_key(local, want_max, missing, invert);
-        if let Some(bound) = after_key {
-            let hit_doc = base.saturating_add(local);
-            if (key, hit_doc) <= (bound, after_doc) {
-                continue;
-            }
-        }
-        if heap.len() == ctx.size {
-            let Some(worst) = heap.peek() else {
-                continue;
-            };
-            // better means smaller (key, doc): skip anything at or after the worst entry
-            if (key, base.saturating_add(local)) >= (worst.key, worst.doc) {
-                if sorted_by_query {
-                    break;
-                }
-                continue;
-            }
-            heap.pop();
-        }
-        heap.push(KeyHit {
-            key,
-            doc: base.saturating_add(local),
-            score: scorer.score(),
-        });
-    }
-    let mut out = Vec::with_capacity(heap.len());
-    for winner in heap.into_sorted_vec() {
-        let local = winner.doc.saturating_sub(base);
-        out.push(FieldDoc {
-            doc: winner.doc,
-            score: winner.score,
-            sort_values: vec![scanner.selector_value(local, want_max)],
-        });
-    }
-    Ok(out)
 }
 
 /// One segment's local top-`size` as owned [`FieldDoc`]s; keys stay borrowed so dictionary
@@ -518,18 +367,6 @@ fn collect_segment(
         Sort::Score => Vec::new(),
         Sort::Fields(fields) => fields.iter().map(|f| seg.column_keys(&f.field)).collect(),
     };
-    // Hot path for single-field sorts: one order-preserving integer key per document,
-    // consumed sequentially from the column's delta stream; losers cost no allocation.
-    let scanner = if ctx.fields.len() == 1 {
-        keys.first()
-            .and_then(Option::as_ref)
-            .and_then(ColumnKeys::scanner)
-    } else {
-        None
-    };
-    if let Some(mut scanner) = scanner {
-        return collect_segment_u64(weight, seg, base, ctx, &mut scanner);
-    }
     // Early termination applies here too: same queried order, keys non-decreasing.
     let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
     let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();

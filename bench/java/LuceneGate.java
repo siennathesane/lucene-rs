@@ -182,31 +182,37 @@ public class LuceneGate {
       }
 
       // points: 1-D field "n" must visit every doc via PointValues.intersect
-      org.apache.lucene.index.PointValues pv = reader.leaves().get(0).reader().getPointValues("n");
-      if (pv != null) {
-        // count docs via a full-range intersect
-        var counter = new Object() {
-          int hits;
-        };
+      // (summed across leaves: a multi-segment index has no single leaf)
+      final int[] pointsHitsBox = {0};
+      final boolean[] pointsSeenBox = {false};
+      for (var leaf : reader.leaves()) {
+        org.apache.lucene.index.PointValues pv = leaf.reader().getPointValues("n");
+        if (pv == null) {
+          continue;
+        }
+        pointsSeenBox[0] = true;
+        final int base = leaf.docBase;
         pv.intersect(new org.apache.lucene.index.PointValues.IntersectVisitor() {
           @Override
           public void visit(int docID) {
-            counter.hits++;
+            pointsHitsBox[0]++;
           }
           @Override
           public void visit(int docID, byte[] packedValue) {
-            counter.hits++;
+            pointsHitsBox[0]++;
           }
           @Override
           public org.apache.lucene.index.PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
             return org.apache.lucene.index.PointValues.Relation.CELL_CROSSES_QUERY;
           }
         });
-        if (counter.hits != corpus.size()) {
-          throw new AssertionError("points: intersect hits " + counter.hits + " expected "
+      }
+      if (pointsSeenBox[0]) {
+        if (pointsHitsBox[0] != corpus.size()) {
+          throw new AssertionError("points: intersect hits " + pointsHitsBox[0] + " expected "
               + corpus.size());
         }
-        System.out.println("points=" + counter.hits);
+        System.out.println("points=" + pointsHitsBox[0]);
       }
 
       org.apache.lucene.index.Terms terms = searcher.getIndexReader().leaves().get(0).reader().terms(field);

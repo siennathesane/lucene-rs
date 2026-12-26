@@ -8,10 +8,8 @@
 //! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
 //! near-real-time readers, and search can run across segments concurrently.
 //!
-//! The index formats are a byte-stable, versioned specification
-//! ([`FORMAT.md`](https://github.com/pc-style/lucene-rs/blob/main/FORMAT.md)): any
-//! implementation of the spec reads files written by any other, and the same documents
-//! produce byte-identical segments (a Java reference codec in `bench/` is the gate).
+//! The index format is Apache Lucene 10.6.1's own: indexes written here open in Lucene
+//! (and vice versa, via the reader tiers), byte-for-byte.
 //!
 //! On the benchmark corpus (469k Wikipedia articles) it returns the same top-10 documents with
 //! bit-identical scores as Lucene 10.6.1, about 1.6–2x faster per query on the recorded

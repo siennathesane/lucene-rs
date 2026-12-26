@@ -1,13 +1,11 @@
 //! Commit points (Lucene's `SegmentInfos`): `segments_N` lists the segments of generation N and
 //! their deletion generations. Written to a temporary file, fsynced, then renamed.
 
-use crate::codec::store::{In, Out};
+use crate::codec::store::In;
 use crate::error::{Error, Result, corrupt};
-use crate::index::codec_util::{
-    check_header, read_string, verify_checksum, write_footer, write_header, write_string,
-};
+use crate::index::codec_util::{check_header, read_string, verify_checksum};
 use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
-use crate::num::{u32_from, usize_from};
+use crate::num::usize_from;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -207,36 +205,6 @@ impl SegmentInfos {
             segments,
             user_data,
         })
-    }
-
-    /// Writes `segments_{generation}` atomically.
-    pub fn write(&self, dir: &Path) -> Result<()> {
-        let mut out = Out::new();
-        write_header(&mut out, CODEC, VERSION);
-        out.write_vlong(self.generation);
-        out.write_vlong(self.counter);
-        out.write_vlong(self.next_del_gen);
-        out.write_vint(u32_from(self.segments.len(), "segments")?);
-        for s in &self.segments {
-            write_string(&mut out, &s.name);
-            out.write_vint(s.max_doc);
-            out.write_vlong(s.del_gen);
-            out.write_vint(s.del_count);
-            out.write_vlong(s.soft_del_gen);
-            out.write_vint(s.soft_del_count);
-        }
-        out.write_vint(u32_from(self.user_data.len(), "commit user data")?);
-        for (key, value) in &self.user_data {
-            write_string(&mut out, key);
-            write_string(&mut out, value);
-        }
-        write_footer(&mut out);
-        let file = segments_file(self.generation);
-        let tmp = dir.join(format!("pending_{file}"));
-        write_synced(&tmp, &out.buf)?;
-        fs::rename(&tmp, dir.join(&file))?;
-        sync_dir(dir);
-        Ok(())
     }
 
     pub fn num_docs(&self) -> u64 {
@@ -448,15 +416,6 @@ pub fn all_commit_generations(dir: &Path) -> Result<Vec<u64>> {
     }
     gens.sort_unstable();
     Ok(gens)
-}
-
-/// Writes `data` to `path` and fsyncs it through the same handle. Reopening the file read-only
-/// to sync it fails on Windows, where `FlushFileBuffers` needs write access.
-pub fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
-    let mut f = File::create(path)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    Ok(())
 }
 
 /// Writes `data` to `path` WITHOUT fsync — Lucene's NRT semantics: `flush` only makes the

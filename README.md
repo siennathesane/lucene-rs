@@ -131,29 +131,24 @@ lucene-rs check  ./idx                                          # verify every c
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
 
-### Byte stability
+### Lucene compatibility
 
-The formats are not file-compatible with Lucene (the term dictionary is a block index, not
-BlockTree/FST). They are specified byte-for-byte in [`FORMAT.md`](FORMAT.md), and the same
-documents produce byte-identical segments from every implementation: a Java reference writer
-in `bench/` emits a segment identical to the Rust one — plain and index-sorted — and the gate
-(`bench/scripts/tests/test_byte_parity.py`) byte-compares every file and cross-reads both
-indexes. A format change bumps the version and updates the spec and both codecs in the same
-commit.
+The written index format is Apache Lucene 10.6.1's own (Lucene104 postings, Lucene103
+BlockTree terms, Lucene90 doc values, Lucene90 stored fields, Lucene90 BKD points,
+Lucene99 HNSW vectors, Lucene99 norms). Indexes written here open in Apache Lucene
+(`bench/java/LuceneGate.java` + `CheckIndex -level 3` gate every file), and the reader
+tiers open Lucene-written indexes.
 
 ### Not yet
 
 An FST-style term dictionary — Lucene prunes fuzzy count at arc granularity, so scattered
 fuzzy counts run a few times slower here (match sets are exact, and wildcard/prefix counts
-are faster) — similarities beyond BM25, and reading Lucene's own index files.
+are faster) — similarities beyond BM25, and multi-block BKD point ranges at Lucene's exact
+leaf-visit granularity.
 
-Doc values are native (not byte-compatible with Lucene's codecs): multi-valued numeric,
-keyword and binary columns with a shared dictionary and packed table/blocked encoding, read
-from the mapped segment without loading into RAM. `search_after` collects hits after a
-score/sort-value and document-ID boundary, without cursor state or a total count. Call
-`count` separately when needed.
+`search_after` collects hits after a score/sort-value and document-ID boundary, without
+cursor state or a total count. Call `count` separately when needed.
 
-Segments written by a newer format version cannot be read by older crate versions. Back up
 before upgrading; downgrade requires restoring the backup.
 
 ## Correctness
@@ -167,8 +162,9 @@ before upgrading; downgrade requires restoring the backup.
   across many segments (flushes and merges) and checks 1,500 random queries of every shape
   against BM25 computed directly from the raw tokens. Planting bugs in the pruning or matching
   logic makes it fail.
-- **Byte equality.** `bench/scripts/tests/test_byte_parity.py` byte-compares the Java and
-  Rust writers' segments and cross-reads both indexes.
+- **Lucene compatibility.** `bench/java/LuceneGate.java` reads Rust-written indexes and
+  `lucgate` reads Lucene-written ones; `org.apache.lucene.index.CheckIndex -level 3`
+  validates every written file.
 - **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
   merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
   `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;

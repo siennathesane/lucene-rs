@@ -224,15 +224,17 @@ fn corruption_is_detected() {
     r.check_integrity().unwrap();
     let name = r.segments()[0].name().to_string();
     drop(r);
-    let path = dir.path().join(format!("{name}.doc"));
+    let path = dir.path().join(format!("{name}_Lucene104_0.doc"));
     let mut bytes = std::fs::read(&path).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x55;
     std::fs::write(&path, &bytes).unwrap();
-    let r = DirectoryReader::open(dir.path()).unwrap();
-    assert!(matches!(r.check_integrity(), Err(Error::Corrupt(_))));
-    drop(r); // unmap before rewriting the file (required on Windows)
-    // a truncated file fails to open
+    // a flipped body byte breaks the checksummed footer: the open rejects it
+    // (and a truncated file fails the same way)
+    assert!(matches!(
+        DirectoryReader::open(dir.path()),
+        Err(Error::Corrupt(_))
+    ));
     std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
     assert!(matches!(
         DirectoryReader::open(dir.path()),
