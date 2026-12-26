@@ -177,11 +177,17 @@ fn verify_vectors(
     want: u32,
     dim: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // vector ordinals are segment doc ids: one dense segment puts every corpus
-    // document at its own index
-    if searcher.reader().segments().len() != 1 {
-        return Err("vectors gate expects a single segment".into());
-    }
+    // the exact vector is in the index, so each query's top hit must be its own
+    // document: the corpus index rides the numeric doc values (`id` in
+    // Lucene-written indexes, `n` in this crate's)
+    let corpus_index = |d: u32| -> Option<i64> {
+        for f in ["id", "n"] {
+            if let Some(SortValue::I64(v)) = searcher.doc_values(d, f).first() {
+                return Some(*v);
+            }
+        }
+        None
+    };
     // the Java bench derives vector j of doc d from FNV-1a of "v:d:j"
     let doc_vector = |doc: u64| -> Vec<f32> {
         (0..dim)
@@ -207,8 +213,15 @@ fn verify_vectors(
             )
             .map_err(|e| format!("knn query: {e:?}"))?;
         let top = hits.score_docs.first().ok_or("knn returned no hits")?;
-        if top.doc != doc as u32 {
-            return Err(format!("knn of vector {doc}: top hit is doc {}", top.doc).into());
+        match corpus_index(top.doc) {
+            Some(v) if v == i64::try_from(doc).unwrap_or(-1) => {}
+            other => {
+                return Err(format!(
+                    "knn of vector {doc}: top hit is doc {} (index {other:?})",
+                    top.doc
+                )
+                .into());
+            }
         }
     }
     Ok(())

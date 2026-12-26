@@ -576,6 +576,9 @@ pub fn liv_image(id: &[u8; 16], del_gen: u64, words: &[u64]) -> Vec<u8> {
 /// The Lucene-backed state of an opened segment. Points and vectors are
 /// optional: a segment carries them only when it has such fields.
 pub struct LuceneSegmentData {
+    dir: std::path::PathBuf,
+    name: String,
+    id: [u8; 16],
     stored: LuceneStoredReader,
     pub(crate) terms: LuceneTermsReader,
     /// Doc values and norms, materialized at open.
@@ -630,6 +633,9 @@ impl LuceneSegmentData {
         Ok((
             info,
             Self {
+                dir: dir.to_path_buf(),
+                name: name.to_string(),
+                id: si.id,
                 stored,
                 terms,
                 dv,
@@ -647,12 +653,32 @@ impl LuceneSegmentData {
         self.stored.raw(doc)
     }
 
-    /// Verifies the stored fields' footers and body checksums.
+    /// Verifies the stored fields' footers and body checksums, plus the
+    /// checksummed footer of every postings and doc values file.
     ///
     /// # Errors
     /// On malformed files.
     pub fn check_integrity(&self) -> Result<()> {
-        self.stored.check_integrity()
+        self.stored.check_integrity()?;
+        for file in [
+            format!("{}_{}.doc", self.name, postings_suffix(0)),
+            format!("{}_{}.pos", self.name, postings_suffix(0)),
+            format!("{}_{}.pay", self.name, postings_suffix(0)),
+            format!("{}_{}.tim", self.name, postings_suffix(0)),
+            format!("{}_{}.tip", self.name, postings_suffix(0)),
+            format!("{}_{}.tmd", self.name, postings_suffix(0)),
+            format!("{}_{}.dvd", self.name, dv_suffix(0)),
+            format!("{}_{}.dvm", self.name, dv_suffix(0)),
+            format!("{}.nvd", self.name),
+            format!("{}.nvm", self.name),
+        ] {
+            let path = self.dir.join(&file);
+            let Ok(data) = std::fs::read(&path) else {
+                continue; // optional per field set
+            };
+            verify_lucene_footer(&data, &path.to_string_lossy())?;
+        }
+        Ok(())
     }
 
     /// The field's terms structures.
