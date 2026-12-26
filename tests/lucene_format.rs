@@ -11,18 +11,10 @@ use lucene_rs::*;
 use std::path::Path;
 
 fn config(dir: &Path, mode: OpenMode) -> IndexWriter {
-    IndexWriter::open(
-        dir,
-        IndexWriterConfig::new(WhitespaceAnalyzer),
-    )
-    .unwrap_or_else(|_| {
+    IndexWriter::open(dir, IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap_or_else(|_| {
         // Create on a non-empty directory would fail; CreateOrAppend appends.
         let _ = mode;
-        IndexWriter::open(
-            dir,
-            IndexWriterConfig::new(WhitespaceAnalyzer),
-        )
-        .unwrap()
+        IndexWriter::open(dir, IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap()
     })
 }
 

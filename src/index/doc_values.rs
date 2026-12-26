@@ -426,6 +426,16 @@ pub(crate) const fn sortable_f64_bits(bits: u64) -> u64 {
     }
 }
 
+/// The inverse of [`sortable_f64_bits`]: the transform is branch-asymmetric, so
+/// decoding a stored value is not the same call as encoding it.
+pub(crate) const fn unsortable_f64_bits(sortable: u64) -> u64 {
+    if sortable & 0x8000_0000_0000_0000 != 0 {
+        sortable ^ 0x8000_0000_0000_0000
+    } else {
+        !sortable
+    }
+}
+
 /// Zigzags a signed delta into an unsigned value.
 const fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64

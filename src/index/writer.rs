@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::index::Term;
 use crate::index::buffer::DocumentsBuffer;
 use crate::index::commit::{
-    PREFIX, SegmentCommitInfo, SegmentInfos, segment_files, sync_dir, sync_file, write_unsynced,
+    PREFIX, SegmentCommitInfo, SegmentInfos, sync_dir, sync_file, write_unsynced,
 };
 use crate::index::field_infos::FieldInfos;
 use crate::index::live_docs::LiveDocs;
@@ -352,10 +352,7 @@ impl IndexWriter {
                 state
                     .commits
                     .push(crate::index::commit::IndexCommit::from_infos_with(
-                        &w.dir,
-                        g,
-                        &infos,
-                        &written,
+                        &w.dir, g, &infos, &written,
                     ));
                 for (name, files) in written {
                     state.segment_files.entry(name).or_insert(files);
@@ -539,6 +536,9 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
+        if std::env::var_os("FLUSH_DBG").is_some() {
+            eprintln!("flush_one_buffer {name}");
+        }
         let info = buffer.flush(dir, name.clone(), &infos, index_sort)?;
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;
@@ -771,6 +771,9 @@ impl IndexWriter {
         soft_deletes: bool,
         index_sort: Option<&[crate::search::SortField]>,
     ) -> Result<()> {
+        if std::env::var_os("FLUSH_DBG").is_some() {
+            eprintln!("flush_state_with enter");
+        }
         // segments flushed by this pass; their docs are covered by their buffers' bound
         // deletes, so unbound deletes skip them
         if let Some(reg) = buffers {

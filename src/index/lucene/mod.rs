@@ -520,6 +520,9 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
                 "0".to_string(),
             ));
         }
+        if f.doc_values == Some(crate::document::DocValuesType::F64) {
+            attributes.push(("lucene-rs.dv".to_string(), "f64".to_string()));
+        }
         if f.doc_values.is_some() {
             attributes.push((
                 "PerFieldDocValuesFormat.format".to_string(),

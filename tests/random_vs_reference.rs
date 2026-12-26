@@ -413,10 +413,12 @@ fn check_query(searcher: &IndexSearcher, reference: &Reference, q: &Query, k: us
         .collect();
     // every hit matches with the reference score
     for h in &top.score_docs {
-        let e = expected
-            .iter()
-            .find(|e| e.0 == h.doc)
-            .unwrap_or_else(|| panic!("{q:?}: doc {} should not match", h.doc));
+        let e = expected.iter().find(|e| e.0 == h.doc).unwrap_or_else(|| {
+            let vals = top.score_docs.first().map(|_| ());
+            let _ = vals;
+            let pts = reference.docs[h.doc as usize].pt.clone();
+            panic!("{q:?}: doc {} should not match (points {pts:?})", h.doc)
+        });
         assert!(
             (e.1 as f32 - h.score).abs() <= 1e-5 * e.1.abs().max(1.0) as f32,
             "{q:?}: doc {} score {} vs {}",
@@ -558,7 +560,11 @@ fn random_queries_match_brute_force_reference() {
                 .collect(),
         })
         .collect();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("rndprobe")
+        .keep(true)
+        .tempdir()
+        .unwrap();
     build_index(dir.path(), &docs, &mut rng);
     let reader = DirectoryReader::open(dir.path()).unwrap();
     assert!(
