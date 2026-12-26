@@ -229,11 +229,13 @@ impl LuceneDvReader {
         fields: &crate::index::field_infos::FieldInfos,
         max_doc: u32,
     ) -> Result<Self> {
+        // norms live beside the doc values (.nvm/.nvd) but exist without them
+        let norms = Self::read_norms(dir, name, id, max_doc)?;
         let Ok(dvm_bytes) = std::fs::read(dir.join(format!("{name}_{suffix}.dvm"))) else {
             // segments without doc values carry no dv files at all
             return Ok(Self {
                 columns: Columns::new(),
-                norms: HashMap::new(),
+                norms,
             });
         };
         let dvd = map(dir, &format!("{name}_{suffix}.dvd"))?;
@@ -311,7 +313,6 @@ impl LuceneDvReader {
             };
             columns.insert(number, column);
         }
-        let norms = Self::read_norms(dir, name, id, max_doc)?;
         Ok(Self { columns, norms })
     }
 

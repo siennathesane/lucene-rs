@@ -182,3 +182,35 @@ fn doc_values_and_norms_round_trip() {
     assert_eq!(scored.total_hits.value, 90);
     assert!(scored.score_docs[0].score > 0.0);
 }
+
+#[test]
+fn norms_without_doc_values() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let w = config(dir.path(), OpenMode::Create);
+        for i in 0..20u32 {
+            let mut d = Document::new();
+            d.add(Field::string("id", format!("id{i:02}"), Store::Yes));
+            // three tokens each: the stored norm is intToByte4(3) — no doc
+            // values in this index at all, so no .dvd/.dvm exists
+            d.add(Field::text("body", format!("body number {i}"), Store::No));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let reader = DirectoryReader::open(dir.path()).unwrap();
+    let searcher = IndexSearcher::new(reader);
+    let want = lucene_rs::sim::int_to_byte4(3);
+    for i in 0..20u32 {
+        assert_eq!(
+            searcher.norm(i, "body"),
+            Some(want),
+            "norm of doc {i} without dv files"
+        );
+    }
+    let scored = searcher
+        .search(&Query::Term(Term::new("body", "number")), 20)
+        .unwrap();
+    assert_eq!(scored.total_hits.value, 20);
+    assert!(scored.score_docs[0].score > 0.0, "BM25 uses the norms");
+}
