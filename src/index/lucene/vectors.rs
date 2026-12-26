@@ -20,14 +20,14 @@ pub const VECTORS_FORMAT: &str = "Lucene99HnswVectorsFormat";
 /// `Lucene99HnswVectorsFormat.HNSW_GRAPH_THRESHOLD`: segments whose expected search
 /// effort stays below it get no graph.
 const GRAPH_THRESHOLD: f64 = 100.0;
-const FLAT_DATA_CODEC: &str = "Lucene99FlatVectorsFormatData";
-const FLAT_META_CODEC: &str = "Lucene99FlatVectorsFormatMeta";
-const GRAPH_INDEX_CODEC: &str = "Lucene99HnswVectorsFormatIndex";
-const GRAPH_META_CODEC: &str = "Lucene99HnswVectorsFormatMeta";
-const FLAT_VERSION: u32 = 0;
-const GRAPH_VERSION: u32 = 1;
+pub const FLAT_DATA_CODEC: &str = "Lucene99FlatVectorsFormatData";
+pub const FLAT_META_CODEC: &str = "Lucene99FlatVectorsFormatMeta";
+pub const GRAPH_INDEX_CODEC: &str = "Lucene99HnswVectorsFormatIndex";
+pub const GRAPH_META_CODEC: &str = "Lucene99HnswVectorsFormatMeta";
+pub const FLAT_VERSION: u32 = 0;
+pub const GRAPH_VERSION: u32 = 1;
 /// `VectorEncoding.FLOAT32`.
-const FLOAT32: u32 = 1;
+pub const FLOAT32: u32 = 1;
 /// `DirectMonotonicWriter` block shift of both formats.
 const OFFSET_BLOCK_SHIFT: u32 = 16;
 

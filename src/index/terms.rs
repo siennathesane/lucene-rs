@@ -417,14 +417,14 @@ impl FieldTerms {
 
     /// Iterates all terms in order.
     pub(crate) const fn cursor<'a>(&'a self, tim: &'a [u8]) -> TermsIter<'a> {
-        TermsIter {
+        TermsIter::Native(TermsBlockIter {
             terms: self,
             tim,
             block: 0,
             left_in_block: 0,
             input: In::new(tim, 0),
             term: Vec::new(),
-        }
+        })
     }
 }
 
@@ -486,7 +486,18 @@ fn candidate_key_after(
     }
 }
 
-pub struct TermsIter<'a> {
+/// The merge-time term enumeration of one field: the native block cursor, or
+/// the Lucene-format terms materialized at open (owned, so merges can walk
+/// segments written by Apache Lucene).
+pub enum TermsIter<'a> {
+    Native(TermsBlockIter<'a>),
+    Materialized {
+        terms: std::vec::IntoIter<(Vec<u8>, TermMeta)>,
+        current: (Vec<u8>, TermMeta),
+    },
+}
+
+pub struct TermsBlockIter<'a> {
     terms: &'a FieldTerms,
     tim: &'a [u8],
     block: usize,
@@ -498,18 +509,27 @@ pub struct TermsIter<'a> {
 impl TermsIter<'_> {
     /// The next term and its metadata (a lending iterator: the slice lives until the next call).
     pub fn next(&mut self) -> Option<(&[u8], TermMeta)> {
-        if self.left_in_block == 0 {
-            if self.block == self.terms.index_entries.len() {
-                return None;
+        match self {
+            Self::Native(iter) => {
+                if iter.left_in_block == 0 {
+                    if iter.block == iter.terms.index_entries.len() {
+                        return None;
+                    }
+                    iter.input = In::new(iter.tim, iter.terms.index_entries[iter.block].2 as usize);
+                    iter.left_in_block = iter.input.read_vint();
+                    iter.block += 1;
+                    iter.term.clear();
+                }
+                iter.left_in_block -= 1;
+                let meta = iter.terms.read_entry(&mut iter.input, &mut iter.term);
+                Some((iter.term.as_slice(), meta))
             }
-            self.input = In::new(self.tim, self.terms.index_entries[self.block].2 as usize);
-            self.left_in_block = self.input.read_vint();
-            self.block += 1;
-            self.term.clear();
+            Self::Materialized { terms, current } => {
+                let (term, meta) = terms.next()?;
+                *current = (term, meta);
+                Some((current.0.as_slice(), current.1))
+            }
         }
-        self.left_in_block -= 1;
-        let meta = self.terms.read_entry(&mut self.input, &mut self.term);
-        Some((self.term.as_slice(), meta))
     }
 }
 

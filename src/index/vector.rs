@@ -86,7 +86,14 @@ impl VectorField {
     pub fn search(&self, query: &[f32], k: usize) -> Vec<(u32, f32)> {
         let mut results = TopKCollector::new(k);
         if self.levels.is_empty() || self.entry == NO_ENTRY {
-            return Vec::new();
+            // graph-less field (below Lucene's tiny-segment threshold): scan the
+            // flat vectors exhaustively
+            let dim = self.dim.max(1);
+            for (ord, v) in self.vectors.chunks(dim).enumerate() {
+                let score = self.sim.score(query, v);
+                results.collect(u32::try_from(ord).unwrap_or(u32::MAX), score);
+            }
+            return results.into_vec();
         }
         let count = self.levels[0].len();
         let mut visited = VisitedSet::new(count);
