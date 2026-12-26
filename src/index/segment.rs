@@ -1084,22 +1084,20 @@ impl SegmentReader {
         needs_offsets: bool,
     ) -> Box<PostingsEnum<'_>> {
         if let SegmentData::Lucene(data) = &self.data {
-            // offsets live in .pay for the Lucene formats (the .pos stream does
-            // not carry them); the .pay offset reader has not landed, so offsets
-            // requests read positions only
             let features = IndexedFeatures {
                 freqs: field.index_options.has_freqs(),
                 positions: field.index_options.has_positions(),
-                offsets: false,
+                offsets: field.index_options.has_offsets(),
             };
             let empty: &[u8] = &[];
             return PostingsEnum::new(
                 &data.terms.doc,
                 data.terms.pos.as_ref().map_or(empty, |p| &p[..]),
+                data.terms.pay.as_ref().map_or(empty, |p| &p[..]),
                 meta,
                 features,
                 needs_positions,
-                false,
+                needs_offsets,
             );
         }
         let features = IndexedFeatures {
@@ -1112,6 +1110,7 @@ impl SegmentReader {
         PostingsEnum::new(
             &self.native().doc,
             &self.native().pos,
+            &[],
             meta,
             features,
             needs_positions,
