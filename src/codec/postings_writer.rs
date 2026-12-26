@@ -31,6 +31,8 @@ pub struct TermMeta {
     pub total_term_freq: u64,
     pub doc_start_fp: u64,
     pub pos_start_fp: u64,
+    /// Absolute `.pay` start pointer (0 when the field has no offsets).
+    pub pay_start_fp: u64,
     /// Offset of the last (vInt-encoded) position block from `pos_start_fp`, or -1.
     pub last_pos_block_offset: i64,
     /// -1 unless `doc_freq == 1`, in which case the doc ID is inlined here.
@@ -414,6 +416,7 @@ impl PostingsWriter {
             } else {
                 0
             },
+            pay_start_fp: 0,
             last_pos_block_offset,
             singleton_doc_id,
         };

@@ -198,6 +198,7 @@ impl FieldTerms {
             total_term_freq,
             doc_start_fp,
             pos_start_fp,
+            pay_start_fp: 0,
             last_pos_block_offset,
             singleton_doc_id,
         }
@@ -548,6 +549,7 @@ mod tests {
                     total_term_freq: 1,
                     doc_start_fp: 0,
                     pos_start_fp: 0,
+                    pay_start_fp: 0,
                     last_pos_block_offset: -1,
                     singleton_doc_id: 0,
                 },
@@ -730,6 +732,7 @@ mod tests {
                         total_term_freq: u64::from(df),
                         doc_start_fp: 0,
                         pos_start_fp: 0,
+                        pay_start_fp: 0,
                         last_pos_block_offset: -1,
                         singleton_doc_id: 0,
                     },
