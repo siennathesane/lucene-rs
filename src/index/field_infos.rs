@@ -21,6 +21,9 @@ pub struct FieldInfo {
     /// `SORTED_NUMERIC`/`SORTED_SET` against `NUMERIC`/`SORTED`/`BINARY`). Fixed
     /// for the whole index once any segment was written.
     pub dv_multi: bool,
+    /// The field designates Lucene's soft-deletes marker: its per-document value
+    /// marks the soft-deleted documents (`.fnm` flags bit 0x8).
+    pub soft_deletes: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,6 +96,7 @@ impl FieldInfos {
             point_kind: ft.point_kind,
             vector: ft.vector,
             dv_multi: false,
+            soft_deletes: false,
         })?;
         Ok(number)
     }

@@ -4,7 +4,7 @@
 use crate::codec::store::In;
 use crate::error::{Error, Result, corrupt};
 use crate::index::codec_util::{check_header, read_string, verify_checksum};
-use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
+use crate::index::lucene::dv_suffix;
 use crate::num::usize_from;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -28,6 +28,16 @@ pub struct SegmentCommitInfo {
     pub soft_del_gen: u64,
     /// Documents marked soft-deleted in the current `.sdel`.
     pub soft_del_count: u32,
+    /// The field-infos update generation (-1 = none, Lucene's fieldInfosGen).
+    pub field_infos_gen: i64,
+    /// The doc-values update generation (-1 = none, Lucene's docValuesGen).
+    pub doc_values_gen: i64,
+    /// The segment id every file header of the segment carries (Lucene's
+    /// `SegmentInfo.id`); preserved across commits so file headers stay valid.
+    pub id: [u8; 16],
+    /// The segment's recorded file list (base files from `.si` plus the
+    /// commit-specific deletions and updates).
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -122,6 +132,61 @@ impl SegmentInfos {
         Self::read(dir, generation)
     }
 
+    /// The Lucene-layout read path: per segment the `.si` base files plus the
+    /// commit's field-infos update files and doc-values update generations.
+    fn read_lucene(dir: &Path, generation: u64) -> Result<Self> {
+        let infos = crate::index::lucene::read_segments_n(dir, generation)?;
+        let segments: Vec<SegmentCommitInfo> = infos
+            .segments
+            .iter()
+            .map(|s| {
+                // the base files ride the segment's `.si`; Java-written
+                // segments_N list the field-infos update files and the
+                // doc-values update generations, so combine all of them
+                let mut files =
+                    crate::index::lucene::read_si_files(dir, &s.name).unwrap_or_default();
+                for f in &s.files {
+                    if !files.contains(f) {
+                        files.push(f.clone());
+                    }
+                }
+                for (_field, gens) in &s.dv_updates {
+                    for update_gen in gens {
+                        for ext in [".dvd", ".dvm", ".dvp", ".dvs"] {
+                            let f = format!("{}_{update_gen}_{}{ext}", s.name, dv_suffix(0));
+                            if !files.contains(&f) {
+                                files.push(f);
+                            }
+                        }
+                    }
+                }
+                SegmentCommitInfo {
+                    name: s.name.clone(),
+                    max_doc: s.max_doc,
+                    del_gen: u64::try_from(s.del_gen).unwrap_or(0),
+                    del_count: s.del_count,
+                    // segments_N carries no soft-delete generation: the
+                    // sidecar file in the commit's list is the reference
+                    soft_del_gen: crate::index::segment::soft_del_gen_from_files(&s.name, &files),
+                    soft_del_count: s.soft_del_count,
+                    field_infos_gen: s.field_infos_gen,
+                    doc_values_gen: s.doc_values_gen,
+                    id: s.id,
+                    files,
+                }
+            })
+            .collect();
+        Ok(Self {
+            generation,
+            counter: infos.counter,
+            // the next deletion generation must not reuse one a retained
+            // commit already references
+            next_del_gen: segments.iter().map(|s| s.del_gen).max().unwrap_or(0),
+            segments,
+            user_data: infos.user_data.into_iter().collect(),
+        })
+    }
+
     pub fn read(dir: &Path, generation: u64) -> Result<Self> {
         let native_file = segments_file(generation);
         let (file, data) = match fs::read(dir.join(&native_file)) {
@@ -133,25 +198,7 @@ impl SegmentInfos {
             Err(e) => return Err(e.into()),
         };
         if crate::index::lucene::is_lucene_segments(&data) {
-            let infos = crate::index::lucene::read_segments_n(dir, generation)?;
-            return Ok(Self {
-                generation,
-                counter: infos.counter,
-                next_del_gen: 0,
-                segments: infos
-                    .segments
-                    .iter()
-                    .map(|s| SegmentCommitInfo {
-                        name: s.name.clone(),
-                        max_doc: s.max_doc,
-                        del_gen: u64::try_from(s.del_gen).unwrap_or(0),
-                        del_count: s.del_count,
-                        soft_del_gen: 0,
-                        soft_del_count: s.soft_del_count,
-                    })
-                    .collect(),
-                user_data: infos.user_data.into_iter().collect(),
-            });
+            return Self::read_lucene(dir, generation);
         }
         let _ = &file;
         let file = native_file;
@@ -175,13 +222,18 @@ impl SegmentInfos {
         let n = i.read_vint();
         let mut segments = Vec::with_capacity(usize_from(n.min(4096)));
         for _ in 0..n {
+            let name = read_string(&mut i, &file)?;
             segments.push(SegmentCommitInfo {
-                name: read_string(&mut i, &file)?,
+                name: name.clone(),
                 max_doc: i.read_vint(),
                 del_gen: i.read_vlong(),
                 del_count: i.read_vint(),
                 soft_del_gen: if version >= 2 { i.read_vlong() } else { 0 },
                 soft_del_count: if version >= 2 { i.read_vint() } else { 0 },
+                field_infos_gen: -1,
+                doc_values_gen: -1,
+                id: crate::index::lucene::segment_id(&name),
+                files: Vec::new(),
             });
         }
         let user_data = if version >= 3 {
@@ -219,21 +271,6 @@ impl SegmentInfos {
             })
             .sum()
     }
-}
-
-/// Every file one committed segment occupies (its data files plus any deletions files).
-pub fn segment_files(s: &SegmentCommitInfo) -> Vec<String> {
-    let mut files: Vec<String> = EXTENSIONS
-        .iter()
-        .map(|ext| format!("{}.{ext}", s.name))
-        .collect();
-    if s.del_gen > 0 {
-        files.push(live_docs_file(&s.name, s.del_gen));
-    }
-    if s.soft_del_gen > 0 {
-        files.push(soft_deletes_file(&s.name, s.soft_del_gen));
-    }
-    files
 }
 
 /// A point-in-time view of the index at one `segments_N` generation (Lucene's
@@ -302,25 +339,21 @@ impl IndexCommit {
 
     /// Like [`Self::from_infos`], taking each segment's files from `written` (the
     /// lists the writer recorded as it laid the segments out) and falling back to
-    /// the native extension set for segments it does not know.
+    /// the segment's `.si` base set for segments it does not know.
     pub(crate) fn from_infos_with(
         dir: &Path,
         generation: u64,
         infos: &SegmentInfos,
         written: &HashMap<String, Vec<String>>,
     ) -> Self {
-        let mut files = vec![segments_file(generation)];
-        let lucene_name = crate::index::lucene::lucene_segments_file(generation);
-        if lucene_name != segments_file(generation) {
-            files.push(lucene_name);
-        }
+        let mut files = vec![crate::index::lucene::lucene_segments_file(generation)];
         for s in &infos.segments {
-            files.extend(
-                written
-                    .get(&s.name)
-                    .cloned()
-                    .unwrap_or_else(|| segment_files(s)),
-            );
+            let mut segment_files = written.get(&s.name).cloned().unwrap_or_default();
+            if segment_files.is_empty() {
+                segment_files =
+                    crate::index::lucene::read_si_files(dir, &s.name).unwrap_or_default();
+            }
+            files.extend(segment_files);
         }
         Self {
             dir: dir.to_path_buf(),
@@ -357,10 +390,10 @@ impl IndexCommit {
         &self.dir
     }
 
-    /// The commit's `segments_N` file name.
+    /// The commit's `segments_N` file name (Lucene's base-36 naming).
     #[must_use]
     pub fn segments_file_name(&self) -> String {
-        segments_file(self.generation)
+        crate::index::lucene::lucene_segments_file(self.generation)
     }
 
     /// How many segments the commit references.
@@ -403,18 +436,31 @@ impl IndexCommit {
 
 /// Generations of every `segments_N` in `dir`, ascending.
 pub fn all_commit_generations(dir: &Path) -> Result<Vec<u64>> {
+    // Lucene names commit points `segments_` + base-36 generation: enumerate
+    // every suffix that decodes as base 36 and verify the content agrees
     let mut gens = Vec::new();
     for e in fs::read_dir(dir)? {
         let name = e?.file_name();
-        if let Some(g) = name
-            .to_string_lossy()
-            .strip_prefix(PREFIX)
-            .and_then(|g| g.parse::<u64>().ok())
-        {
+        let lossy = name.to_string_lossy().into_owned();
+        let Some(suffix) = lossy.strip_prefix(PREFIX) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let Ok(g) = u64::from_str_radix(suffix, 36) else {
+            continue;
+        };
+        let agrees = std::fs::read(dir.join(name)).is_ok_and(|data| {
+            !crate::index::lucene::is_lucene_segments(&data)
+                || crate::index::lucene::segments_generation_from_header(&data) == Some(g)
+        });
+        if agrees {
             gens.push(g);
         }
     }
     gens.sort_unstable();
+    gens.dedup();
     Ok(gens)
 }
 
