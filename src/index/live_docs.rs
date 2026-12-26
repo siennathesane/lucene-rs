@@ -165,21 +165,4 @@ impl LiveDocs {
     pub const fn max_doc(&self) -> u32 {
         self.max_doc
     }
-
-    pub(crate) fn decode(data: &[u8], expected_max_doc: u32, file: &str) -> Result<Self> {
-        let start = check_header(data, CODEC, VERSION, file)?;
-        let mut i = In::new(data, start);
-        let max_doc = i.read_vint();
-        if max_doc != expected_max_doc {
-            return Err(corrupt(format!(
-                "{file}: maxDoc {max_doc} != {expected_max_doc}"
-            )));
-        }
-        let n = usize_from(max_doc).div_ceil(64);
-        if data.len().saturating_sub(i.pos) < n.saturating_mul(8) {
-            return Err(corrupt(format!("{file}: truncated")));
-        }
-        let words = (0..n).map(|_| i.read_long()).collect();
-        Ok(Self { words, max_doc })
-    }
 }
