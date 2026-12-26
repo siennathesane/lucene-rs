@@ -80,11 +80,11 @@ fn updates_and_deletes_respect_order_across_flushes_and_merges() {
     let dir = tempfile::tempdir().unwrap();
     let config = IndexWriterConfig::default()
         .max_buffered_docs(3)
-        .merge_policy(LogMergePolicy {
+        .merge_policy(lucene_rs::index::merge::MergePolicy::Log(LogMergePolicy {
             merge_factor: 3,
             min_merge_docs: 1,
             max_merge_docs: u32::MAX,
-        });
+        }));
     let w = IndexWriter::open(dir.path(), config).unwrap();
     for i in 0..20 {
         w.add_document(&doc(&i.to_string(), "t", &format!("common n{i}")))
@@ -292,4 +292,74 @@ fn analyzers_apply_at_index_and_query_time() {
         0,
         "whitespace analyzer keeps case"
     );
+}
+
+#[test]
+fn tiered_merge_policy_merges_down_to_the_tier_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = IndexWriterConfig::default()
+        .max_buffered_docs(1)
+        .ram_buffer_size_mb(1);
+    let w = IndexWriter::open(dir.path(), config).unwrap();
+    // 40 flushes of one doc each; every commit merges back within the 8-per-tier
+    // budget (the natural loop runs at commit, like Lucene's)
+    for i in 0..40 {
+        w.add_document(&doc(&i.to_string(), "t", "body text"))
+            .unwrap();
+        w.commit().unwrap();
+        let n = DirectoryReader::open(dir.path()).unwrap().segments().len();
+        assert!(n <= 8, "commit {i}: expected the tier budget, got {n}");
+    }
+    // no documents lost through all the merges
+    let s = lucene_rs::IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    assert_eq!(s.count(&Query::MatchAll).unwrap(), 40);
+    w.close().unwrap();
+}
+
+#[test]
+fn log_merge_policy_stays_selectable() {
+    use lucene_rs::index::merge::MergePolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let config = IndexWriterConfig::default()
+        .max_buffered_docs(1)
+        .merge_policy(MergePolicy::Log(LogMergePolicy {
+            merge_factor: 5,
+            min_merge_docs: 1,
+            max_merge_docs: u32::MAX,
+        }));
+    let w = IndexWriter::open(dir.path(), config).unwrap();
+    for i in 0..30 {
+        w.add_document(&doc(&i.to_string(), "t", "body text"))
+            .unwrap();
+        w.commit().unwrap();
+    }
+    w.commit().unwrap();
+    let n = DirectoryReader::open(dir.path()).unwrap().segments().len();
+    assert!(n <= 5, "log policy merge factor bound, got {n}");
+    let s = lucene_rs::IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    assert_eq!(s.count(&Query::MatchAll).unwrap(), 30);
+    w.close().unwrap();
+}
+
+#[test]
+fn tiered_force_merge_to_one_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = IndexWriterConfig::default().max_buffered_docs(1);
+    let w = IndexWriter::open(dir.path(), config).unwrap();
+    for i in 0..25 {
+        w.add_document(&doc(&i.to_string(), "t", "body text"))
+            .unwrap();
+        w.commit().unwrap();
+    }
+    w.force_merge(1).unwrap();
+    w.commit().unwrap();
+    let r = DirectoryReader::open(dir.path()).unwrap();
+    assert_eq!(r.segments().len(), 1);
+    assert_eq!(
+        lucene_rs::IndexSearcher::new(r)
+            .count(&Query::MatchAll)
+            .unwrap(),
+        25
+    );
+    w.close().unwrap();
 }

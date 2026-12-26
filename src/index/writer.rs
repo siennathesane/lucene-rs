@@ -12,7 +12,7 @@ use crate::index::commit::{
 use crate::index::field_infos::FieldInfos;
 use crate::index::live_docs::LiveDocs;
 use crate::index::live_docs::SoftDeletes;
-use crate::index::merge::{LogMergePolicy, merge_segments};
+use crate::index::merge::merge_segments;
 use crate::index::segment::{SegmentReader, live_docs_file};
 use crate::num::usize_from;
 use std::collections::hash_map::Entry;
@@ -40,7 +40,7 @@ pub struct IndexWriterConfig {
     pub ram_buffer_size_mb: u32,
     /// Also flush after this many buffered documents.
     pub max_buffered_docs: Option<u32>,
-    pub merge_policy: LogMergePolicy,
+    pub merge_policy: crate::index::merge::MergePolicy,
     pub open_mode: OpenMode,
     /// Deletes mark documents (Lucene's `_soft_deletes`) instead of removing them from
     /// live docs; soft-deleted docs stay recoverable per the retention policy.
@@ -77,7 +77,7 @@ impl Default for IndexWriterConfig {
             analyzer: Arc::new(StandardAnalyzer::new()),
             ram_buffer_size_mb: 64,
             max_buffered_docs: None,
-            merge_policy: LogMergePolicy::default(),
+            merge_policy: crate::index::merge::MergePolicy::default(),
             open_mode: OpenMode::CreateOrAppend,
             soft_deletes: false,
             soft_retention: SoftDeletesPolicy::default(),
@@ -109,7 +109,7 @@ impl IndexWriterConfig {
         self
     }
     #[must_use]
-    pub const fn merge_policy(mut self, p: LogMergePolicy) -> Self {
+    pub const fn merge_policy(mut self, p: crate::index::merge::MergePolicy) -> Self {
         self.merge_policy = p;
         self
     }
@@ -1030,12 +1030,55 @@ impl IndexWriter {
         dir: &Path,
         range: Range<usize>,
     ) -> Result<()> {
-        let segs: Vec<SegmentCommitInfo> = state
-            .infos
-            .segments
-            .get(range.clone())
-            .unwrap_or_default()
-            .to_vec();
+        let indices: Vec<usize> = range.collect();
+        Self::merge_indices(config, state, dir, &indices)
+    }
+
+    /// Merge the segments at `indices` (any positions; sources are processed in
+    /// ascending index order).
+    fn merge_indices(
+        config: &IndexWriterConfig,
+        state: &mut WriterState,
+        dir: &Path,
+        indices: &[usize],
+    ) -> Result<()> {
+        let segs: Vec<SegmentCommitInfo> = indices
+            .iter()
+            .filter_map(|&i| state.infos.segments.get(i).cloned())
+            .collect();
+        Self::merge_commit_infos(config, state, dir, &segs)
+    }
+
+    /// Merge segments by name (a policy specification survives index shifts while
+    /// earlier merges of the same specification run). Missing names are skipped —
+    /// an earlier merge of this specification already consumed them.
+    fn merge_names(
+        config: &IndexWriterConfig,
+        state: &mut WriterState,
+        dir: &Path,
+        names: &[String],
+    ) -> Result<()> {
+        let mut indices = Vec::with_capacity(names.len());
+        for n in names {
+            let Some(i) = state.infos.segments.iter().position(|s| &s.name == n) else {
+                return Ok(());
+            };
+            indices.push(i);
+        }
+        indices.sort_unstable();
+        Self::merge_indices(config, state, dir, &indices)
+    }
+
+    fn merge_commit_infos(
+        config: &IndexWriterConfig,
+        state: &mut WriterState,
+        dir: &Path,
+        segs: &[SegmentCommitInfo],
+    ) -> Result<()> {
+        let first_index = segs
+            .first()
+            .and_then(|s| state.infos.segments.iter().position(|x| x.name == s.name))
+            .unwrap_or(0);
         let readers: Vec<SegmentReader> = segs
             .iter()
             .map(|s| {
@@ -1100,34 +1143,86 @@ impl IndexWriter {
                 .or_default()
                 .push(file);
         }
-        state.infos.segments.splice(
-            range,
-            merged.as_ref().map(|(info, soft)| {
-                let (del_gen, hard) = liv_materialized.unwrap_or((0, 0));
-                SegmentCommitInfo {
-                    name: name.clone(),
-                    max_doc: info.max_doc,
-                    del_gen,
-                    // the retained marks are already deletions in the published
-                    // live docs; the sidecar keeps the soft accounting
-                    del_count: if soft.is_some() { hard } else { 0 },
-                    soft_del_gen: u64::from(soft.is_some()),
-                    soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
-                    field_infos_gen: -1,
-                    doc_values_gen: -1,
-                    id: crate::index::lucene::segment_id(&name),
-                    files: info.files.clone(),
-                }
-            }),
-        );
+        // remove exactly the merged sources by name and insert the merged segment at
+        // the first source's position (tiered sources need not be adjacent)
+        let source_names: Vec<String> = segs.iter().map(|s| s.name.clone()).collect();
+        state
+            .infos
+            .segments
+            .retain(|s| !source_names.contains(&s.name));
+        let merged_info = merged.as_ref().map(|(info, soft)| {
+            let (del_gen, hard) = liv_materialized.unwrap_or((0, 0));
+            SegmentCommitInfo {
+                name: name.clone(),
+                max_doc: info.max_doc,
+                del_gen,
+                // the retained marks are already deletions in the published
+                // live docs; the sidecar keeps the soft accounting
+                del_count: if soft.is_some() { hard } else { 0 },
+                soft_del_gen: u64::from(soft.is_some()),
+                soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
+                field_infos_gen: -1,
+                doc_values_gen: -1,
+                id: crate::index::lucene::segment_id(&name),
+                files: info.files.clone(),
+            }
+        });
+        if let Some(info) = merged_info {
+            let at = first_index.min(state.infos.segments.len());
+            state.infos.segments.insert(at, info);
+        }
         state.pending_segments.push(name);
-        for s in &segs {
+        for s in segs {
             state.readers.remove(&s.name);
             state.live.remove(&s.name);
             state.soft.remove(&s.name);
         }
         state.changed = true;
         Ok(())
+    }
+
+    /// Per-segment merge-policy inputs: file sizes (stat'ed, pro-rated by the deleted
+    /// ratio like Lucene's `MergePolicy#size`), hard deletion count, max doc, name.
+    // The float pro-rating mirrors Lucene's `MergePolicy#size` casts.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::map_unwrap_or,
+        clippy::indexing_slicing
+    )]
+    fn segment_stats(state: &WriterState, dir: &Path) -> Vec<crate::index::merge::SegStat> {
+        state
+            .infos
+            .segments
+            .iter()
+            .map(|s| {
+                let raw: u64 = s
+                    .files
+                    .iter()
+                    .map(|f| std::fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0))
+                    .sum();
+                let del_ratio = if s.max_doc == 0 {
+                    0.0
+                } else {
+                    f64::from(s.del_count) / f64::from(s.max_doc)
+                };
+                let size = if s.max_doc == 0 {
+                    raw as f64
+                } else {
+                    raw as f64 * (1.0 - del_ratio)
+                };
+                crate::index::merge::SegStat {
+                    size_bytes: size as u64,
+                    raw_size_bytes: raw,
+                    del_count: s.del_count,
+                    max_doc: s.max_doc,
+                    name: s.name.clone(),
+                }
+            })
+            .collect()
     }
 
     fn live_sizes(state: &WriterState) -> Vec<u32> {
@@ -1145,12 +1240,30 @@ impl IndexWriter {
 
     fn maybe_merge(config: &IndexWriterConfig, state: &mut WriterState, dir: &Path) -> Result<()> {
         loop {
-            let merges = config.merge_policy.find_merges(&Self::live_sizes(state));
-            if merges.is_empty() {
-                return Ok(());
-            }
-            for r in merges.into_iter().rev() {
-                Self::merge_range(config, state, dir, r)?;
+            match &config.merge_policy {
+                crate::index::merge::MergePolicy::Log(p) => {
+                    let merges = p.find_merges(&Self::live_sizes(state));
+                    if merges.is_empty() {
+                        return Ok(());
+                    }
+                    for r in merges.into_iter().rev() {
+                        Self::merge_range(config, state, dir, r)?;
+                    }
+                }
+                crate::index::merge::MergePolicy::Tiered(p) => {
+                    let seg_stats = Self::segment_stats(state, dir);
+                    let merges = p.find_merges(&seg_stats);
+                    if merges.is_empty() {
+                        return Ok(());
+                    }
+                    for m in merges {
+                        let names: Vec<String> = m
+                            .iter()
+                            .filter_map(|&i| seg_stats.get(i).map(|s| s.name.clone()))
+                            .collect();
+                        Self::merge_names(config, state, dir, &names)?;
+                    }
+                }
             }
         }
     }
@@ -1194,16 +1307,37 @@ impl IndexWriter {
             }
             return Ok(());
         }
-        while state.infos.segments.len() > max_segments {
-            let sizes = Self::live_sizes(&state);
-            // merge the adjacent pair with the fewest live docs
-            let best = sizes
-                .windows(2)
-                .enumerate()
-                .min_by_key(|(_, w)| w.iter().map(|&s| u64::from(s)).sum::<u64>())
-                .map(|(i, _)| i);
-            let Some(i) = best else { break };
-            Self::merge_range(&self.config, &mut state, &self.dir, i..i.saturating_add(2))?;
+        match &self.config.merge_policy {
+            crate::index::merge::MergePolicy::Log(_) => {
+                while state.infos.segments.len() > max_segments {
+                    let sizes = Self::live_sizes(&state);
+                    // merge the adjacent pair with the fewest live docs
+                    let best = sizes
+                        .windows(2)
+                        .enumerate()
+                        .min_by_key(|(_, w)| w.iter().map(|&s| u64::from(s)).sum::<u64>())
+                        .map(|(i, _)| i);
+                    let Some(i) = best else { break };
+                    Self::merge_range(&self.config, &mut state, &self.dir, i..i.saturating_add(2))?;
+                }
+            }
+            crate::index::merge::MergePolicy::Tiered(p) => {
+                // Lucene's findForcedMerges bin-packing, one specification at a time
+                loop {
+                    let seg_stats = Self::segment_stats(&state, &self.dir);
+                    let merges = p.find_forced_merges(&seg_stats, max_segments);
+                    if merges.is_empty() {
+                        break;
+                    }
+                    for m in merges {
+                        let names: Vec<String> = m
+                            .iter()
+                            .filter_map(|&i| seg_stats.get(i).map(|s| s.name.clone()))
+                            .collect();
+                        Self::merge_names(&self.config, &mut state, &self.dir, &names)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

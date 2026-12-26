@@ -4,7 +4,8 @@
 //! queries (wildcard/fuzzy/regexp/prefix), span queries (near/or/first), sloppy phrases,
 //! LZ4-compressed stored fields, highlighting, soft deletes with a recovery reader,
 //! index-time sorting, commit
-//! snapshots with deletion policies, doc values, analyzers and the classic query parser.
+//! snapshots with deletion policies, doc values, analyzers and the classic query parser;
+//! merges follow Lucene's default `TieredMergePolicy` (the log policy stays selectable).
 //! Indexing is thread-safe
 //! (per-thread segment builders, Lucene's `DocumentsWriterPerThread` design) with
 //! near-real-time readers, and search can run across segments concurrently.
