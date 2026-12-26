@@ -1032,11 +1032,12 @@ impl SegmentReader {
         if let SegmentData::Lucene(data) = &self.data {
             let field = data.terms.field(number)?;
             let terms = data.terms.iter_terms(field).ok()?;
-            let mut all = terms.into_iter();
-            let current = all.next()?;
+            // `current` starts empty: it only serves the lending contract (the
+            // returned slice lives until the next call); seeding it from the
+            // iterator would swallow the first term of the field
             return Some(TermsIter::Materialized {
-                terms: all,
-                current,
+                terms: terms.into_iter(),
+                current: (Vec::new(), TermMeta::default()),
             });
         }
         Some(self.field_terms(number)?.cursor(&self.native().tim))

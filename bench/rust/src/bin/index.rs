@@ -192,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         w.add_document(&doc)?;
         docs = docs.saturating_add(1);
-        if flush_every.is_some_and(|n| docs % n == 0) {
+        if flush_every.is_some_and(|n| docs.is_multiple_of(n)) {
             w.commit()?;
         }
     }
