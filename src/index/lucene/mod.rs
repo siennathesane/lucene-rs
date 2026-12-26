@@ -75,6 +75,9 @@ pub(crate) struct LuceneSegmentRef<'a> {
     /// -1 when the segment has no deletions file.
     pub del_gen: i64,
     pub del_count: u32,
+    /// Documents soft-deleted in this segment (Lucene's `SegmentCommitInfo`
+    /// softDelCount; 0 = none).
+    pub soft_del_count: u32,
     pub max_doc: u32,
     /// Every file this segment references, including its `.si`.
     pub files: Vec<String>,
@@ -308,7 +311,7 @@ pub(crate) fn write_segments_n(
         out.write_be_int32(s.del_count); // CodecUtil.writeBEInt
         out.write_be_long(-1i64 as u64); // fieldInfosGen: none
         out.write_be_long(-1i64 as u64); // docValuesGen: none
-        out.write_be_int32(0); // softDelCount
+        out.write_be_int32(s.soft_del_count); // CodecUtil.writeBEInt: softDelCount
         out.write_byte(0); // sciId: absent
         write_set_of_strings(&mut out, &s.files);
         out.write_be_int32(0); // dvUpdatesFiles: empty (CodecUtil.writeBEInt)
@@ -648,6 +651,7 @@ mod tests {
             codec_name: "Lucene104",
             del_gen: -1,
             del_count: 0,
+            soft_del_count: 0,
             max_doc: 3,
             files: vec!["_0.si".into(), "_0.doc".into()],
         };
@@ -753,6 +757,7 @@ mod tests {
                 point_kind: None,
                 vector: None,
                 dv_multi: false,
+                soft_deletes: false,
             })
             .unwrap();
         let fnm = fnm_image(&id, &infos).unwrap();

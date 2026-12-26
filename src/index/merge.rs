@@ -533,7 +533,7 @@ mod probe53 {
         };
         let dir = std::path::PathBuf::from(&dir);
         for seg in ["_0", "_1", "_2"] {
-            let r = SegmentReader::open(&dir, seg, 0, 0).unwrap();
+            let r = SegmentReader::open(&dir, seg, 0, 0, -1, -1).unwrap();
             let binfo = r.info.fields.get("body").unwrap();
             let Some(mut iter) = r.terms_iter(binfo.number) else {
                 println!("{seg}: no terms");

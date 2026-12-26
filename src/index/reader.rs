@@ -108,9 +108,23 @@ impl DirectoryReader {
             }) {
                 Some(r) => r.clone(),
                 None => Arc::new(if include_soft {
-                    SegmentReader::open_include_soft(&dir, &s.name, s.del_gen, s.soft_del_gen)?
+                    SegmentReader::open_include_soft(
+                        &dir,
+                        &s.name,
+                        s.del_gen,
+                        s.soft_del_gen,
+                        s.field_infos_gen,
+                        s.doc_values_gen,
+                    )?
                 } else {
-                    SegmentReader::open(&dir, &s.name, s.del_gen, s.soft_del_gen)?
+                    SegmentReader::open(
+                        &dir,
+                        &s.name,
+                        s.del_gen,
+                        s.soft_del_gen,
+                        s.field_infos_gen,
+                        s.doc_values_gen,
+                    )?
                 }),
             };
             doc_bases.push(base);

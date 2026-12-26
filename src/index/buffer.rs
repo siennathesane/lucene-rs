@@ -398,6 +398,16 @@ impl DocumentsBuffer {
     /// from the buffered doc values. Stable: equal keys keep insertion order (Lucene's
     /// index sort tie-break by doc ID). Fields without a column in this buffer leave
     /// every key missing.
+    /// The fields whose PENDING documents carry more than one doc value — the
+    /// flush would promote them to Lucene's multi-valued kinds.
+    pub fn multi_doc_value_fields(&self) -> Vec<u32> {
+        self.columns
+            .iter()
+            .filter(|(_, rows)| rows.iter().any(|row| row.len() > 1))
+            .map(|(number, _)| *number)
+            .collect()
+    }
+
     fn sort_order(&self, fields: &[SortField], infos: &FieldInfos) -> Vec<u32> {
         let cols: Vec<Option<&Vec<Vec<SortValue>>>> = fields
             .iter()

@@ -104,35 +104,30 @@ pub struct SegmentReader {
 }
 
 pub(crate) fn live_docs_file(name: &str, del_gen: u64) -> String {
-    format!("{name}_{del_gen}.liv")
+    // Lucene resolves deletion files by base-36 generation
+    format!("{name}_{}.liv", crate::index::lucene::base36(del_gen))
 }
 
 pub(crate) fn soft_deletes_file(name: &str, soft_del_gen: u64) -> String {
     format!("{name}_soft{soft_del_gen}.sdel")
 }
 
-/// The newest soft-deletes generation of `name` present in `dir` (0 = none).
-/// Lucene's `segments_N` records no soft-delete generation (soft deletes ride
-/// doc values there), so the sidecar files are the source of truth on reopen.
-pub(crate) fn scan_soft_del_gen(dir: &Path, name: &str) -> u64 {
+/// The soft-delete generation a commit references (0 = none): the `_softN.sdel`
+/// sidecar in the commit's recorded file list is the generation that commit
+/// was built against — never the directory's newest sidecar, which may carry
+/// later or uncommitted marks.
+#[must_use]
+pub(crate) fn soft_del_gen_from_files(name: &str, files: &[String]) -> u64 {
     let prefix = format!("{name}_soft");
-    let mut newest = 0u64;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let Some(g) = entry
-            .file_name()
-            .to_string_lossy()
-            .strip_prefix(&prefix)
-            .and_then(|g| g.strip_suffix(".sdel"))
-            .and_then(|g| g.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        newest = newest.max(g);
-    }
-    newest
+    files
+        .iter()
+        .filter_map(|f| {
+            f.strip_prefix(&prefix)
+                .and_then(|g| g.strip_suffix(".sdel"))
+                .and_then(|g| g.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 impl SegmentReader {
@@ -145,8 +140,23 @@ impl SegmentReader {
         Ok(Some(crate::index::lucene::read_liv(&data, max_doc)?))
     }
 
-    pub(crate) fn open(dir: &Path, name: &str, del_gen: u64, soft_del_gen: u64) -> Result<Self> {
-        Self::open_impl(dir, name, del_gen, soft_del_gen, false)
+    pub(crate) fn open(
+        dir: &Path,
+        name: &str,
+        del_gen: u64,
+        soft_del_gen: u64,
+        field_infos_gen: i64,
+        doc_values_gen: i64,
+    ) -> Result<Self> {
+        Self::open_impl(
+            dir,
+            name,
+            del_gen,
+            soft_del_gen,
+            field_infos_gen,
+            doc_values_gen,
+            false,
+        )
     }
 
     /// Opens the segment with soft-deleted documents visible again (recovery mode).
@@ -155,19 +165,38 @@ impl SegmentReader {
         name: &str,
         del_gen: u64,
         soft_del_gen: u64,
+        field_infos_gen: i64,
+        doc_values_gen: i64,
     ) -> Result<Self> {
-        Self::open_impl(dir, name, del_gen, soft_del_gen, true)
+        Self::open_impl(
+            dir,
+            name,
+            del_gen,
+            soft_del_gen,
+            field_infos_gen,
+            doc_values_gen,
+            true,
+        )
     }
 
-    /// The native-format state; the caller has checked the segment is native.
     fn open_impl(
         dir: &Path,
         name: &str,
         del_gen: u64,
         soft_del_gen: u64,
+        field_infos_gen: i64,
+        doc_values_gen: i64,
         include_soft: bool,
     ) -> Result<Self> {
-        Self::open_impl_inner(dir, name, del_gen, soft_del_gen, include_soft)
+        Self::open_impl_inner(
+            dir,
+            name,
+            del_gen,
+            soft_del_gen,
+            field_infos_gen,
+            doc_values_gen,
+            include_soft,
+        )
     }
 
     #[allow(clippy::too_many_lines)] // one linear open path per format
@@ -176,23 +205,31 @@ impl SegmentReader {
         name: &str,
         del_gen: u64,
         soft_del_gen: u64,
+        field_infos_gen: i64,
+        doc_values_gen: i64,
         include_soft: bool,
     ) -> Result<Self> {
         let si_file = format!("{name}.si");
         let si_bytes = fs::read(dir.join(&si_file))?;
         if crate::index::lucene::is_lucene_si(&si_bytes) {
             // Apache Lucene's codecs: the compat reader tiers parse the files
-            let (info, data) = crate::index::lucene::LuceneSegmentData::open(dir, name)?;
+            let (mut info, data) = crate::index::lucene::LuceneSegmentData::open(dir, name)?;
+            // a field-infos update generation replaces the segment's base
+            // field infos wholesale (a Lucene94FieldInfos image, all fields —
+            // this is where Lucene designates its soft-deletes field)
+            if field_infos_gen >= 0 {
+                let update_file = format!("{name}_{field_infos_gen}.fnm");
+                let bytes = fs::read(dir.join(&update_file))?;
+                info.fields = crate::index::lucene::read_fnm(&bytes)?;
+            }
             let hard = Self::load_liv(dir, name, del_gen, info.max_doc)?;
-            // soft marks ride the shared .sdel sidecar (the recovery reader
-            // `open_include_soft` sees them; the normal reader has them
-            // subtracted from live docs). Lucene's segments_N carries no
-            // soft-delete generation: the sidecar files are the source of truth.
-            let soft_del_gen = if soft_del_gen == 0 {
-                scan_soft_del_gen(dir, name)
-            } else {
-                soft_del_gen
-            };
+            // soft marks ride the shared .sdel sidecar the commit references
+            // (the recovery reader `open_include_soft` sees them; the normal
+            // reader has them subtracted from live docs). Lucene also marks
+            // soft deletes through a designated doc-values field — its column
+            // rides a doc-values update generation, and its docs join the same
+            // mask, so a Java-written soft-deleted index hides exactly what
+            // Java hides.
             let soft = if soft_del_gen > 0 {
                 let file = soft_deletes_file(name, soft_del_gen);
                 Some(crate::index::live_docs::SoftDeletes::decode(
@@ -203,8 +240,62 @@ impl SegmentReader {
             } else {
                 None
             };
+            let dv_updates = if doc_values_gen >= 0 {
+                // update generations ride OUTSIDE the compound file as plain
+                // per-generation files (`_X_N_{suffix}.dvd`)
+                let plain = crate::index::lucene::reader::SegmentFiles::Plain {
+                    dir: dir.to_path_buf(),
+                    name: name.to_string(),
+                };
+                Some(crate::index::lucene::LuceneDvReader::open(
+                    &plain,
+                    data.id(),
+                    &format!("{doc_values_gen}_{}", crate::index::lucene::dv_suffix(0)),
+                    &info.fields,
+                    info.max_doc,
+                )?)
+            } else {
+                None
+            };
+            let mut soft = soft;
+            let soft_field = info.fields.iter().find(|f| f.soft_deletes);
+            let column = soft_field.and_then(|field| {
+                data.dv_column(field.number).or_else(|| {
+                    dv_updates
+                        .as_ref()
+                        .and_then(|u| u.columns.get(&field.number))
+                        .map(Vec::as_slice)
+                })
+            });
+            if let Some(column) = column {
+                for (doc, values) in column.iter().enumerate() {
+                    if values
+                        .iter()
+                        .any(|v| matches!(v, crate::index::doc_values::SortValue::I64(1)))
+                    {
+                        let doc = u32::try_from(doc).unwrap_or(u32::MAX);
+                        if doc < info.max_doc {
+                            let marked = soft.get_or_insert_with(|| {
+                                crate::index::live_docs::SoftDeletes::all_clear(info.max_doc)
+                            });
+                            marked.mark(doc);
+                        }
+                    }
+                }
+            }
             let live_docs = match (&hard, &soft) {
-                (hard, Some(soft)) if !include_soft => {
+                // committed .liv generations already exclude the soft marks
+                // (the writer materializes them); recovery adds them back
+                (hard, Some(soft)) if include_soft => {
+                    let mut eff = hard
+                        .clone()
+                        .unwrap_or_else(|| LiveDocs::all_live(info.max_doc));
+                    for d in soft.iter_marked() {
+                        eff.restore(d);
+                    }
+                    Some(eff)
+                }
+                (hard, Some(soft)) => {
                     let mut eff = hard
                         .clone()
                         .unwrap_or_else(|| LiveDocs::all_live(info.max_doc));
@@ -213,7 +304,7 @@ impl SegmentReader {
                     }
                     Some(eff)
                 }
-                (hard, _) => hard.clone(),
+                (hard, None) => hard.clone(),
             };
             return Ok(Self {
                 info,

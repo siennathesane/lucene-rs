@@ -5,7 +5,6 @@ use crate::error::{Result, corrupt};
 use crate::index::codec_util::{check_header, write_footer, write_header};
 use crate::num::usize_from;
 
-const CODEC: &str = "LuceneRsLiveDocs";
 const SOFT_CODEC: &str = "LuceneRsSoftDeletes";
 const VERSION: u32 = 1;
 
@@ -139,6 +138,16 @@ impl LiveDocs {
             .get(usize_from(doc >> 6))
             .is_some_and(|w| w >> (doc & 63) & 1 != 0)
     }
+    /// Marks `doc` live again (recovery of a materialized soft delete); returns
+    /// false for out-of-range docs.
+    pub fn restore(&mut self, doc: u32) -> bool {
+        let Some(w) = self.words.get_mut(usize_from(doc >> 6)) else {
+            return false;
+        };
+        let was = *w >> (doc & 63) & 1 == 0;
+        *w |= 1u64 << (doc & 63);
+        was
+    }
     /// Marks `doc` deleted; returns true if it was live (false also for out-of-range docs).
     pub fn delete(&mut self, doc: u32) -> bool {
         let Some(w) = self.words.get_mut(usize_from(doc >> 6)) else {
@@ -155,22 +164,5 @@ impl LiveDocs {
     #[must_use]
     pub const fn max_doc(&self) -> u32 {
         self.max_doc
-    }
-
-    pub(crate) fn decode(data: &[u8], expected_max_doc: u32, file: &str) -> Result<Self> {
-        let start = check_header(data, CODEC, VERSION, file)?;
-        let mut i = In::new(data, start);
-        let max_doc = i.read_vint();
-        if max_doc != expected_max_doc {
-            return Err(corrupt(format!(
-                "{file}: maxDoc {max_doc} != {expected_max_doc}"
-            )));
-        }
-        let n = usize_from(max_doc).div_ceil(64);
-        if data.len().saturating_sub(i.pos) < n.saturating_mul(8) {
-            return Err(corrupt(format!("{file}: truncated")));
-        }
-        let words = (0..n).map(|_| i.read_long()).collect();
-        Ok(Self { words, max_doc })
     }
 }
