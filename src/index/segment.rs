@@ -471,7 +471,7 @@ impl SegmentReader {
             return 0;
         }
         let mut total = 0u64;
-        for (term, meta) in data.iter_terms(info.number).unwrap_or_default() {
+        for (term, meta) in data.iter_terms(info.number) {
             if aut.run(&term) {
                 total = total.saturating_add(u64::from(meta.doc_freq));
             }
@@ -489,8 +489,8 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return Vec::new();
         };
-        data.iter_terms(info.number)
-            .unwrap_or_default()
+        data
+            .iter_terms(info.number)
             .into_iter()
             .filter(|(term, _)| aut.run(term))
             .collect()
@@ -501,14 +501,14 @@ impl SegmentReader {
     pub fn term_meta(&self, field: &str, term: &[u8]) -> Option<(FieldInfo, TermMeta)> {
         let f = self.info.fields.get(field)?;
         let data = self.data.as_lucene();
-        let meta = data.term_meta(f.number, term).ok()??;
+        let meta = data.term_meta(f.number, term)?;
         Some((f.clone(), meta))
     }
 
     pub(crate) fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
         let data = self.data.as_lucene();
         let field = data.terms.field(number)?;
-        let terms = data.terms.iter_terms(field).ok()?;
+        let terms = data.terms.iter_terms(field);
         // `current` starts empty: it only serves the lending contract (the
         // returned slice lives until the next call); seeding it from the
         // iterator would swallow the first term of the field
