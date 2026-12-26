@@ -60,6 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .position(|a| a == "--delete-term")
         .and_then(|p| args.get(p + 1));
+    // commit every N documents: a multi-segment index for the container gates
+    let flush_every = args
+        .iter()
+        .position(|a| a == "--flush-every")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|v| v.parse::<u64>().ok());
+    let force_merge = args.iter().any(|a| a == "--force-merge");
     let vectors_dim: Option<usize> = args
         .iter()
         .position(|a| a == "--vectors")
@@ -185,12 +192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         w.add_document(&doc)?;
         docs = docs.saturating_add(1);
-        if flush_every.is_some_and(|n| docs.is_multiple_of(n)) {
+        if flush_every.is_some_and(|n| docs % n == 0) {
             w.commit()?;
         }
     }
     let added = t.elapsed().as_secs_f64();
-    if !lucene_mode {
+    if !lucene_mode || force_merge {
         w.force_merge(1)?;
     }
     if let Some(term) = delete_term {
