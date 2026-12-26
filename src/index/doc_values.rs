@@ -14,12 +14,12 @@
 //! byte-aligned, so readers slice the mapped file directly and never copy the column into
 //! RAM; only numeric ranges keep a small sorted in-memory index.
 //!
-//! v1/v2 segments (single-valued tag-per-doc columns) are still read through
-//! [`decode_legacy`]; they are decoded into RAM at open as before.
+//! v1/v2 segments (single-valued tag-per-doc columns) are still read through the
+//! legacy decoder into RAM at open.
 //!
 //! The bit-level kernels follow Lucene's `PackedInts` and sit on hot sort paths, so the
 //! numeric lints are relaxed here (as in `buffer.rs`). Writers index trusted in-memory data
-//! directly; reader-side parsing bounds-checks through `get` and reports [`corrupt`].
+//! directly; reader-side parsing bounds-checks through `get` and reports errors.
 #![allow(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
