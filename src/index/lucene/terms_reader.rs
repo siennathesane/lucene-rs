@@ -249,15 +249,20 @@ fn materialize_dictionary(
 ) -> Result<Vec<(Vec<u8>, TermMeta)>> {
     let mut floors: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut root_block = None;
-    walk_trie(tip, index_start + root_fp, &[], &mut |prefix, fp, _has_terms, floor| {
-        if root_block.is_none() {
-            root_block = Some(fp);
-        }
-        if !floor.is_empty() {
-            floors.push((prefix, floor.to_vec()));
-        }
-        Ok(())
-    })?;
+    walk_trie(
+        tip,
+        index_start + root_fp,
+        &[],
+        &mut |prefix, fp, _has_terms, floor| {
+            if root_block.is_none() {
+                root_block = Some(fp);
+            }
+            if !floor.is_empty() {
+                floors.push((prefix, floor.to_vec()));
+            }
+            Ok(())
+        },
+    )?;
     let mut terms = Vec::new();
     if let Some(root) = root_block {
         walk_group(tim, field, root, &[], &floors, &mut terms)?;
