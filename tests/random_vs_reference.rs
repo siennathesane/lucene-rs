@@ -562,7 +562,6 @@ fn random_queries_match_brute_force_reference() {
         .collect();
     let dir = tempfile::Builder::new()
         .prefix("rndprobe")
-        
         .tempdir()
         .unwrap();
     build_index(dir.path(), &docs, &mut rng);

@@ -157,17 +157,6 @@ impl LiveDocs {
         self.max_doc
     }
 
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Out::new();
-        write_header(&mut out, CODEC, VERSION);
-        out.write_vint(self.max_doc);
-        for &w in &self.words {
-            out.write_long(w);
-        }
-        write_footer(&mut out);
-        out.buf
-    }
-
     pub(crate) fn decode(data: &[u8], expected_max_doc: u32, file: &str) -> Result<Self> {
         let start = check_header(data, CODEC, VERSION, file)?;
         let mut i = In::new(data, start);
