@@ -74,7 +74,7 @@ const REVERSE_INDEX_SHIFT: u32 = 10;
 const DM_META_BYTES: usize = 21;
 
 /// LSB-first `DirectWriter` bit reads.
-fn read_direct_bits(data: &[u8], start: usize, index: usize, bits: u32) -> Result<u64> {
+pub fn read_direct_bits(data: &[u8], start: usize, index: usize, bits: u32) -> Result<u64> {
     let mut value = 0u64;
     let mut bitpos = start * 8 + index * bits as usize;
     let mut left = bits;
