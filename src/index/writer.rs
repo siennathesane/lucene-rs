@@ -58,9 +58,6 @@ pub struct IndexWriterConfig {
     pub index_commit: Option<crate::index::commit::IndexCommit>,
     /// User data carried into the next commit (Lucene's live commit data).
     pub commit_user_data: std::collections::BTreeMap<String, String>,
-    /// Which on-disk format this writer produces (native by default; the Apache
-    /// Lucene 10.6.1 formats land on the compat branch).
-    pub write_format: crate::index::lucene::WriteFormat,
 }
 
 /// What a merge does with soft-deleted documents (Lucene's retention policy).
@@ -90,7 +87,6 @@ impl Default for IndexWriterConfig {
             ),
             index_commit: None,
             commit_user_data: std::collections::BTreeMap::new(),
-            write_format: crate::index::lucene::WriteFormat::Native,
         }
     }
 }
@@ -173,13 +169,6 @@ impl IndexWriterConfig {
     #[must_use]
     pub fn commit_user_data(mut self, data: std::collections::BTreeMap<String, String>) -> Self {
         self.commit_user_data = data;
-        self
-    }
-    /// Selects the on-disk format this writer produces (Lucene's
-    /// `IndexWriterConfig` codec choice). The native formats remain the default.
-    #[must_use]
-    pub const fn write_format(mut self, format: crate::index::lucene::WriteFormat) -> Self {
-        self.write_format = format;
         self
     }
 }
@@ -418,7 +407,7 @@ impl IndexWriter {
             // newest segments list: never reuse one
             state.infos.next_del_gen = state.infos.next_del_gen.max(max_del_gen);
             w.config.index_deletion_policy.on_init(&state.commits);
-            Self::delete_unreferenced_files(&state, &w.dir, w.config.write_format)?;
+            Self::delete_unreferenced_files(&state, &w.dir)?;
         }
         Ok(w)
     }
@@ -475,7 +464,7 @@ impl IndexWriter {
             .state
             .lock()
             .map_err(|_| Error::Corrupt("writer state poisoned".into()))?;
-        Self::delete_unreferenced_files(&state, &self.dir, self.config.write_format)
+        Self::delete_unreferenced_files(&state, &self.dir)
     }
 
     /// Closes the writer WITHOUT committing, discarding everything since the last commit
@@ -514,7 +503,7 @@ impl IndexWriter {
                 tb.pending_deletes.clear();
             }
         }
-        Self::delete_unreferenced_files(&state, &self.dir, self.config.write_format)?;
+        Self::delete_unreferenced_files(&state, &self.dir)?;
         drop(state);
         drop(reg);
         Ok(())
@@ -576,7 +565,6 @@ impl IndexWriter {
         dir: &Path,
         tb: &Arc<Mutex<ThreadBuffer>>,
         index_sort: Option<&[crate::search::SortField]>,
-        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<()> {
         let Ok(mut b) = tb.lock() else {
             return Err(Error::Corrupt("thread buffer poisoned".into()));
@@ -591,7 +579,7 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
-        let info = buffer.flush(dir, name.clone(), &infos, index_sort, write_format)?;
+        let info = buffer.flush(dir, name.clone(), &infos, index_sort)?;
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;
             state.committed_dv_multi.insert(f.number, f.dv_multi);
@@ -669,7 +657,6 @@ impl IndexWriter {
                 &self.dir,
                 &buf,
                 self.config.index_sort.as_deref(),
-                self.config.write_format,
             )?;
             Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         }
@@ -828,7 +815,6 @@ impl IndexWriter {
             &self.dir,
             soft_deletes,
             index_sort,
-            self.config.write_format,
         )
     }
 
@@ -841,7 +827,6 @@ impl IndexWriter {
         dir: &Path,
         soft_deletes: bool,
         index_sort: Option<&[crate::search::SortField]>,
-        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<()> {
         if std::env::var_os("FLUSH_DBG").is_some() {
             eprintln!("flush_state_with enter");
@@ -851,7 +836,7 @@ impl IndexWriter {
         if let Some(reg) = buffers {
             let all: Vec<Arc<Mutex<ThreadBuffer>>> = reg.values().cloned().collect();
             for tb in &all {
-                Self::flush_one_buffer(state, dir, tb, index_sort, write_format)?;
+                Self::flush_one_buffer(state, dir, tb, index_sort)?;
             }
         }
         let deletes = std::mem::take(&mut state.pending_deletes);
@@ -916,7 +901,7 @@ impl IndexWriter {
                 }
             }
         }
-        Self::write_live_docs(state, dir, write_format)?;
+        Self::write_live_docs(state, dir)?;
         Self::write_soft_docs(state, dir)
     }
 
@@ -989,11 +974,7 @@ impl IndexWriter {
         Ok(())
     }
 
-    fn write_live_docs(
-        state: &mut WriterState,
-        dir: &Path,
-        format: crate::index::lucene::WriteFormat,
-    ) -> Result<()> {
+    fn write_live_docs(state: &mut WriterState, dir: &Path) -> Result<()> {
         let dirty: Vec<String> = state.dirty_live.drain().collect();
         for name in dirty {
             let Some(live) = state.live.get(&name).cloned() else {
@@ -1008,15 +989,11 @@ impl IndexWriter {
             }
             let del_gen = state.infos.new_del_gen();
             let file = live_docs_file(&name, del_gen);
-            let bytes = if format == crate::index::lucene::WriteFormat::Lucene104 {
-                crate::index::lucene::liv_image(
-                    &crate::index::lucene::segment_id(&name),
-                    del_gen,
-                    live.words(),
-                )
-            } else {
-                live.encode()
-            };
+            let bytes = crate::index::lucene::liv_image(
+                &crate::index::lucene::segment_id(&name),
+                del_gen,
+                live.words(),
+            );
             write_unsynced(&dir.join(&file), &bytes)?;
             // the deletion generation belongs to the segment's recorded file set
             // (the Lucene cleanup keeps exactly those files)
@@ -1110,7 +1087,6 @@ impl IndexWriter {
             &state.field_infos,
             retain,
             config.index_sort.as_deref(),
-            config.write_format,
         )?;
         let soft = merged.as_ref().and_then(|(_, soft)| soft.clone());
         if let Some((info, _)) = merged.as_ref()
@@ -1320,7 +1296,6 @@ impl IndexWriter {
             &self.dir,
             self.config.soft_deletes,
             self.config.index_sort.as_deref(),
-            self.config.write_format,
         )?;
         let n = state.infos.segments.len();
         if max_segments == 1 {
@@ -1389,7 +1364,6 @@ impl IndexWriter {
             &self.dir,
             self.config.soft_deletes,
             self.config.index_sort.as_deref(),
-            self.config.write_format,
         )?;
         Self::maybe_merge(&self.config, &mut state, &self.dir)?;
         Self::sync_pending(&mut state, &self.dir)?;
@@ -1398,9 +1372,9 @@ impl IndexWriter {
         }
         state.infos.user_data = std::mem::take(&mut state.commit_user_data);
         state.infos.generation = state.infos.generation.saturating_add(1);
-        if self.config.write_format == crate::index::lucene::WriteFormat::Lucene104 {
+        {
             // Lucene-layout segments_N: segment ids derive deterministically from
-            // the segment name (the same derivation flush_lucene used for .si/.fdx)
+            // the segment name (the same derivation flush used for .si/.fdx)
             let refs: Vec<crate::index::lucene::LuceneSegmentRef> = state
                 .infos
                 .segments
@@ -1442,8 +1416,6 @@ impl IndexWriter {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect::<Vec<_>>(),
             )?;
-        } else {
-            state.infos.write(&self.dir)?;
         }
         let commit = crate::index::commit::IndexCommit::from_infos_with(
             &self.dir,
@@ -1454,7 +1426,7 @@ impl IndexWriter {
         state.commits.push(commit);
         self.config.index_deletion_policy.on_commit(&state.commits);
         state.changed = false;
-        Self::delete_unreferenced_files(&state, &self.dir, self.config.write_format)
+        Self::delete_unreferenced_files(&state, &self.dir)
     }
 
     /// fsyncs every segment/`.liv` file written since the last commit, so the published
@@ -1494,14 +1466,9 @@ impl IndexWriter {
     }
 
     /// Deletes index files that neither the newest commit nor pending state reference.
-    fn delete_unreferenced_files(
-        state: &WriterState,
-        dir: &Path,
-        write_format: crate::index::lucene::WriteFormat,
-    ) -> Result<()> {
+    fn delete_unreferenced_files(state: &WriterState, dir: &Path) -> Result<()> {
         let mut keep: HashSet<String> = HashSet::new();
         keep.insert(WRITE_LOCK.to_string());
-        let lucene = write_format == crate::index::lucene::WriteFormat::Lucene104;
         // Non-deleted commit points keep their files; a deleted commit's files go at
         // this cleanup (Lucene's IndexFileDeleter drops deleted commit points).
         for commit in &state.commits {
@@ -1519,12 +1486,10 @@ impl IndexWriter {
         // its name rather than risking the loss of a tier
         let mut unknown = Vec::new();
         for s in &state.infos.segments {
-            if let Some(files) = lucene.then(|| state.segment_files.get(&s.name)).flatten() {
+            if let Some(files) = state.segment_files.get(&s.name) {
                 keep.extend(files.iter().cloned());
-            } else if lucene {
-                unknown.push(s.name.clone());
             } else {
-                keep.extend(segment_files(s));
+                unknown.push(s.name.clone());
             }
         }
         for e in fs::read_dir(dir)? {

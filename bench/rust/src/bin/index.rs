@@ -92,11 +92,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .ram_buffer_size_mb(4096)
         .open_mode(OpenMode::Create);
-    let config = if lucene_mode {
-        config.write_format(lucene_rs::index::lucene::WriteFormat::Lucene104)
-    } else {
-        config
-    };
     let config = if sort_key {
         config
             .index_sort(vec![lucene_rs::SortField::new(
