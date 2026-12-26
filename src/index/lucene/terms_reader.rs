@@ -187,8 +187,11 @@ impl LuceneTermsReader {
                     register_group(tim_view, &prefix, fp, has_terms, floor, &mut blocks)
                 },
             )?;
-            // a floor sibling can also appear as a trie child of the same lead
-            // byte; keep the first registration of each block (its floor prefix)
+            // a floor sibling is reachable both through the parent's floor data
+            // and as a trie child of the same lead byte; the stable fp sort keeps
+            // the first registration (the floor one, whose prefix is the block's
+            // real prefix), the child arc's copy is dropped
+            blocks.sort_by_key(|b| b.fp);
             blocks.dedup_by(|a, b| a.fp == b.fp);
             blocks.sort_by(|a, b| a.first_term.cmp(&b.first_term));
             map.insert(
@@ -247,11 +250,6 @@ impl LuceneTermsReader {
             }
         }
         Ok(None)
-    }
-
-    /// Walk with the error surfaced per block (probe helper).
-    fn walk_terms_report(&self, field: &LuceneFieldTerms, block: usize) -> Result<usize> {
-        Ok(self.walk_terms(field, block)?.len())
     }
 
     /// Every (term, meta) of the field in dictionary order.
@@ -332,10 +330,7 @@ impl LuceneTermsReader {
         let mut suffix_at = 0usize;
         let mut prev: Option<TermMeta> = None;
         let mut run_remaining = 0u32;
-        for (entry_no, _) in (0..num_entries).enumerate() {
-            if std::env::var_os("TMD_DBG").is_some() {
-                eprintln!("walk fp {fp} entry {entry_no}");
-            }
+        for _ in 0..num_entries {
             let raw = uniform.unwrap_or_else(|| u64::from(lengths.read_vint()));
             if is_leaf {
                 let suffix = raw as usize;
@@ -741,11 +736,6 @@ fn decode_term_state(
     let coded = input.read_vlong();
     let prev_singleton = prev.map_or(-1, |p| p.singleton_doc_id);
     let prev_fp = prev.map_or(0, |p| p.doc_start_fp);
-    if std::env::var_os("TMD_DBG").is_some() {
-        eprintln!(
-            "decode_term_state: coded {coded} prev_singleton {prev_singleton} prev_fp {prev_fp} df {df}"
-        );
-    }
     let (doc_start_fp, singleton) = if coded & 1 != 0 {
         let delta = zigzag_decode(coded >> 1);
         if prev_singleton < 0 {
@@ -786,68 +776,4 @@ fn decode_term_state(
         pos_start_fp,
         last_pos_block_offset,
     })
-}
-
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-
-    /// Manual probe: `PROBE=/tmp/lucgate/mb cargo test -p lucene-rs --lib probe_terms`
-    #[test]
-    fn probe_terms() {
-        let Some(dir) = std::env::var_os("PROBE") else {
-            return;
-        };
-        let dir = std::path::PathBuf::from(dir);
-        let fnm_bytes = std::fs::read(dir.join("_0.fnm")).unwrap();
-        let fields = crate::index::lucene::read_fnm(&fnm_bytes).unwrap();
-        let id = {
-            let si = std::fs::read(dir.join("_0.si")).unwrap();
-            let (_, _, id, _, _) = parse_index_header(&si, ".si").unwrap();
-            id
-        };
-        let reader = LuceneTermsReader::open(&dir, "_0", &id, "Lucene104_0", &fields).unwrap();
-        for (number, f) in &reader.fields {
-            println!(
-                "field {number}: terms {} blocks {}",
-                f.num_terms,
-                f.blocks.len()
-            );
-            for b in &f.blocks {
-                println!(
-                    "  block prefix {:?} fp {} first {:?}",
-                    b.prefix,
-                    b.fp,
-                    String::from_utf8_lossy(&b.first_term)
-                );
-            }
-            for (i, _) in f.blocks.iter().enumerate() {
-                if let Err(e) = reader.walk_terms_report(f, i) {
-                    println!("  block {i} ERR {e:?}");
-                }
-            }
-            for (term, meta) in reader.iter_terms(f).unwrap() {
-                println!(
-                    "  term {:?} df {} ttf {} fp {}",
-                    String::from_utf8_lossy(&term),
-                    meta.doc_freq,
-                    meta.total_term_freq,
-                    meta.doc_start_fp
-                );
-            }
-            for probe in [
-                "body",
-                "number",
-                "0",
-                "49",
-                "alpha",
-                "w000",
-                "w160",
-                "ubiquitous",
-            ] {
-                let m = reader.lookup(f, probe.as_bytes()).unwrap();
-                println!("  lookup '{probe}': {:?}", m.map(|m| m.doc_freq));
-            }
-        }
-    }
 }

@@ -47,9 +47,8 @@ impl DirectoryReader {
 
     /// Opens the index with soft-deleted documents visible again (Lucene's
     /// `SoftDeletesDirectoryReaderWrapper`): deleted-until-then documents match
-    /// [`Query::SoftDeleted`](lucene_rs::search::query::Query) and their stored fields
-    /// stay readable. Write-side deletes require
-    /// [`IndexWriterConfig::soft_deletes`](lucene_rs::index::IndexWriterConfig).
+    /// `Query::SoftDeleted` and their stored fields stay readable. Write-side
+    /// deletes require `IndexWriterConfig::soft_deletes`.
     ///
     /// # Errors
     /// As for [`DirectoryReader::open`].
@@ -74,7 +73,7 @@ impl DirectoryReader {
     }
 
     /// Opens the commit with generation `generation` in `dir` (the same as
-    /// [`DirectoryReader::open_commit`] without holding an [`IndexCommit`]).
+    /// `DirectoryReader::open_commit` without holding an `IndexCommit`.
     ///
     /// # Errors
     /// As for [`DirectoryReader::open`].

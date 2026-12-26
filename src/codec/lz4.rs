@@ -136,7 +136,7 @@ fn push_len(out: &mut Vec<u8>, mut len: usize) {
 /// Decompresses one LZ4 block.
 ///
 /// # Errors
-/// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
+/// Errors on truncated, malformed or out-of-range sequences.
 pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec<u8>> {
     decompress_with_dict(input, expected_len, &[])
 }
@@ -147,7 +147,7 @@ pub fn decompress(input: &[u8], expected_len: usize) -> crate::error::Result<Vec
 /// dictionary. Returns only the newly produced bytes.
 ///
 /// # Errors
-/// [`Error::Corrupt`] on truncated, malformed or out-of-range sequences.
+/// Errors on truncated, malformed or out-of-range sequences.
 pub fn decompress_with_dict(
     input: &[u8],
     expected_len: usize,
@@ -161,12 +161,12 @@ pub fn decompress_with_dict(
     out.extend_from_slice(seed);
     let mut pos = 0usize;
     loop {
+        // production complete: stop before any bytes that belong to later
+        // structures (an unbounded slice here may trail a footer)
+        if out.len() - seed_len == expected_len {
+            return Ok(out.split_off(seed_len));
+        }
         if pos >= input.len() {
-            // the stream ended right after a match: valid LZ4 when the production
-            // matches the expected length
-            if out.len() - seed_len == expected_len {
-                return Ok(out.split_off(seed_len));
-            }
             return Err(corrupt("lz4: truncated block"));
         }
         let token = input[pos];
@@ -193,8 +193,14 @@ pub fn decompress_with_dict(
             out.extend_from_slice(&input[pos..end]);
             pos = end;
         }
+        // production complete: a block's final sequence carries literals only,
+        // and the slice here may trail later structures (Lucene decodes by
+        // production size, not by slice end)
+        if out.len() - seed_len == expected_len {
+            return Ok(out.split_off(seed_len));
+        }
         if pos == input.len() {
-            // the last sequence: no match part
+            // the last sequence carried no match; production is complete
             return Ok(out.split_off(seed_len));
         }
         // match
