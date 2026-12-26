@@ -236,6 +236,21 @@ impl Reference {
                     sim.score(freq as f32, int_to_byte4(toks.len() as u32)),
                 ))
             }
+            Query::Span { field, query } => {
+                let toks = field_tokens(d, field);
+                let matches = span_matches(query, toks);
+                if matches.is_empty() {
+                    return None;
+                }
+                let (doc_count, ttf) = self.stats(field);
+                let idf = lucene_rs::sim::idf_sum(query.leaf_terms().iter().map(|t| {
+                    lucene_rs::sim::idf(self.df(field, std::str::from_utf8(t).unwrap()), doc_count)
+                }));
+                let sim = Bm25::new(boost, idf, lucene_rs::sim::avg_field_length(ttf, doc_count));
+                // the span frequency: Σ 1/(1 + width) in match order
+                let freq: f32 = matches.iter().map(|m| 1f32 / (1f32 + m.width as f32)).sum();
+                Some(f64::from(sim.score(freq, int_to_byte4(toks.len() as u32))))
+            }
             Query::Boolean(b) => self.boolean_score(b, d, boost),
         }
     }
@@ -300,7 +315,8 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
             Query::term("body", rng.word())
         }
     };
-    match rng.below(if depth > 1 { 8 } else { 11 }) {
+    match rng.below(if depth > 1 { 9 } else { 12 }) {
+        8 => random_span(rng, depth).build("body"),
         0 | 1 => term(rng),
         2 => {
             let n = 2 + rng.below(3);
@@ -362,6 +378,151 @@ fn random_query(rng: &mut Rng, depth: u32) -> Query {
                 _ => b.build(),
             }
         }
+    }
+}
+
+/// Random span trees over the body field (terms, or, near with slop/ordering, first).
+fn random_span(rng: &mut Rng, depth: u32) -> lucene_rs::search::SpanQuery {
+    use lucene_rs::search::SpanQuery;
+    match rng.below(if depth > 1 { 4 } else { 5 }) {
+        0 => SpanQuery::term(rng.word()),
+        1 => {
+            let n = 2 + rng.below(3);
+            let mut clauses = Vec::with_capacity(n);
+            for _ in 0..n {
+                clauses.push(SpanQuery::term(rng.word()));
+            }
+            SpanQuery::or(clauses)
+        }
+        2 => {
+            let n = 2 + rng.below(2);
+            let slop = rng.below(4) as u32;
+            let in_order = rng.below(2) == 0;
+            let mut clauses = Vec::with_capacity(n);
+            for _ in 0..n {
+                clauses.push(SpanQuery::term(rng.word()));
+            }
+            SpanQuery::near(clauses, slop, in_order)
+        }
+        _ => {
+            let end = 2 + rng.below(6) as u32;
+            SpanQuery::first(SpanQuery::term(rng.word()), end)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpanMatch {
+    start: i64,
+    end: i64,
+    width: i64,
+}
+
+/// Brute-force span matching over raw tokens, mirroring the engine's span enumeration
+/// (Lucene's NearSpansOrdered/NearSpansUnordered/SpanOrQuery emit orders).
+fn span_matches(q: &lucene_rs::search::SpanQuery, toks: &[String]) -> Vec<SpanMatch> {
+    use lucene_rs::search::SpanQuery;
+    match q {
+        SpanQuery::Term(t) => {
+            let text = std::str::from_utf8(t).unwrap();
+            (0..toks.len())
+                .filter(|&p| toks[p] == text)
+                .map(|p| SpanMatch {
+                    start: p as i64,
+                    end: p as i64 + 1,
+                    width: 0,
+                })
+                .collect()
+        }
+        SpanQuery::Or(clauses) => {
+            let mut all: Vec<SpanMatch> =
+                clauses.iter().flat_map(|c| span_matches(c, toks)).collect();
+            all.sort_by_key(|m| (m.start, m.end));
+            all
+        }
+        SpanQuery::Near {
+            clauses,
+            slop,
+            in_order,
+        } => {
+            let sub: Vec<Vec<SpanMatch>> = clauses.iter().map(|c| span_matches(c, toks)).collect();
+            if sub.iter().any(Vec::is_empty) {
+                return Vec::new();
+            }
+            if *in_order {
+                ordered_near_matches(&sub, *slop)
+            } else {
+                unordered_near_matches(&sub, *slop)
+            }
+        }
+        SpanQuery::First { matches, end } => span_matches(matches, toks)
+            .into_iter()
+            .filter(|m| m.end <= i64::from(*end))
+            .collect(),
+    }
+}
+
+/// Lucene's `NearSpansOrdered`: the lead iterates its matches; every other clause
+/// advances monotonically to at least the previous end; `width` sums the gaps.
+fn ordered_near_matches(sub: &[Vec<SpanMatch>], slop: u32) -> Vec<SpanMatch> {
+    let mut cur = vec![0usize; sub.len()];
+    let mut out = Vec::new();
+    for i in 0..sub[0].len() {
+        cur[0] = i;
+        let lead = sub[0][i];
+        let mut prev_end = lead.end;
+        let mut width = 0i64;
+        for j in 1..sub.len() {
+            let list = &sub[j];
+            let mut k = cur[j];
+            while k < list.len() && list[k].start < prev_end {
+                k += 1;
+            }
+            if k == list.len() {
+                return out; // oneExhaustedInCurrentDoc: no further matches in this doc
+            }
+            cur[j] = k;
+            width += list[k].start - prev_end;
+            prev_end = list[k].end;
+        }
+        if width <= i64::from(slop) {
+            out.push(SpanMatch {
+                start: lead.start,
+                end: prev_end,
+                width,
+            });
+        }
+    }
+    out
+}
+
+/// Lucene's `NearSpansUnordered`: a window over every clause's current match, sliding at
+/// the least (start, end); a match whenever `maxEnd - minStart - ΣspanLength <= slop`.
+fn unordered_near_matches(sub: &[Vec<SpanMatch>], slop: u32) -> Vec<SpanMatch> {
+    let mut cur = vec![0usize; sub.len()];
+    let mut window: Vec<SpanMatch> = sub.iter().map(|l| l[0]).collect();
+    let mut out = Vec::new();
+    loop {
+        let total: i64 = window.iter().map(|m| m.end - m.start).sum();
+        let max_end = window.iter().map(|m| m.end).max().unwrap();
+        let min_idx = window
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| (m.start, m.end))
+            .map(|(i, _)| i)
+            .unwrap();
+        if max_end - window[min_idx].start - total <= i64::from(slop) {
+            out.push(SpanMatch {
+                start: window[min_idx].start,
+                end: max_end,
+                width: max_end - window[min_idx].start,
+            });
+        }
+        cur[min_idx] += 1;
+        if cur[min_idx] >= sub[min_idx].len() {
+            return out; // the least-started clause exhausted: window done
+        }
+        window[min_idx] = sub[min_idx][cur[min_idx]];
     }
 }
 

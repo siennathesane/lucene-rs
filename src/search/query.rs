@@ -68,6 +68,12 @@ pub enum Query {
     Boolean(BooleanQuery),
     /// Documents containing the terms at the given relative positions (exact phrase).
     Phrase(PhraseQuery),
+    /// Span queries over the positions tier (see [`crate::search::span::SpanQuery`]):
+    /// near with slop and ordering constraints, or, first.
+    Span {
+        field: String,
+        query: crate::search::span::SpanQuery,
+    },
     /// Multiplies the inner query's scores.
     Boost(Box<Self>, f32),
     /// Matches like the inner query; every match scores 1 (times any boost).
@@ -191,6 +197,16 @@ impl Query {
             }
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
+            (
+                Self::Span {
+                    field: fa,
+                    query: qa,
+                },
+                Self::Span {
+                    field: fb,
+                    query: qb,
+                },
+            ) => fa == fb && qa == qb,
             (Self::Boost(a, ab), Self::Boost(b, bb)) => a == b && ab.to_bits() == bb.to_bits(),
             (Self::ConstantScore(a), Self::ConstantScore(b)) => a == b,
             (Self::MatchAll, Self::MatchAll)
@@ -268,6 +284,15 @@ impl Query {
             field: field.into(),
         }
     }
+
+    /// A span query (near with slop/ordering, or, first) over the positions tier.
+    #[must_use]
+    pub fn span(field: impl Into<String>, query: crate::search::span::SpanQuery) -> Self {
+        Self::Span {
+            field: field.into(),
+            query,
+        }
+    }
     #[must_use]
     pub fn boost(self, boost: f32) -> Self {
         Self::Boost(Box::new(self), boost)
@@ -321,6 +346,12 @@ fn rewrite_once(q: &Query) -> Query {
             [(t, _)] => Query::Term(Term::from_bytes(p.field.clone(), t.clone())),
             _ => Query::Phrase(p.clone()),
         },
+        Query::Span { field, query } => {
+            crate::search::span::rewrite_span(query).map_or(Query::MatchNone, |r| Query::Span {
+                field: field.clone(),
+                query: r,
+            })
+        }
         Query::Boolean(b) => rewrite_boolean(b),
         q => q.clone(),
     }

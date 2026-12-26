@@ -8,6 +8,7 @@ pub mod highlight;
 pub mod query;
 mod scorer;
 mod searcher;
+pub mod span;
 mod term_scorer;
 mod util;
 
@@ -16,3 +17,4 @@ pub use query::{BooleanQuery, Occur, PhraseQuery, Query};
 pub use searcher::{
     IndexSearcher, ScoreDoc, TOTAL_HITS_THRESHOLD, TopDocs, TotalHits, TotalHitsRelation,
 };
+pub use span::SpanQuery;
