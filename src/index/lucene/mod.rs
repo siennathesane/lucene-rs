@@ -55,16 +55,6 @@ pub(crate) use terms::*;
 pub(crate) use terms_reader::*;
 pub(crate) use vectors::*;
 
-/// Which on-disk format a writer produces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WriteFormat {
-    /// This project's own formats (default).
-    #[default]
-    Native,
-    /// The Apache Lucene 10.6.1 `Lucene104` default codec set (under construction).
-    Lucene104,
-}
-
 pub(crate) const LUCENE_MAGIC: u32 = 0x3FD7_6C17;
 const LUCENE_FOOTER_MAGIC: u32 = !LUCENE_MAGIC;
 /// `SegmentInfos.VERSION_10_6`.

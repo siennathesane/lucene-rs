@@ -7,21 +7,20 @@
 
 use lucene_rs::analysis::WhitespaceAnalyzer;
 use lucene_rs::index::OpenMode;
-use lucene_rs::index::lucene::WriteFormat;
 use lucene_rs::*;
 use std::path::Path;
 
 fn config(dir: &Path, mode: OpenMode) -> IndexWriter {
     IndexWriter::open(
         dir,
-        IndexWriterConfig::new(WhitespaceAnalyzer).write_format(WriteFormat::Lucene104),
+        IndexWriterConfig::new(WhitespaceAnalyzer),
     )
     .unwrap_or_else(|_| {
         // Create on a non-empty directory would fail; CreateOrAppend appends.
         let _ = mode;
         IndexWriter::open(
             dir,
-            IndexWriterConfig::new(WhitespaceAnalyzer).write_format(WriteFormat::Lucene104),
+            IndexWriterConfig::new(WhitespaceAnalyzer),
         )
         .unwrap()
     })
