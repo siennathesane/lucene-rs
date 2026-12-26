@@ -360,7 +360,7 @@ impl<'a> PostingsEnum<'a> {
             self.pos = self.level1_doc_end_fp;
             self.level0_pos_end_fp = self.level1_pos_end_fp;
             self.level0_block_pos_upto = self.level1_block_pos_upto;
-            if self.needs_offsets {
+            if self.index_has_offsets {
                 self.level0_pay_fp = self.level1_pay_fp;
             }
             self.doc_count_left = self.doc_freq - self.level1_doc_count_upto;
@@ -409,7 +409,7 @@ impl<'a> PostingsEnum<'a> {
                 self.pos_pending_count += self.freq_sum(self.pos_doc_buffer_upto, BLOCK_SIZE);
             }
         }
-        if self.needs_offsets && self.level0_pay_fp >= self.pay_fp {
+        if self.index_has_offsets && self.level0_pay_fp >= self.pay_fp {
             self.pay_fp = self.level0_pay_fp;
         }
         if self.doc_count_left >= BLOCK {
@@ -451,15 +451,15 @@ impl<'a> PostingsEnum<'a> {
     fn skip_level0_to(&mut self, target: i32) {
         let mut pos_fp;
         let mut pos_upto;
+        let mut pay_fp = self.pay_fp;
         loop {
             self.prev_doc_id = self.level0_last_doc_id;
             pos_fp = self.level0_pos_end_fp;
             pos_upto = self.level0_block_pos_upto;
             // the entries are backward boundary markers: the seek lands on the
             // pointer as it stood before the entry, not after consuming it
-            let pay_fp = self.pay_fp;
-            if self.needs_offsets && pay_fp >= self.pay_fp {
-                self.pay_fp = pay_fp;
+            if self.index_has_offsets {
+                pay_fp = self.level0_pay_fp;
             }
             if self.doc_count_left >= BLOCK {
                 let mut input = self.input();
@@ -499,6 +499,11 @@ impl<'a> PostingsEnum<'a> {
         }
         if self.needs_pos {
             self.seek_pos_data(pos_fp, pos_upto);
+        }
+        // the offsets land in `.pay` per block: seek it in step with `.pos`,
+        // whatever the caller asked for
+        if self.index_has_offsets && pay_fp >= self.pay_fp {
+            self.pay_fp = pay_fp;
         }
     }
 
@@ -727,7 +732,7 @@ impl<'a> PostingsEnum<'a> {
             while to_skip >= BLOCK_SIZE {
                 debug_assert_ne!(input.pos, self.last_pos_block_fp);
                 forutil::pfor_skip(&mut input);
-                if self.needs_offsets {
+                if self.index_has_offsets {
                     forutil::pfor_skip(&mut pay);
                     forutil::pfor_skip(&mut pay);
                 }
@@ -748,12 +753,14 @@ impl<'a> PostingsEnum<'a> {
         if self.pos_fp == self.last_pos_block_fp {
             // the vInt tail interleaves positions and offsets in `.pos`: per
             // token a position delta, then the offset start delta with the
-            // length flag (the first length always rides the flag)
+            // length flag (the first length always rides the flag). The field's
+            // on-disk layout decides — consume the offset codes even when the
+            // caller only asked for positions
             let count = (self.total_term_freq % BLOCK_SIZE as u64) as usize;
             let mut last_length = 0u32;
             for i in 0..count {
                 self.b.pos_delta_buffer[i] = input.read_vint();
-                if self.needs_offsets {
+                if self.index_has_offsets {
                     let code = input.read_vint();
                     self.b.start_delta_buffer[i] = code >> 1;
                     if code & 1 == 1 {
@@ -764,7 +771,7 @@ impl<'a> PostingsEnum<'a> {
             }
         } else {
             forutil::pfor_decode(&mut input, &mut self.b.pos_delta_buffer);
-            if self.needs_offsets {
+            if self.index_has_offsets {
                 let mut pay = In::new(self.pay_data, self.pay_fp);
                 forutil::pfor_decode(&mut pay, &mut self.b.start_delta_buffer);
                 forutil::pfor_decode(&mut pay, &mut self.b.end_delta_buffer);

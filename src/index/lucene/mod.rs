@@ -278,18 +278,7 @@ pub(crate) fn write_segments_n(
     user_data: &[(String, String)],
 ) -> Result<()> {
     let mut out = LuceneOut::new();
-    let suffix = {
-        let mut s = String::new();
-        let mut g = generation;
-        loop {
-            s.push(BASE36[usize_from(u32::try_from(g % 36).unwrap_or(0))] as char);
-            g /= 36;
-            if g == 0 {
-                break;
-            }
-        }
-        s
-    };
+    let suffix = base36(generation);
     index_header(
         &mut out,
         "segments",
@@ -328,7 +317,14 @@ pub(crate) fn write_segments_n(
     write_map_of_strings(&mut out, user_data);
     footer(&mut out);
     let file = lucene_segments_file(generation);
-    write_synced_lucene(&dir.join(&file), out.buf())?;
+    // publish atomically (`SegmentInfos.prepareCommit`/`commit`): the pending
+    // file is written and fsynced under Lucene's pending name, renamed over the
+    // commit point, then the directory is synced — a concurrent reader never
+    // sees a partial commit and a crash cannot leave one behind
+    let pending = dir.join(format!("pending_{file}"));
+    write_synced_lucene(&pending, out.buf())?;
+    std::fs::rename(&pending, dir.join(&file))?;
+    crate::index::commit::sync_dir(dir);
     Ok(())
 }
 
@@ -431,16 +427,19 @@ fn write_sort_field(
     if multi {
         out.write_int(max); // SortedNumericSelector: MIN = 0, MAX = 1
     }
-    // numeric sorts carry a concrete missing value: the smallest / largest one
+    // numeric sorts carry a concrete missing value: the sentinel replaces the
+    // missing document's sort key, and the reverse flag flips the comparison —
+    // so "first" on a descending sort needs the LARGEST value, not the smallest
     out.write_int(1);
+    let missing_low = matches!((missing_first, reverse == 1), (true, false) | (false, true));
     if kind == Some(crate::document::DocValuesType::I64) {
-        out.write_long(if missing_first {
+        out.write_long(if missing_low {
             i64::MIN as u64
         } else {
             i64::MAX as u64
         });
     } else {
-        let missing = if missing_first {
+        let missing = if missing_low {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
@@ -520,8 +519,19 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
                 "0".to_string(),
             ));
         }
+        // Lucene94FieldInfos has no f64 dv type and no point value type: both
+        // distinctions ride the field's attribute map, which Lucene treats as
+        // opaque
         if f.doc_values == Some(crate::document::DocValuesType::F64) {
             attributes.push(("lucene-rs.dv".to_string(), "f64".to_string()));
+        }
+        if f.doc_values == Some(crate::document::DocValuesType::Binary) {
+            // a multi-valued binary field reopens as SORTED_SET (keyword by
+            // default); the attribute restores its bytes
+            attributes.push(("lucene-rs.dv".to_string(), "binary".to_string()));
+        }
+        if f.point_kind == Some(crate::document::DocValuesType::F64) {
+            attributes.push(("lucene-rs.point".to_string(), "f64".to_string()));
         }
         if f.doc_values.is_some() {
             attributes.push((
