@@ -1,38 +1,46 @@
-//! `lucgate <index-dir> <corpus.txt> [expected-num-docs] [--sorted] [--dv]` — the Rust
-//! reader gate for #42/#44 (pass the expected count when the index carries deletions,
-//! and `--sorted` for indexes written with `--sort-key`): opens an index WRITTEN BY
-//! APACHE LUCENE (`java Indexer <corpus> <dir> --stored-body`) with the Lucene-format
-//! reader tiers and verifies every document's stored fields against the corpus. `--dv`
-//! also verifies doc values and norms against the corpus-derived expectations that
-//! `LuceneGate` checks on the Java side (numeric `n` = corpus index, sorted `tag` =
-//! `t%03d(n % 1000)`, norm = `SmallFloat.intToByte4(token count)`). Also runs on
-//! lucene-rs's own Lucene-format output (`index --lucene-format --stored-body`): one
+//! `lucgate <index-dir> <corpus.txt> [expected-num-docs] [--sorted] [--dv] [--points] [--vectors=DIM]` —
+//! the Rust reader gate for #42/#44/#45 (pass the expected count when the index carries
+//! deletions, and `--sorted` for indexes written with `--sort-key`): opens an index
+//! WRITTEN BY APACHE LUCENE (`java Indexer <corpus> <dir> --stored-body`) with the
+//! Lucene-format reader tiers and verifies every document's stored fields against the
+//! corpus. `--dv` also verifies doc values and norms against the corpus-derived
+//! expectations that `LuceneGate` checks on the Java side (numeric `n` = corpus index,
+//! sorted `tag` = `t%03d(n % 1000)`, norm = `SmallFloat.intToByte4(token count)`);
+//! `--points` checks point ranges over `n`; `--vectors=DIM` runs knn over the bench's
+//! deterministic vectors. Also runs on lucene-rs's own Lucene-format output: one
 //! reader, either writer.
 
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
     clippy::indexing_slicing
 )]
 
-use lucene_rs::{DirectoryReader, IndexSearcher, SortValue};
+use lucene_rs::{DirectoryReader, IndexSearcher, Query, SortValue};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let dir = args
         .next()
-        .ok_or("usage: lucgate <index-dir> <corpus.txt> [--sorted] [--dv]")?;
+        .ok_or("usage: lucgate <index-dir> <corpus.txt> [flags]")?;
     let corpus = args
         .next()
         .ok_or("usage: lucgate <index-dir> <corpus.txt>")?;
     let mut expected = None;
     let mut sorted = false;
     let mut dv = false;
+    let mut points = false;
+    let mut vectors_dim = None;
     for a in args {
         match a.as_str() {
             "--sorted" => sorted = true,
             "--dv" => dv = true,
+            "--points" => points = true,
+            v if v.starts_with("--vectors") => {
+                vectors_dim = v.split('=').nth(1).and_then(|d| d.parse::<usize>().ok());
+            }
             v => expected = Some(v.parse::<u32>()?),
         }
     }
@@ -81,49 +89,127 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("stored bodies verified ({want})");
     if dv {
-        for i in 0..want {
-            let iu = usize::try_from(i).map_err(|_| "corpus too large")?;
-            let src = orig.get(iu).copied().ok_or("corpus index out of range")?;
-            // the numeric and sorted doc values ride with the document: their
-            // value is the corpus index the document was written from
-            let n = match searcher.doc_values(i, "n").first() {
-                Some(SortValue::I64(v)) => *v,
-                Some(other) => return Err(format!("doc {i}: dv n is {other:?}, want i64").into()),
-                None => return Err(format!("doc {i}: missing dv n").into()),
-            };
-            if n != i64::try_from(src).map_err(|_| "corpus too large")? {
-                return Err(format!("doc {i}: dv n {n} != corpus index").into());
-            }
-            let tag = match searcher.doc_values(i, "tag").first() {
-                Some(SortValue::Keyword(v)) => v.clone(),
-                Some(other) => {
-                    return Err(format!("doc {i}: dv tag is {other:?}, want keyword").into());
-                }
-                None => return Err(format!("doc {i}: missing dv tag").into()),
-            };
-            if tag != format!("t{:03}", src % 1000) {
-                return Err(format!("doc {i}: dv tag {tag} unexpected").into());
-            }
-            // norms: the quantized whitespace token count of the corpus line
-            let tokens = if lines[iu].trim().is_empty() {
-                0
-            } else {
-                lines[iu].split_whitespace().count()
-            };
-            let want_norm = u32::try_from(tokens).map(lucene_rs::sim::int_to_byte4)?;
-            match searcher.norm(i, "body") {
-                Some(got) if got == want_norm => {}
-                Some(got) => {
-                    return Err(
-                        format!("doc {i}: norm {got} != {want_norm} ({tokens} tokens)").into(),
-                    );
-                }
-                None => return Err("body has no norms".into()),
-            }
-        }
+        verify_doc_values(&searcher, &lines, &orig, want)?;
         println!("dv + norms verified ({want})");
+    }
+    if points {
+        verify_points(&searcher, want)?;
+        println!("points verified ({want})");
+    }
+    if let Some(dim) = vectors_dim {
+        verify_vectors(&searcher, want, dim)?;
+        println!("vectors verified (dim {dim})");
     }
     reader.check_integrity()?;
     println!("lucgate OK ({want})");
+    Ok(())
+}
+
+/// Doc values and norms ride with the document: their values derive from the
+/// corpus index the document was written from.
+fn verify_doc_values(
+    searcher: &IndexSearcher,
+    lines: &[String],
+    orig: &[usize],
+    want: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for i in 0..want {
+        let iu = usize::try_from(i).map_err(|_| "corpus too large")?;
+        let src = orig.get(iu).copied().ok_or("corpus index out of range")?;
+        let n = match searcher.doc_values(i, "n").first() {
+            Some(SortValue::I64(v)) => *v,
+            Some(other) => return Err(format!("doc {i}: dv n is {other:?}, want i64").into()),
+            None => return Err(format!("doc {i}: missing dv n").into()),
+        };
+        if n != i64::try_from(src).map_err(|_| "corpus too large")? {
+            return Err(format!("doc {i}: dv n {n} != corpus index").into());
+        }
+        let tag = match searcher.doc_values(i, "tag").first() {
+            Some(SortValue::Keyword(v)) => v.clone(),
+            Some(other) => return Err(format!("doc {i}: dv tag is {other:?}, want keyword").into()),
+            None => return Err(format!("doc {i}: missing dv tag").into()),
+        };
+        if tag != format!("t{:03}", src % 1000) {
+            return Err(format!("doc {i}: dv tag {tag} unexpected").into());
+        }
+        // norms: the quantized whitespace token count of the corpus line
+        let tokens = if lines[iu].trim().is_empty() {
+            0
+        } else {
+            lines[iu].split_whitespace().count()
+        };
+        let want_norm = u32::try_from(tokens).map(lucene_rs::sim::int_to_byte4)?;
+        match searcher.norm(i, "body") {
+            Some(got) if got == want_norm => {}
+            Some(got) => {
+                return Err(format!("doc {i}: norm {got} != {want_norm} ({tokens} tokens)").into());
+            }
+            None => return Err("body has no norms".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Point ranges over `n`: the values are exactly the corpus indices.
+fn verify_points(searcher: &IndexSearcher, want: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let range = |lo: i64, hi: i64| -> Result<u64, lucene_rs::Error> {
+        searcher.count(&Query::I64Range {
+            field: "n".into(),
+            lower: std::ops::Bound::Included(lo),
+            upper: std::ops::Bound::Excluded(hi),
+        })
+    };
+    let total = range(0, i64::from(want))?;
+    if total != u64::from(want) {
+        return Err(format!("points [0,{want}) hit {total}").into());
+    }
+    let half = range(0, i64::from(want) / 2)?;
+    if half != u64::from(want) / 2 {
+        return Err(format!("points [0,{}) hit {half}", want / 2).into());
+    }
+    Ok(())
+}
+
+/// knn over the bench's deterministic vectors: the exact vector is in the index,
+/// so the top hit must be its own document.
+fn verify_vectors(
+    searcher: &IndexSearcher,
+    want: u32,
+    dim: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // vector ordinals are segment doc ids: one dense segment puts every corpus
+    // document at its own index
+    if searcher.reader().segments().len() != 1 {
+        return Err("vectors gate expects a single segment".into());
+    }
+    // the Java bench derives vector j of doc d from FNV-1a of "v:d:j"
+    let doc_vector = |doc: u64| -> Vec<f32> {
+        (0..dim)
+            .map(|j| {
+                let mut hash: u32 = 2_166_136_261;
+                for b in format!("v:{doc}:{j}").bytes() {
+                    hash ^= u32::from(b);
+                    hash = hash.wrapping_mul(16_777_619);
+                }
+                ((hash & 0xF_FFFF) as f32) / 1_048_576.0 - 0.5
+            })
+            .collect()
+    };
+    for doc in [0u64, u64::from(want) / 2, u64::from(want) - 1] {
+        let hits = searcher
+            .search(
+                &Query::Knn {
+                    field: "vec".into(),
+                    vector: doc_vector(doc),
+                    k: 5,
+                },
+                5,
+            )
+            .map_err(|e| format!("knn query: {e:?}"))?;
+        let top = hits.score_docs.first().ok_or("knn returned no hits")?;
+        if top.doc != doc as u32 {
+            return Err(format!("knn of vector {doc}: top hit is doc {}", top.doc).into());
+        }
+    }
     Ok(())
 }
