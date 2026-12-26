@@ -127,6 +127,13 @@ impl LuceneTermsReader {
         verify_lucene_footer(&tim, ".tim")?;
         verify_lucene_footer(&tip, ".tip")?;
         verify_lucene_footer(&tmd, ".tmd")?;
+        verify_lucene_footer(&doc, ".doc")?;
+        if let Some(pos) = &pos {
+            verify_lucene_footer(pos, ".pos")?;
+        }
+        if let Some(pay) = &pay {
+            verify_lucene_footer(pay, ".pay")?;
+        }
         let (codec, version, header_id, _, mut pos_in) = parse_index_header(&tmd, ".tmd")?;
         if codec != TERMS_META_CODEC || version != TERMS_VERSION {
             return Err(corrupt(format!(".tmd: unsupported {codec} v{version}")));

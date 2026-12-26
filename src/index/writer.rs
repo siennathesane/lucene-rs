@@ -254,6 +254,7 @@ impl IndexWriter {
     /// # Errors
     /// [`Error::LockObtainFailed`] if another writer holds the lock, I/O errors, or
     /// [`Error::Corrupt`] if the existing commit cannot be read.
+    #[allow(clippy::too_many_lines)] // open validates, parses, restores soft gens
     pub fn open(dir: impl AsRef<Path>, config: IndexWriterConfig) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -356,6 +357,31 @@ impl IndexWriter {
                     ));
                 for (name, files) in written {
                     state.segment_files.entry(name).or_insert(files);
+                }
+                // the .sdel sidecars carry the soft-delete generation (Lucene's
+                // segments_N has no field for it); restore them per segment and
+                // keep the files referenced by the newest commit
+                let gens: Vec<(String, u64)> = state
+                    .infos
+                    .segments
+                    .iter()
+                    .filter(|s| s.soft_del_gen == 0)
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            crate::index::segment::scan_soft_del_gen(&w.dir, &s.name),
+                        )
+                    })
+                    .collect();
+                for (name, soft_gen) in gens {
+                    if soft_gen == 0 {
+                        continue;
+                    }
+                    if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
+                        s.soft_del_gen = soft_gen;
+                    }
+                    let file = crate::index::segment::soft_deletes_file(&name, soft_gen);
+                    state.segment_files.entry(name).or_default().push(file);
                 }
             }
             w.config.index_deletion_policy.on_init(&state.commits);
@@ -803,8 +829,22 @@ impl IndexWriter {
                 };
                 let reader = Self::reader(dir, &mut state.readers, &seg.name)?;
                 let Some((field, meta)) = reader.term_meta(&term.field, &term.bytes) else {
+                    if std::env::var_os("DEL_DBG").is_some() {
+                        eprintln!(
+                            "delete: term {} missing in {}",
+                            String::from_utf8_lossy(&term.bytes),
+                            seg.name
+                        );
+                    }
                     continue;
                 };
+                if std::env::var_os("DEL_DBG").is_some() {
+                    eprintln!(
+                        "delete: term {} found in {}",
+                        String::from_utf8_lossy(&term.bytes),
+                        seg.name
+                    );
+                }
                 let mut docs = Vec::new();
                 let mut pe = reader.postings(&field, &meta, false, false);
                 while let Ok(d) = u32::try_from(pe.next_doc()) {
@@ -814,6 +854,9 @@ impl IndexWriter {
                     docs.push(d);
                 }
                 if soft_deletes {
+                    if std::env::var_os("DEL_DBG").is_some() {
+                        eprintln!("delete: marking {} docs in {}", docs.len(), seg.name);
+                    }
                     let soft = state.soft.entry(seg.name.clone()).or_insert_with(|| {
                         crate::index::live_docs::SoftDeletes::all_clear(seg.max_doc)
                     });
@@ -846,7 +889,13 @@ impl IndexWriter {
                 let generation = s.soft_del_gen.saturating_add(1);
                 let file = crate::index::segment::soft_deletes_file(&name, generation);
                 write_unsynced(&dir.join(&file), &soft.encode())?;
-                state.pending_liv.push(file);
+                state.pending_liv.push(file.clone());
+                // the cleanup keeps exactly the files the segment references
+                state
+                    .segment_files
+                    .entry(name.clone())
+                    .or_default()
+                    .push(file);
                 s.soft_del_gen = generation;
                 s.soft_del_count = soft.num_marked();
             }
@@ -936,7 +985,14 @@ impl IndexWriter {
         if let Some(soft) = &soft {
             let file = crate::index::segment::soft_deletes_file(&name, 1);
             write_unsynced(&dir.join(&file), &soft.encode())?;
-            state.pending_liv.push(file);
+            state.pending_liv.push(file.clone());
+            // the merged segment's own file list gains its .sdel so the cleanup
+            // keeps exactly the files it references
+            state
+                .segment_files
+                .entry(name.clone())
+                .or_default()
+                .push(file);
         }
         state.pending_segments.push(name);
         for s in &segs {

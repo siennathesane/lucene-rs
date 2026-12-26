@@ -132,12 +132,6 @@ impl Automaton {
         self.accept.get(state).copied().unwrap_or(false)
     }
 
-    /// The smallest outgoing byte of `state` (the first transition's low bound).
-    pub(crate) fn min_byte(&self, state: usize) -> Option<u8> {
-        let lo = usize::try_from(self.starts.get(state).copied()?).ok()?;
-        self.trans.get(lo).map(|t| t.lo)
-    }
-
     fn walk(&self, prefix: &[u8]) -> Option<usize> {
         let mut state = 0usize;
         for &b in prefix {
