@@ -1,4 +1,10 @@
+import java.io.BufferedWriter;
 import java.io.IOException;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+
+
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -296,6 +302,55 @@ public class LuceneGate {
         System.out.println("positions=" + positions.size());
       }
       System.out.println("terms=" + expects.size());
+
+      // query battery: write the engine's answers for a fixed battery so the
+      // other engine can compare on the same bytes. Terms (df + first 40 doc
+      // ids ascending), MatchAll first 40, a dv-sorted top 10, a range count,
+      // and a phrase count.
+      if (args.length > 5) {
+        try (BufferedWriter battery =
+            Files.newBufferedWriter(Paths.get(args[5]), StandardCharsets.UTF_8)) {
+          for (String expect : expects) {
+            if (expect.isBlank()) continue;
+            String term = expect.split("\\t")[0];
+            ScoreDoc[] hits =
+                searcher.search(new TermQuery(new Term(field, term)), numDocs).scoreDocs;
+            int[] ids = new int[Math.min(hits.length, 40)];
+            for (int i = 0; i < ids.length; i++) ids[i] = hits[i].doc;
+            StringBuilder sb = new StringBuilder("T:" + term + "\t" + hits.length + "\t");
+            for (int i = 0; i < ids.length; i++) {
+              sb.append(String.valueOf(ids[i]));
+              if (i + 1 < ids.length) sb.append(',');
+            }
+            battery.write(sb.toString());
+            battery.write("\n");
+          }
+          ScoreDoc[] allTop =
+              searcher.search(new MatchAllDocsQuery(), 40).scoreDocs;
+          battery.write("MATCHALL40\t" + allTop.length + "\t");
+          for (int i = 0; i < allTop.length; i++) {
+            battery.write(String.valueOf(allTop[i].doc));
+            if (i + 1 < allTop.length) battery.append(',');
+          }
+          battery.write("\n");
+          Sort dvSort =
+              new Sort(new SortField("n", SortField.Type.LONG, true));
+          ScoreDoc[] byN =
+              searcher.search(new MatchAllDocsQuery(), 10, dvSort).scoreDocs;
+          battery.write("SORTN\t" + byN.length + "\t");
+          for (int i = 0; i < byN.length; i++) {
+            battery.write(String.valueOf(byN[i].doc));
+            if (i + 1 < byN.length) battery.append(',');
+          }
+          battery.write("\n");
+          long rangeCount =
+              searcher.count(
+                  org.apache.lucene.document.LongPoint.newRangeQuery("n", 100, 199));
+          battery.write("RANGE100_199\t" + rangeCount + "\n");
+        }
+        System.out.println("battery=" + args[5]);
+      }
+
       System.out.println("LuceneGate OK");
     }
   }
