@@ -18,7 +18,7 @@
     clippy::indexing_slicing
 )]
 
-use lucene_rs::{DirectoryReader, IndexSearcher, Query, SortValue};
+use lucene_rs::{DirectoryReader, IndexSearcher, Query, Sort, SortField, SortOrder, SortValue};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dv = false;
     let mut points = false;
     let mut vectors_dim = None;
+    let mut battery = None;
     for a in args {
         match a.as_str() {
             "--sorted" => sorted = true,
@@ -40,6 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--points" => points = true,
             v if v.starts_with("--vectors") => {
                 vectors_dim = v.split('=').nth(1).and_then(|d| d.parse::<usize>().ok());
+            }
+            v if v.starts_with("--battery=") => {
+                battery = Some(v.trim_start_matches("--battery=").to_string());
             }
             v => expected = Some(v.parse::<u32>()?),
         }
@@ -99,6 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dim) = vectors_dim {
         verify_vectors(&searcher, want, dim)?;
         println!("vectors verified (dim {dim})");
+    }
+    if let Some(battery_path) = battery {
+        run_battery(&searcher, &battery_path)?;
+        println!("battery matched");
     }
     reader.check_integrity()?;
     println!("lucgate OK ({want})");
@@ -223,6 +231,87 @@ fn verify_vectors(
                 .into());
             }
         }
+    }
+    Ok(())
+}
+
+/// The cross-engine query battery: compares this engine's answers against the
+/// file Apache Lucene wrote for the same queries on the same bytes (see
+/// `LuceneGate`'s battery writer): per-term count + first-40 doc ids in score
+/// order, `MatchAll40`, the dv-sorted top 10, and a range count.
+fn run_battery(
+    searcher: &IndexSearcher,
+    battery_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let want = std::fs::read_to_string(battery_path)?;
+    let num_docs = searcher.reader().num_docs() as usize;
+    let mut got = String::new();
+    for line in want.lines() {
+        if let Some(term) = line.strip_prefix("T:") {
+            let term = term.split('\t').next().unwrap_or(term);
+            let hits = searcher
+                .search(&Query::term("body", term), num_docs)
+                .map_err(|e| format!("battery term {term}: {e:?}"))?;
+            let mut sb = format!("T:{term}\t{}\t", hits.total_hits.value);
+            for (i, h) in hits.score_docs.iter().take(40).enumerate() {
+                sb.push_str(&h.doc.to_string());
+                if i + 1 < hits.score_docs.len().min(40) {
+                    sb.push(',');
+                }
+            }
+            got.push_str(&sb);
+            got.push('\n');
+        } else if let Some(rest) = line.strip_prefix("MATCHALL40\t") {
+            let _ = rest;
+            let hits = searcher
+                .search(&Query::MatchAll, 40)
+                .map_err(|e| format!("battery matchall: {e:?}"))?;
+            let mut sb = format!("MATCHALL40\t{}\t", hits.score_docs.len());
+            for (i, h) in hits.score_docs.iter().enumerate() {
+                sb.push_str(&h.doc.to_string());
+                if i + 1 < hits.score_docs.len() {
+                    sb.push(',');
+                }
+            }
+            got.push_str(&sb);
+            got.push('\n');
+        } else if line.starts_with("SORTN\t") {
+            let sort = Sort::Fields(vec![SortField::new(
+                "n",
+                SortOrder::Desc,
+                lucene_rs::MissingValue::Last,
+            )]);
+            let hits = searcher
+                .search_after(&Query::MatchAll, &sort, 10, None)
+                .map_err(|e| format!("battery sortn: {e:?}"))?;
+            let mut sb = format!("SORTN\t{}\t", hits.len());
+            for (i, h) in hits.iter().enumerate() {
+                sb.push_str(&h.doc.to_string());
+                if i + 1 < hits.len() {
+                    sb.push(',');
+                }
+            }
+            got.push_str(&sb);
+            got.push('\n');
+        } else if line.starts_with("RANGE100_199\t") {
+            let count = searcher.count(&Query::I64Range {
+                field: "n".into(),
+                lower: std::ops::Bound::Included(100),
+                upper: std::ops::Bound::Included(199),
+            })?;
+            got.push_str("RANGE100_199\t");
+            got.push_str(&count.to_string());
+            got.push('\n');
+        }
+    }
+    if got != want {
+        // first differing line for the report
+        for (wn, gn) in want.lines().zip(got.lines()) {
+            if wn != gn {
+                return Err(format!("battery mismatch:\n want: {wn}\n  got: {gn}").into());
+            }
+        }
+        return Err("battery mismatch (line count)".into());
     }
     Ok(())
 }
