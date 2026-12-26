@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let dir = args
         .next()
-        .ok_or("usage: lucgate <index-dir> <corpus.txt> [expected-num-docs] [--sorted] [--dv]")?;
+        .ok_or("usage: lucgate <index-dir> <corpus.txt> [--sorted] [--dv]")?;
     let corpus = args
         .next()
         .ok_or("usage: lucgate <index-dir> <corpus.txt>")?;
@@ -40,24 +40,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .lines()
         .map(String::from)
         .collect();
-    // orig[i] = the corpus index document i was written from (the sort permutes
-    // documents; their doc values carry the pre-sort corpus index)
-    let mut orig: Vec<usize> = (0..lines.len()).collect();
+    // the sort reorders documents by (sort key, corpus index) — mirror the bench
+    // `index --sort-key` key derivation; orig[i] = the corpus index document i
+    // was written from (doc values carry the pre-sort corpus index)
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    let key = |i: usize| -> u64 {
+        let mixed = (i as u64)
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+            >> 33;
+        mixed % 1_000_003
+    };
     if sorted {
-        // the index sort reorders documents by (sort key, corpus index) — mirror
-        // the bench `index --sort-key` key derivation
-        let mut order: Vec<usize> = (0..lines.len()).collect();
-        let key = |i: usize| -> u64 {
-            let mixed = (i as u64)
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407)
-                >> 33;
-            mixed % 1_000_003
-        };
         order.sort_by_key(|&i| (key(i), i));
         lines = order.iter().map(|&i| lines[i].clone()).collect();
-        orig = order;
     }
+    let orig = order;
 
     let reader = DirectoryReader::open(&dir)?;
     let searcher = IndexSearcher::new(reader);
@@ -68,7 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         reader.max_doc(),
         reader.num_docs()
     );
-    let want = expected.unwrap_or_else(|| u32::try_from(lines.len()).expect("corpus too large"));
+    let corpus_len = u32::try_from(lines.len()).map_err(|_| "corpus too large")?;
+    let want = expected.unwrap_or(corpus_len);
     if reader.num_docs() != want {
         return Err(format!("num_docs {} != expected {want}", reader.num_docs()).into());
     }
@@ -83,8 +82,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("stored bodies verified ({want})");
     if dv {
         for i in 0..want {
-            let iu = usize::try_from(i).expect("corpus too large");
-            let src = orig[iu];
+            let iu = usize::try_from(i).map_err(|_| "corpus too large")?;
+            let src = orig.get(iu).copied().ok_or("corpus index out of range")?;
             // the numeric and sorted doc values ride with the document: their
             // value is the corpus index the document was written from
             let n = match searcher.doc_values(i, "n").first() {
@@ -92,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(other) => return Err(format!("doc {i}: dv n is {other:?}, want i64").into()),
                 None => return Err(format!("doc {i}: missing dv n").into()),
             };
-            if n != i64::try_from(src).expect("corpus too large") {
+            if n != i64::try_from(src).map_err(|_| "corpus too large")? {
                 return Err(format!("doc {i}: dv n {n} != corpus index").into());
             }
             let tag = match searcher.doc_values(i, "tag").first() {
