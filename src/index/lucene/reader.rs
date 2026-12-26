@@ -973,7 +973,9 @@ impl LuceneSegmentData {
         number: u32,
         term: &[u8],
     ) -> Option<crate::codec::postings_writer::TermMeta> {
-        self.terms.field(number).and_then(|f| self.terms.lookup(f, term))
+        self.terms
+            .field(number)
+            .and_then(|f| self.terms.lookup(f, term))
     }
 
     /// Every (term, meta) of the field in dictionary order.
@@ -981,7 +983,10 @@ impl LuceneSegmentData {
     /// # Errors
     /// On malformed blocks.
     #[must_use]
-    pub fn iter_terms(&self, number: u32) -> Vec<(Vec<u8>, crate::codec::postings_writer::TermMeta)> {
+    pub fn iter_terms(
+        &self,
+        number: u32,
+    ) -> Vec<(Vec<u8>, crate::codec::postings_writer::TermMeta)> {
         self.terms
             .field(number)
             .map_or_else(Vec::new, |f| self.terms.iter_terms(f))
