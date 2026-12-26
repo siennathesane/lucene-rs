@@ -24,7 +24,7 @@ use crate::codec::lz4;
 use crate::codec::store::In;
 use crate::document::DocValuesType;
 use crate::error::{Result, corrupt};
-use crate::index::doc_values::{Columns, SortValue, unsortable_f64_bits};
+use crate::index::doc_values::{Columns, SortValue};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::path::Path;

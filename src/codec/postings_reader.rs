@@ -94,6 +94,7 @@ pub struct PostingsEnum<'a> {
     encoding: Encoding,
     index_has_freq: bool,
     index_has_pos: bool,
+    index_has_offsets: bool,
     needs_pos: bool,
     needs_offsets: bool,
 
@@ -133,6 +134,12 @@ pub struct PostingsEnum<'a> {
     level0_block_pos_upto: usize,
     level1_pos_end_fp: usize,
     level1_block_pos_upto: usize,
+
+    // offsets (the `.pay` stream; the vInt tail interleaves into `.pos`)
+    pay_data: &'a [u8],
+    pay_fp: usize,
+    level0_pay_fp: usize,
+    level1_pay_fp: usize,
 }
 
 impl<'a> PostingsEnum<'a> {
@@ -144,6 +151,7 @@ impl<'a> PostingsEnum<'a> {
     pub fn new(
         data: &'a [u8],
         pos_data: &'a [u8],
+        pay_data: &'a [u8],
         meta: &TermMeta,
         features: IndexedFeatures,
         needs_pos: bool,
@@ -171,6 +179,7 @@ impl<'a> PostingsEnum<'a> {
             encoding: Encoding::Packed,
             index_has_freq: features.freqs,
             index_has_pos: features.positions,
+            index_has_offsets: features.offsets,
             needs_pos,
             needs_offsets,
             doc: -1,
@@ -209,6 +218,10 @@ impl<'a> PostingsEnum<'a> {
             level0_block_pos_upto: 0,
             level1_pos_end_fp: pos_start,
             level1_block_pos_upto: 0,
+            pay_data,
+            pay_fp: meta.pay_start_fp as usize,
+            level0_pay_fp: meta.pay_start_fp as usize,
+            level1_pay_fp: meta.pay_start_fp as usize,
         });
         if !features.freqs {
             e.b.freq_buffer.fill(1);
@@ -347,6 +360,9 @@ impl<'a> PostingsEnum<'a> {
             self.pos = self.level1_doc_end_fp;
             self.level0_pos_end_fp = self.level1_pos_end_fp;
             self.level0_block_pos_upto = self.level1_block_pos_upto;
+            if self.needs_offsets {
+                self.level0_pay_fp = self.level1_pay_fp;
+            }
             self.doc_count_left = self.doc_freq - self.level1_doc_count_upto;
             self.level1_doc_count_upto += LEVEL1;
             if self.doc_count_left < LEVEL1 {
@@ -367,7 +383,12 @@ impl<'a> PostingsEnum<'a> {
                 if self.index_has_pos {
                     self.level1_pos_end_fp += input.read_vlong() as usize;
                     self.level1_block_pos_upto = input.read_byte() as usize;
+                    if self.index_has_offsets {
+                        self.level1_pay_fp += input.read_vlong() as usize;
+                        let _pay_upto = input.read_vint();
+                    }
                 }
+                let _ = self.level1_pay_fp;
             }
             self.pos = input.pos;
             if self.level1_last_doc_id >= target {
@@ -388,6 +409,9 @@ impl<'a> PostingsEnum<'a> {
                 self.pos_pending_count += self.freq_sum(self.pos_doc_buffer_upto, BLOCK_SIZE);
             }
         }
+        if self.needs_offsets && self.level0_pay_fp >= self.pay_fp {
+            self.pay_fp = self.level0_pay_fp;
+        }
         if self.doc_count_left >= BLOCK {
             let mut input = self.input();
             input.read_vlong(); // level0NumBytes
@@ -401,6 +425,10 @@ impl<'a> PostingsEnum<'a> {
                 if self.index_has_pos {
                     self.level0_pos_end_fp += input.read_vlong() as usize;
                     self.level0_block_pos_upto = input.read_byte() as usize;
+                    if self.index_has_offsets {
+                        self.level0_pay_fp += input.read_vlong() as usize;
+                        let _pay_upto = input.read_vint();
+                    }
                 }
             }
             self.pos = input.pos;
@@ -427,6 +455,12 @@ impl<'a> PostingsEnum<'a> {
             self.prev_doc_id = self.level0_last_doc_id;
             pos_fp = self.level0_pos_end_fp;
             pos_upto = self.level0_block_pos_upto;
+            // the entries are backward boundary markers: the seek lands on the
+            // pointer as it stood before the entry, not after consuming it
+            let pay_fp = self.pay_fp;
+            if self.needs_offsets && pay_fp >= self.pay_fp {
+                self.pay_fp = pay_fp;
+            }
             if self.doc_count_left >= BLOCK {
                 let mut input = self.input();
                 let num_skip_bytes = input.read_vlong() as usize;
@@ -441,9 +475,15 @@ impl<'a> PostingsEnum<'a> {
                         self.level0_impacts = (input.pos, num_impact_bytes);
                     }
                     input.pos += num_impact_bytes;
-                    if self.needs_pos {
+                    // the skip entry's fields follow the field's on-disk layout,
+                    // not the caller's requested features
+                    if self.index_has_pos {
                         self.level0_pos_end_fp += input.read_vlong() as usize;
                         self.level0_block_pos_upto = input.read_byte() as usize;
+                        if self.index_has_offsets {
+                            self.level0_pay_fp += input.read_vlong() as usize;
+                            let _pay_upto = input.read_vint();
+                        }
                     }
                 }
                 self.pos = skip0_end;
@@ -683,16 +723,18 @@ impl<'a> PostingsEnum<'a> {
         } else {
             to_skip -= left_in_block;
             let mut input = In::new(self.pos_data, self.pos_fp);
+            let mut pay = In::new(self.pay_data, self.pay_fp);
             while to_skip >= BLOCK_SIZE {
                 debug_assert_ne!(input.pos, self.last_pos_block_fp);
                 forutil::pfor_skip(&mut input);
                 if self.needs_offsets {
-                    forutil::pfor_skip(&mut input);
-                    forutil::pfor_skip(&mut input);
+                    forutil::pfor_skip(&mut pay);
+                    forutil::pfor_skip(&mut pay);
                 }
                 to_skip -= BLOCK_SIZE;
             }
             self.pos_fp = input.pos;
+            self.pay_fp = pay.pos;
             self.refill_positions();
             self.pos_buffer_upto = to_skip;
             if self.needs_offsets {
@@ -704,23 +746,29 @@ impl<'a> PostingsEnum<'a> {
     fn refill_positions(&mut self) {
         let mut input = In::new(self.pos_data, self.pos_fp);
         if self.pos_fp == self.last_pos_block_fp {
+            // the vInt tail interleaves positions and offsets in `.pos`: per
+            // token a position delta, then the offset start delta with the
+            // length flag (the first length always rides the flag)
             let count = (self.total_term_freq % BLOCK_SIZE as u64) as usize;
+            let mut last_length = 0u32;
             for i in 0..count {
                 self.b.pos_delta_buffer[i] = input.read_vint();
-            }
-            if self.needs_offsets {
-                for i in 0..count {
-                    self.b.start_delta_buffer[i] = input.read_vint();
-                }
-                for i in 0..count {
-                    self.b.end_delta_buffer[i] = input.read_vint();
+                if self.needs_offsets {
+                    let code = input.read_vint();
+                    self.b.start_delta_buffer[i] = code >> 1;
+                    if code & 1 == 1 {
+                        last_length = input.read_vint();
+                    }
+                    self.b.end_delta_buffer[i] = last_length;
                 }
             }
         } else {
             forutil::pfor_decode(&mut input, &mut self.b.pos_delta_buffer);
             if self.needs_offsets {
-                forutil::pfor_decode(&mut input, &mut self.b.start_delta_buffer);
-                forutil::pfor_decode(&mut input, &mut self.b.end_delta_buffer);
+                let mut pay = In::new(self.pay_data, self.pay_fp);
+                forutil::pfor_decode(&mut pay, &mut self.b.start_delta_buffer);
+                forutil::pfor_decode(&mut pay, &mut self.b.end_delta_buffer);
+                self.pay_fp = pay.pos;
             }
         }
         self.pos_fp = input.pos;
