@@ -4,7 +4,7 @@
 use crate::codec::store::In;
 use crate::error::{Error, Result, corrupt};
 use crate::index::codec_util::{check_header, read_string, verify_checksum};
-use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
+use crate::index::lucene::dv_suffix;
 use crate::num::usize_from;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -198,25 +198,7 @@ impl SegmentInfos {
             Err(e) => return Err(e.into()),
         };
         if crate::index::lucene::is_lucene_segments(&data) {
-            let infos = crate::index::lucene::read_segments_n(dir, generation)?;
-            return Ok(Self {
-                generation,
-                counter: infos.counter,
-                next_del_gen: 0,
-                segments: infos
-                    .segments
-                    .iter()
-                    .map(|s| SegmentCommitInfo {
-                        name: s.name.clone(),
-                        max_doc: s.max_doc,
-                        del_gen: u64::try_from(s.del_gen).unwrap_or(0),
-                        del_count: s.del_count,
-                        soft_del_gen: 0,
-                        soft_del_count: s.soft_del_count,
-                    })
-                    .collect(),
-                user_data: infos.user_data.into_iter().collect(),
-            });
+            return Self::read_lucene(dir, generation);
         }
         let _ = &file;
         let file = native_file;
@@ -357,25 +339,21 @@ impl IndexCommit {
 
     /// Like [`Self::from_infos`], taking each segment's files from `written` (the
     /// lists the writer recorded as it laid the segments out) and falling back to
-    /// the native extension set for segments it does not know.
+    /// the segment's `.si` base set for segments it does not know.
     pub(crate) fn from_infos_with(
         dir: &Path,
         generation: u64,
         infos: &SegmentInfos,
         written: &HashMap<String, Vec<String>>,
     ) -> Self {
-        let mut files = vec![segments_file(generation)];
-        let lucene_name = crate::index::lucene::lucene_segments_file(generation);
-        if lucene_name != segments_file(generation) {
-            files.push(lucene_name);
-        }
+        let mut files = vec![crate::index::lucene::lucene_segments_file(generation)];
         for s in &infos.segments {
-            files.extend(
-                written
-                    .get(&s.name)
-                    .cloned()
-                    .unwrap_or_else(|| segment_files(s)),
-            );
+            let mut segment_files = written.get(&s.name).cloned().unwrap_or_default();
+            if segment_files.is_empty() {
+                segment_files =
+                    crate::index::lucene::read_si_files(dir, &s.name).unwrap_or_default();
+            }
+            files.extend(segment_files);
         }
         Self {
             dir: dir.to_path_buf(),

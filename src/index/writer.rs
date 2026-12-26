@@ -360,17 +360,39 @@ impl IndexWriter {
             // IndexFileDeleter + onInit); cleanup then honors the policy's flags
             let mut max_del_gen = 0u64;
             for g in crate::index::commit::all_commit_generations(&w.dir)? {
-                // the exact per-segment file lists live in the commit point's
-                // segments_N; restore them so cleanup keeps exactly what each
-                // commit references (the in-memory lists of the current session
-                // take precedence)
+                // the exact per-segment file lists live in the commit point:
+                // the segment's base files ride its .si, the commit-specific
+                // deletions and updates its segments_N entry — restore both so
+                // cleanup keeps exactly what each commit references (the
+                // in-memory lists of the current session take precedence)
                 let mut written = std::collections::HashMap::new();
+                let mut max_soft_gen = 0u64;
                 if let Ok(lucene) = crate::index::lucene::read_segments_n(&w.dir, g) {
-                    for s in lucene.segments {
-                        written.insert(s.name.clone(), s.files);
+                    for s in &lucene.segments {
+                        let mut files = crate::index::lucene::read_si_files(&w.dir, &s.name)
+                            .unwrap_or_default();
+                        for f in &s.files {
+                            if !files.contains(f) {
+                                files.push(f.clone());
+                            }
+                        }
+                        max_del_gen = max_del_gen.max(u64::try_from(s.del_gen).unwrap_or(0));
+                        max_soft_gen = max_soft_gen.max(
+                            crate::index::segment::soft_del_gen_from_files(&s.name, &files),
+                        );
+                        written.insert(s.name.clone(), files);
                     }
                 }
-                let infos = SegmentInfos::read(&w.dir, g)?;
+                let mut infos = SegmentInfos::read(&w.dir, g)?;
+                for s in &mut infos.segments {
+                    // the in-memory infos gain the restore-worthy file lists and
+                    // the commit-referenced soft-delete generation
+                    if let Some(files) = written.get(&s.name) {
+                        s.files = files.clone();
+                        s.soft_del_gen =
+                            crate::index::segment::soft_del_gen_from_files(&s.name, files);
+                    }
+                }
                 state
                     .commits
                     .push(crate::index::commit::IndexCommit::from_infos_with(
@@ -379,31 +401,7 @@ impl IndexWriter {
                 for (name, files) in written {
                     state.segment_files.entry(name).or_insert(files);
                 }
-                // the .sdel sidecars carry the soft-delete generation (Lucene's
-                // segments_N has no field for it); restore them per segment and
-                // keep the files referenced by the newest commit
-                let gens: Vec<(String, u64)> = state
-                    .infos
-                    .segments
-                    .iter()
-                    .filter(|s| s.soft_del_gen == 0)
-                    .map(|s| {
-                        (
-                            s.name.clone(),
-                            crate::index::segment::scan_soft_del_gen(&w.dir, &s.name),
-                        )
-                    })
-                    .collect();
-                for (name, soft_gen) in gens {
-                    if soft_gen == 0 {
-                        continue;
-                    }
-                    if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
-                        s.soft_del_gen = soft_gen;
-                    }
-                    let file = crate::index::segment::soft_deletes_file(&name, soft_gen);
-                    state.segment_files.entry(name).or_default().push(file);
-                }
+                let _ = max_soft_gen;
             }
             // retained commits may reference deletion generations above the
             // newest segments list: never reuse one
@@ -581,6 +579,21 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
+        // a committed segment fixed the field's doc-values shape: a document
+        // with a second value would flip the `.fnm` type in this segment only
+        for number in buffer.multi_doc_value_fields() {
+            if state.committed_dv_multi.get(&number) == Some(&false) {
+                b.buffer = buffer;
+                b.field_infos = Some(infos);
+                let name = state
+                    .field_infos
+                    .by_number(number)
+                    .map_or_else(|| number.to_string(), |f| f.name.clone());
+                return Err(Error::IllegalArgument(format!(
+                    "cannot change doc values type of {name} to multi-valued: committed segments declare it single-valued"
+                )));
+            }
+        }
         if std::env::var_os("FLUSH_DBG").is_some() {
             eprintln!("flush_one_buffer {name}");
         }
@@ -588,9 +601,6 @@ impl IndexWriter {
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;
             state.committed_dv_multi.insert(f.number, f.dv_multi);
-        }
-        if !info.files.is_empty() {
-            state.segment_files.insert(name.clone(), info.files.clone());
         }
         if !info.files.is_empty() {
             state.segment_files.insert(name.clone(), info.files.clone());
@@ -920,19 +930,32 @@ impl IndexWriter {
             let Some(soft) = state.soft.get(&name).cloned() else {
                 continue;
             };
-            if let Some(s) = state.infos.segments.iter_mut().find(|s| s.name == name) {
-                let generation = s.soft_del_gen.saturating_add(1);
-                let file = crate::index::segment::soft_deletes_file(&name, generation);
-                write_unsynced(&dir.join(&file), &soft.encode())?;
-                state.pending_liv.push(file.clone());
-                // the cleanup keeps exactly the files the segment references
-                state
-                    .segment_files
-                    .entry(name.clone())
-                    .or_default()
-                    .push(file);
-                s.soft_del_gen = generation;
-                s.soft_del_count = soft.num_marked();
+            let Some(seg) = state.infos.segments.iter().find(|s| s.name == name) else {
+                continue;
+            };
+            let (max_doc, prev_live_del_gen) = (seg.max_doc, seg.del_gen);
+            // the private sidecar: full mark set for recovery and retention
+            let generation = seg.soft_del_gen.saturating_add(1);
+            let file = crate::index::segment::soft_deletes_file(&name, generation);
+            write_unsynced(&dir.join(&file), &soft.encode())?;
+            state.pending_liv.push(file.clone());
+            // the cleanup keeps exactly the files the segment references
+            state
+                .segment_files
+                .entry(name.clone())
+                .or_default()
+                .push(file);
+            // the published live docs: every mark becomes a deletion, and the
+            // deletion generation advances so readers see the new mask
+            let live = if prev_live_del_gen > 0 {
+                let liv = live_docs_file(&name, prev_live_del_gen);
+                crate::index::lucene::read_liv(&fs::read(dir.join(&liv))?, max_doc)?
+            } else {
+                LiveDocs::all_live(max_doc)
+            };
+            let mut eff = live;
+            for d in soft.iter_marked() {
+                eff.delete(d);
             }
             // del_count stays the HARD count; soft_del_count carries the marks
             // (Lucene's numDocs = maxDoc - delCount - softDelCount)
@@ -1086,17 +1109,10 @@ impl IndexWriter {
         {
             state.segment_files.insert(name.clone(), info.files.clone());
         }
-        state.infos.segments.splice(
-            range,
-            merged.as_ref().map(|(info, soft)| SegmentCommitInfo {
-                name: name.clone(),
-                max_doc: info.max_doc,
-                del_gen: 0,
-                del_count: 0,
-                soft_del_gen: u64::from(soft.is_some()),
-                soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
-            }),
-        );
+        // retained marks are materialized into the merged segment's published
+        // live docs right away (the commit must not show them as live), with the
+        // .sdel sidecar keeping them recoverable
+        let mut liv_materialized = None;
         if let Some(soft) = &soft {
             let max_doc = merged.as_ref().map_or(0, |(info, _)| info.max_doc);
             let mut eff = LiveDocs::all_live(max_doc);
@@ -1127,6 +1143,26 @@ impl IndexWriter {
                 .or_default()
                 .push(file);
         }
+        state.infos.segments.splice(
+            range,
+            merged.as_ref().map(|(info, soft)| {
+                let (del_gen, hard) = liv_materialized.unwrap_or((0, 0));
+                SegmentCommitInfo {
+                    name: name.clone(),
+                    max_doc: info.max_doc,
+                    del_gen,
+                    // the retained marks are already deletions in the published
+                    // live docs; the sidecar keeps the soft accounting
+                    del_count: if soft.is_some() { hard } else { 0 },
+                    soft_del_gen: u64::from(soft.is_some()),
+                    soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
+                    field_infos_gen: -1,
+                    doc_values_gen: -1,
+                    id: crate::index::lucene::segment_id(&name),
+                    files: info.files.clone(),
+                }
+            }),
+        );
         state.pending_segments.push(name);
         for s in segs {
             state.readers.remove(&s.name);
@@ -1344,7 +1380,13 @@ impl IndexWriter {
                 .segments
                 .iter()
                 .map(|seg| {
-                    let id = crate::index::lucene::segment_id(&seg.name);
+                    // preserve the ORIGINAL segment id: the files' headers carry
+                    // it, and Lucene rejects a commit whose ids disagree
+                    let id = if seg.id == [0u8; 16] {
+                        crate::index::lucene::segment_id(&seg.name)
+                    } else {
+                        seg.id
+                    };
                     let files: Vec<String> = state
                         .segment_files
                         .get(&seg.name)
@@ -1361,7 +1403,13 @@ impl IndexWriter {
                         } else {
                             i64::try_from(seg.del_gen).unwrap_or(-1)
                         },
-                        del_count: seg.del_count,
+                        // the published commit has no soft deletes: the
+                        // materialized marks count as plain deletions, so
+                        // Java's numDocs (= maxDoc - delCount) matches the
+                        // live docs. The .sdel sidecar keeps the marks
+                        // recoverable for this engine's readers.
+                        del_count: seg.del_count.saturating_add(seg.soft_del_count),
+                        soft_del_count: 0,
                         max_doc: seg.max_doc,
                         files,
                     }

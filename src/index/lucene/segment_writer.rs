@@ -248,10 +248,29 @@ impl LuceneSegmentWriter {
         files.extend(points_files(&id, &self.points));
         files.extend(vector_files(&id, &self.schema, &self.vectors, max_doc)?);
 
+        // the segment's metadata must match its files: a stored-only mention of
+        // a globally-typed field carries no doc values / points / vectors here,
+        // and declaring them anyway would make the segment unreadable (the
+        // reader fails a declared doc-values field without a .dvm entry)
+        let dv_written = |number: &u32| {
+            self.columns
+                .get(number)
+                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+        };
         let mut segment_fields = FieldInfos::default();
         for number in &mentioned {
-            if let Some(info) = self.schema.by_number(*number) {
-                segment_fields.insert(info.clone())?;
+            if let Some(mut info) = self.schema.by_number(*number).cloned() {
+                if !dv_written(number) {
+                    info.doc_values = None;
+                    info.dv_multi = false;
+                }
+                if !self.points.contains_key(number) {
+                    info.point_kind = None;
+                }
+                if !self.vectors.contains_key(number) {
+                    info.vector = None;
+                }
+                segment_fields.insert(info)?;
             }
         }
         let mut all_files = write_segment_files(dir, &self.name, &files)?;
@@ -551,7 +570,9 @@ fn push_zdouble(out: &mut Vec<u8>, d: f64) {
     let int_val = d as i32;
     let bits = d.to_bits();
     if d == f64::from(int_val) && (-1..=0x7C).contains(&int_val) && bits != NEGATIVE_ZERO {
-        out.push((0x80u32 | (int_val as u32 + 1)) as u8);
+        // the bias add happens while the value is still signed: -1.0 codes as
+        // 0x80, not u32::MAX + 1
+        out.push((0x80u32 | u32::try_from(i64::from(int_val) + 1).unwrap_or(u32::MAX)) as u8);
     } else if d == f64::from(d as f32) {
         out.push(0xFE);
         out.extend_from_slice(&(d as f32).to_bits().to_le_bytes());

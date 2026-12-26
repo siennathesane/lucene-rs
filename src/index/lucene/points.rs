@@ -65,12 +65,11 @@ impl LucenePointsWriter {
         let min_packed = leaves[0].values[0];
         let max_packed = leaves[num_leaves - 1].values[leaves[num_leaves - 1].values.len() - 1];
         let point_count = points.len();
-        let mut docs_seen: Vec<u32> = Vec::new();
-        for (_, doc) in &points {
-            if docs_seen.last() != Some(doc) {
-                docs_seen.push(*doc);
-            }
-        }
+        // points sort by value, so a document's repeats are not adjacent —
+        // count globally distinct doc ids like Lucene's BKD metadata
+        let mut docs_seen: Vec<u32> = points.iter().map(|(_, d)| *d).collect();
+        docs_seen.sort_unstable();
+        docs_seen.dedup();
 
         // data: leaf blocks
         let data_start = self.kdd.buf().len() as u64;
@@ -438,8 +437,14 @@ pub fn recurse_pack_index(
     while prefix < BKD_BYTES_PER_DIM && split_value[prefix] == ctx.last_split[prefix] {
         prefix += 1;
     }
-    let mut first_diff_byte_delta =
-        i32::from(split_value[prefix]) - i32::from(ctx.last_split[prefix]);
+    // a split value can equal its parent's entirely (repeated points): the
+    // code carries a zero delta and no suffix byte, like Lucene's
+    // recursePackIndex
+    let mut first_diff_byte_delta = if prefix < BKD_BYTES_PER_DIM {
+        i32::from(split_value[prefix]) - i32::from(ctx.last_split[prefix])
+    } else {
+        0
+    };
     // negativeDeltas: the left descent flips the diff so the stored code stays positive
     if ctx.negative_deltas[0] {
         first_diff_byte_delta = -first_diff_byte_delta;

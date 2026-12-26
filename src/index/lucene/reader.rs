@@ -208,9 +208,19 @@ pub struct LuceneSegmentCommit {
     pub codec: String,
     pub del_gen: i64,
     pub del_count: u32,
-    pub max_doc: u32,
+    /// The field-infos update generation (-1 = none): `>= 0` selects the
+    /// `_X_N.fnm` update file that replaces the segment's base field infos.
+    pub field_infos_gen: i64,
+    /// The doc-values update generation (-1 = none): `>= 0` selects the
+    /// `_X_N_{suffix}.dvd/.dvm` update files carrying updated columns.
+    pub doc_values_gen: i64,
     pub soft_del_count: u32,
+    pub max_doc: u32,
+    /// The commit's per-segment file set: Lucene records the field-infos update
+    /// files here (deletions ride `del_gen`).
     pub files: Vec<String>,
+    /// Per field number, the doc-values update generations (dvUpdatesFiles).
+    pub dv_updates: Vec<(u32, Vec<String>)>,
 }
 
 /// A parsed commit point (Lucene's `SegmentInfos`).
@@ -410,8 +420,8 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
         if del_count < 0 {
             return Err(corrupt(format!("{file}: negative delCount for {name}")));
         }
-        let _field_infos_gen = be_long(&mut i)?;
-        let _dv_gen = be_long(&mut i)?;
+        let field_infos_gen = be_long(&mut i)?;
+        let doc_values_gen = be_long(&mut i)?;
         let soft_del_count = be_int(&mut i)?;
         if soft_del_count < 0 {
             return Err(corrupt(format!("{file}: negative softDelCount for {name}")));
@@ -421,10 +431,13 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
             let _ = take_bytes(&mut i, 16)?;
         }
         let files = read_string_set(&mut i, &file)?;
-        let dv_updates = be_int(&mut i)?;
-        for _ in 0..dv_updates {
-            let _field = be_int(&mut i)?;
-            let _gens = read_string_set(&mut i, &file)?;
+        let dv_updates_len = be_int(&mut i)?;
+        let mut dv_updates = Vec::with_capacity(usize::try_from(dv_updates_len).unwrap_or(0));
+        for _ in 0..dv_updates_len {
+            let field = be_int(&mut i)?;
+            let gens = read_string_set(&mut i, &file)?;
+            let field = u32::try_from(field).unwrap_or(u32::MAX);
+            dv_updates.push((field, gens));
         }
         let dv_overlays = be_int(&mut i)?;
         for _ in 0..dv_overlays {
@@ -441,9 +454,12 @@ pub fn read_segments_n(dir: &Path, generation: u64) -> Result<LuceneInfos> {
             codec,
             del_gen,
             del_count: u32::try_from(del_count).unwrap_or(u32::MAX),
+            field_infos_gen,
+            doc_values_gen,
             max_doc,
             soft_del_count: u32::try_from(soft_del_count).unwrap_or(u32::MAX),
             files,
+            dv_updates,
         });
     }
     let user_data = read_string_map(&mut i, &file)?;
@@ -467,6 +483,33 @@ fn be_int(i: &mut In<'_>) -> Result<i32> {
     <[u8; 4]>::try_from(b)
         .map(i32::from_be_bytes)
         .map_err(|_| corrupt("truncated meta"))
+}
+
+/// A `.si`'s recorded file set (the segment's base files, `.si` included) —
+/// parsed without the field infos because the sort section that needs them
+/// comes after the files.
+///
+/// # Errors
+/// On malformed files.
+pub fn read_si_files(dir: &Path, name: &str) -> Result<Vec<String>> {
+    let file = format!("{name}.si");
+    let data = std::fs::read(dir.join(&file))?;
+    verify_lucene_footer(&data, &file)?;
+    let (codec, _, _, _, pos) = parse_index_header(&data, &file)?;
+    if codec != "Lucene90SegmentInfo" {
+        return Err(corrupt(format!(".si: unsupported {codec}")));
+    }
+    let mut i = In::new(&data, pos);
+    let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
+    let has_min_version = i.read_byte();
+    if has_min_version != 0 {
+        let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
+    }
+    let _max_doc = i.read_int_le();
+    let _compound = i.read_byte();
+    let _has_blocks = i.read_byte();
+    let _diagnostics = read_string_map(&mut i, &file)?;
+    read_string_set(&mut i, &file)
 }
 
 /// Just a `.si`'s maxDoc (header + version fields + the int after hasMinVersion).
@@ -743,8 +786,10 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             4 => IndexOptions::DocsAndFreqsAndPositionsAndOffsets,
             v => return Err(corrupt(format!(".fnm: bad index options {v}"))),
         };
-        // OMIT_NORMS (0x2) is only meaningful for indexed fields
+        // OMIT_NORMS (0x2) is only meaningful for indexed fields; 0x8 marks the
+        // soft-deletes field (Lucene94FieldInfosFormat.SOFT_DELETES_FIELD)
         let omits_norms = bits & 0x2 != 0;
+        let soft_deletes = bits & 0x8 != 0;
         let has_norms = index_options == IndexOptions::None || !omits_norms;
         let dv_type = i.read_byte();
         let (mut doc_values, dv_multi) = match dv_type {
@@ -792,6 +837,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             point_kind,
             vector,
             dv_multi,
+            soft_deletes,
         })?;
     }
     Ok(infos)
@@ -849,6 +895,18 @@ pub struct LuceneSegmentData {
 }
 
 impl LuceneSegmentData {
+    /// The segment's file access (plain or compound slices).
+    #[must_use]
+    pub const fn files(&self) -> &SegmentFiles {
+        &self.files
+    }
+
+    /// The segment's 16-byte id (every file header carries it).
+    #[must_use]
+    pub const fn id(&self) -> &[u8; 16] {
+        &self.id
+    }
+
     /// Opens the Lucene-format files of segment `name`, returning the segment's
     /// [`SegmentInfo`] (from `.si` + `.fnm`) and the readable state. Compound
     /// segments (the `.si` flag) resolve every file but `.si` through the
