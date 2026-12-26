@@ -890,9 +890,6 @@ impl IndexWriter {
                     docs.push(d);
                 }
                 if soft_deletes {
-                    if std::env::var_os("DEL_DBG").is_some() {
-                        eprintln!("delete: marking {} docs in {}", docs.len(), seg.name);
-                    }
                     let soft = state.soft.entry(seg.name.clone()).or_insert_with(|| {
                         crate::index::live_docs::SoftDeletes::all_clear(seg.max_doc)
                     });
