@@ -441,7 +441,6 @@ impl DocumentsBuffer {
         name: String,
         infos: &FieldInfos,
         index_sort: Option<&[SortField]>,
-        write_format: crate::index::lucene::WriteFormat,
     ) -> Result<SegmentInfo> {
         let max_doc = self.max_doc;
         if let Some(fields) = index_sort {
@@ -487,7 +486,7 @@ impl DocumentsBuffer {
                 reorder_term_docs(fb, &inv);
             }
         }
-        let mut w = SegmentSink::new(write_format, name, max_doc, infos.clone());
+        let mut w = SegmentSink::new(name, max_doc, infos.clone());
         w.set_index_sort(index_sort);
         w.set_vectors(std::mem::take(&mut self.vectors));
         for (number, fb) in self.fields.into_iter().enumerate() {
@@ -527,7 +526,6 @@ impl DocumentsBuffer {
                             w.add_position(p, start, end);
                         }
                     }
-                    w.finish_doc();
                 }
                 w.finish_term(&term);
             }
