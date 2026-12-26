@@ -564,13 +564,17 @@ pub fn liv_image(id: &[u8; 16], del_gen: u64, words: &[u64]) -> Vec<u8> {
     out.buf().to_vec()
 }
 
-/// The Lucene-backed state of an opened segment: stored fields for now; the
-/// terms/doc-values/points/vectors tiers join as their reader cards land.
+/// The Lucene-backed state of an opened segment. Points and vectors are
+/// optional: a segment carries them only when it has such fields.
 pub struct LuceneSegmentData {
     stored: LuceneStoredReader,
     pub(crate) terms: LuceneTermsReader,
     /// Doc values and norms, materialized at open.
     pub(crate) dv: LuceneDvReader,
+    /// BKD points, decoded at open (`None` for segments without points).
+    pub(crate) points: Option<points_reader::LucenePointsReader>,
+    /// Dense vectors with their HNSW graphs (`None` for segments without).
+    pub(crate) vectors: Option<vectors_reader::LuceneVectorsReader>,
 }
 
 impl LuceneSegmentData {
@@ -606,7 +610,24 @@ impl LuceneSegmentData {
         };
         let stored = LuceneStoredReader::open(dir, name, &si.id, si.max_doc)?;
         let dv = LuceneDvReader::open(dir, name, &si.id, &dv_suffix(0), &info.fields, si.max_doc)?;
-        Ok((info, Self { stored, terms, dv }))
+        // points have no per-format suffix; vectors ride the per-field one
+        let points = points_reader::LucenePointsReader::open(dir, name, &si.id, "")?;
+        let vectors = vectors_reader::LuceneVectorsReader::open(
+            dir,
+            name,
+            &si.id,
+            &crate::index::lucene::vectors::vectors_suffix(0),
+        )?;
+        Ok((
+            info,
+            Self {
+                stored,
+                terms,
+                dv,
+                points,
+                vectors,
+            },
+        ))
     }
 
     /// One document's stored fields as a native-format record.

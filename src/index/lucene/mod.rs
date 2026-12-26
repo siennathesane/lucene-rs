@@ -34,6 +34,7 @@ use std::path::Path;
 pub(crate) mod doc_values;
 pub(crate) mod dv_reader;
 pub(crate) mod points;
+pub(crate) mod points_reader;
 pub(crate) mod postings;
 pub(crate) mod reader;
 pub(crate) mod segment_writer;
@@ -41,6 +42,7 @@ pub(crate) mod stored;
 pub(crate) mod terms;
 pub(crate) mod terms_reader;
 pub(crate) mod vectors;
+pub(crate) mod vectors_reader;
 
 pub(crate) use doc_values::*;
 pub(crate) use dv_reader::LuceneDvReader;
