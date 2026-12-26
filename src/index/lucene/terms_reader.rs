@@ -755,14 +755,15 @@ fn decode_term_state(
         (fp, singleton)
     };
     let mut pos_start_fp = 0u64;
+    let mut pay_start_fp = 0u64;
     let mut last_pos_block_offset = -1i64;
     if field.has_positions {
         let prev_pos = prev.map_or(0, |p| p.pos_start_fp);
         pos_start_fp = prev_pos + input.read_vlong();
         if field.has_offsets {
-            // the pay delta sits between the position delta and the block offset;
-            // consumed here until the .pay offset reader lands
-            let _pay_delta = input.read_vlong();
+            // the pay delta sits between the position delta and the block offset
+            let prev_pay = prev.map_or(0, |p| p.pay_start_fp);
+            pay_start_fp = prev_pay + input.read_vlong();
         }
         if ttf > 256 {
             last_pos_block_offset =
@@ -775,6 +776,7 @@ fn decode_term_state(
         doc_freq: df,
         total_term_freq: ttf,
         pos_start_fp,
+        pay_start_fp,
         last_pos_block_offset,
     })
 }
