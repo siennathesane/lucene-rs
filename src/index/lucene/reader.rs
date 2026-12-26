@@ -472,7 +472,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         let omits_norms = bits & 0x2 != 0;
         let has_norms = index_options == IndexOptions::None || !omits_norms;
         let dv_type = i.read_byte();
-        let (doc_values, dv_multi) = match dv_type {
+        let (mut doc_values, dv_multi) = match dv_type {
             0 => (None, false),
             1 => (Some(DocValuesType::I64), false),
             2 => (Some(DocValuesType::Binary), false),
@@ -483,7 +483,16 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         };
         let _dv_skip_index = i.read_byte();
         let _dv_gen = i.read_long();
-        let _attributes = read_string_map(&mut i, file)?;
+        let attributes = read_string_map(&mut i, file)?;
+        // Lucene94FieldInfos has no double doc values type: Lucene stores doubles
+        // as sortable bits in numeric doc values. The project's f64 distinction
+        // rides the field's attribute map, which Lucene treats as opaque.
+        if attributes
+            .iter()
+            .any(|(k, v)| k == "lucene-rs.dv" && v == "f64")
+        {
+            doc_values = Some(DocValuesType::F64);
+        }
         let point_dims = i.read_vint();
         let point_kind = if point_dims > 0 {
             let _index_dims = i.read_vint();

@@ -51,32 +51,31 @@ impl PointsField {
     /// Segment-local ids of documents with a point inside the bounds.
     #[must_use]
     pub fn range_docs(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> Vec<u32> {
-        let mut docs: Vec<u32> = Vec::new();
-        let mut last = u32::MAX;
-        for &(value, doc) in &self.points {
-            if !in_bounds(value, lower, upper) || doc == last {
-                continue;
-            }
-            docs.push(doc);
-            last = doc;
-        }
+        // multi-valued documents appear once per in-range value: the pairs sit
+        // value-sorted, so the doc ids dedup only after the sort
+        let mut docs: Vec<u32> = self
+            .points
+            .iter()
+            .filter(|(value, _)| in_bounds(*value, lower, upper))
+            .map(|(_, doc)| *doc)
+            .collect();
         docs.sort_unstable();
+        docs.dedup();
         docs
     }
 
     /// Distinct documents with a point inside the bounds.
     #[must_use]
     pub fn count_range(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> u64 {
-        let mut count = 0u64;
-        let mut last = u32::MAX;
-        for &(value, doc) in &self.points {
-            if !in_bounds(value, lower, upper) || doc == last {
-                continue;
-            }
-            count += 1;
-            last = doc;
-        }
-        count
+        let mut docs: Vec<u32> = self
+            .points
+            .iter()
+            .filter(|(value, _)| in_bounds(*value, lower, upper))
+            .map(|(_, doc)| *doc)
+            .collect();
+        docs.sort_unstable();
+        docs.dedup();
+        u64::try_from(docs.len()).unwrap_or(u64::MAX)
     }
 
     /// Per-document values, ascending per doc, for merges.
@@ -291,32 +290,38 @@ fn decode_doc_ids(input: &mut In<'_>, count: usize) -> Result<Vec<u32>> {
             }
         }
         16 => {
-            // DELTA_BPV_16: vInt min, interleaved halves as LE ints + tail short
+            // DELTA_BPV_16: vInt min, interleaved halves as LE ints + tail short.
+            // The packed ints hold docs[i] << 16 | docs[half + i] — the halves
+            // decode back into their array slots, not into consumption order.
             let min = input.read_vint();
             let half = count >> 1;
-            for _ in 0..half {
+            docs.resize(count, 0);
+            for i in 0..half {
                 let packed = read_int_le(input);
-                docs.push(min + (packed >> 16));
-                docs.push(min + (packed & 0xFFFF));
+                docs[i] = min + (packed >> 16);
+                docs[half + i] = min + (packed & 0xFFFF);
             }
             if count & 1 == 1 {
-                docs.push(min + (u32::from(input.read_short() as u16)));
+                docs[2 * half] = min + (u32::from(input.read_short() as u16));
             }
         }
         21 => {
-            // BPV_21: vectorized thirds + trailing longs + short/byte tail
+            // BPV_21: vectorized thirds + trailing longs + short/byte tail. The
+            // scratch ints cover docs[0..2*third] shifted by 11 with the third
+            // block's high bits overlaid low; each third decodes into its slot.
             let one_third = (count / 3) & !15;
             let num_ints = one_third * 2;
             let mut rest = Vec::with_capacity(num_ints);
             for _ in 0..num_ints {
                 rest.push(read_int_le(input));
             }
-            for slot in &rest[..one_third] {
-                docs.push(slot >> 11);
+            docs.resize(count, 0);
+            for (i, slot) in rest.iter().enumerate() {
+                docs[i] = slot >> 11;
             }
-            for i in 0..one_third {
-                let high = (rest[i + one_third] >> 11) & 0x3FF;
-                docs.push((high << 11) | (rest[i] & 0x7FF));
+            for (i, slot) in rest[one_third..].iter().enumerate() {
+                docs[one_third + i] = slot >> 11;
+                docs[2 * one_third + i] = (((slot & 0x7FF) << 11) | (rest[i] & 0x7FF)) & 0x1F_FFFF;
             }
             let mut i = one_third * 3;
             while i + 2 < count {

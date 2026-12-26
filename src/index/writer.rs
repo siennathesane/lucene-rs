@@ -374,10 +374,7 @@ impl IndexWriter {
                 state
                     .commits
                     .push(crate::index::commit::IndexCommit::from_infos_with(
-                        &w.dir,
-                        g,
-                        &infos,
-                        &written,
+                        &w.dir, g, &infos, &written,
                     ));
                 for (name, files) in written {
                     state.segment_files.entry(name).or_insert(files);
@@ -559,6 +556,9 @@ impl IndexWriter {
         }
         let name = state.infos.new_segment_name();
         let buffer = std::mem::replace(&mut b.buffer, DocumentsBuffer::new());
+        if std::env::var_os("FLUSH_DBG").is_some() {
+            eprintln!("flush_one_buffer {name}");
+        }
         let info = buffer.flush(dir, name.clone(), &infos, index_sort)?;
         for f in info.fields.iter() {
             state.field_infos.insert(f.clone())?;

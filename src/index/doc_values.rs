@@ -199,6 +199,53 @@ pub(crate) const fn unsortable_f64_bits(sortable: u64) -> u64 {
     }
 }
 
+/// Zigzags a signed delta into an unsigned value.
+const fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+/// Inverse of [`zigzag`].
+const fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Flat values of a numeric column as u64 (`i64` cast or `f64` bits).
+const fn numeric_bits(kind: DocValuesType, v: &SortValue) -> u64 {
+    match (kind, v) {
+        (DocValuesType::I64, SortValue::I64(x)) => *x as u64,
+        (DocValuesType::F64, SortValue::F64(x)) => x.to_bits(),
+        _ => 0,
+    }
+}
+
+fn encode_column(out: &mut Out, plan: &ColumnPlan, max_doc: u32) -> Result<()> {
+    if u32_from(plan.values.len(), "doc values")? != max_doc {
+        return Err(corrupt("doc values column does not cover the segment"));
+    }
+    let style = match plan.kind {
+        DocValuesType::I64 | DocValuesType::F64 => STYLE_NUMERIC,
+        DocValuesType::Keyword | DocValuesType::Binary => STYLE_DICT,
+    };
+    // Dictionary rows collapse duplicate terms into distinct ascending ordinals (Lucene
+    // SortedSet semantics), so counts describe the deduplicated rows.
+    let dict: Vec<&[u8]> = if style == STYLE_DICT {
+        let mut dict: Vec<&[u8]> = Vec::new();
+        for v in plan.values.iter().flatten() {
+            let bytes: &[u8] = match v {
+                SortValue::Keyword(s) => s.as_bytes(),
+                SortValue::Binary(b) => b,
+                _ => continue,
+            };
+            if let Err(pos) = dict.binary_search(&bytes) {
+                dict.insert(pos, bytes);
+            }
+        }
+        dict
+    } else {
+        !sortable
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Column parsing and views (v3)
 // ---------------------------------------------------------------------------
