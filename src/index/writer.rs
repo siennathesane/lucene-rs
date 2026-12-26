@@ -360,48 +360,28 @@ impl IndexWriter {
             // IndexFileDeleter + onInit); cleanup then honors the policy's flags
             let mut max_del_gen = 0u64;
             for g in crate::index::commit::all_commit_generations(&w.dir)? {
-                // the exact per-segment file lists live in the commit point:
-                // the segment's base files ride its .si, the commit-specific
-                // deletions and updates its segments_N entry — restore both so
-                // cleanup keeps exactly what each commit references (the
-                // in-memory lists of the current session take precedence)
+                // the exact per-segment file lists live in the commit point's
+                // segments_N; restore them so cleanup keeps exactly what each
+                // commit references (the in-memory lists of the current session
+                // take precedence)
                 let mut written = std::collections::HashMap::new();
-                let mut max_soft_gen = 0u64;
                 if let Ok(lucene) = crate::index::lucene::read_segments_n(&w.dir, g) {
-                    for s in &lucene.segments {
-                        let mut files = crate::index::lucene::read_si_files(&w.dir, &s.name)
-                            .unwrap_or_default();
-                        for f in &s.files {
-                            if !files.contains(f) {
-                                files.push(f.clone());
-                            }
-                        }
-                        max_del_gen = max_del_gen.max(u64::try_from(s.del_gen).unwrap_or(0));
-                        max_soft_gen = max_soft_gen.max(
-                            crate::index::segment::soft_del_gen_from_files(&s.name, &files),
-                        );
-                        written.insert(s.name.clone(), files);
+                    for s in lucene.segments {
+                        written.insert(s.name.clone(), s.files);
                     }
                 }
-                let mut infos = SegmentInfos::read(&w.dir, g)?;
-                for s in &mut infos.segments {
-                    // the in-memory infos gain the restore-worthy file lists and
-                    // the commit-referenced soft-delete generation
-                    if let Some(files) = written.get(&s.name) {
-                        s.files = files.clone();
-                        s.soft_del_gen =
-                            crate::index::segment::soft_del_gen_from_files(&s.name, files);
-                    }
-                }
+                let infos = SegmentInfos::read(&w.dir, g)?;
                 state
                     .commits
                     .push(crate::index::commit::IndexCommit::from_infos_with(
-                        &w.dir, g, &infos, &written,
+                        &w.dir,
+                        g,
+                        &infos,
+                        &written,
                     ));
                 for (name, files) in written {
                     state.segment_files.entry(name).or_insert(files);
                 }
-                let _ = max_soft_gen;
             }
             // retained commits may reference deletion generations above the
             // newest segments list: never reuse one
