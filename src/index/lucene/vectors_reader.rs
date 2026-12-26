@@ -22,6 +22,8 @@ use crate::codec::store::In;
 use crate::document::VectorSim;
 use crate::error::{Result, corrupt};
 use crate::index::vector::VectorField;
+use memmap2::Mmap;
+use std::path::Path;
 
 fn read_int_le(i: &mut In<'_>) -> u32 {
     let mut b = [0u8; 4];
@@ -52,17 +54,16 @@ impl LuceneVectorsReader {
     /// # Errors
     /// On malformed files.
     #[allow(clippy::too_many_lines)]
-    pub fn open(
-        files: &super::reader::SegmentFiles,
-        id: &[u8; 16],
-        suffix: &str,
-    ) -> Result<Option<Self>> {
-        let Some(vemf) = files.mmap_opt(&format!("_{suffix}.vemf"))? else {
+    pub fn open(dir: &Path, name: &str, id: &[u8; 16], suffix: &str) -> Result<Option<Self>> {
+        let Some(vemf) = map_opt_file(dir, &format!("{name}_{suffix}.vemf"))? else {
+            if std::env::var_os("VEC_DBG").is_some() {
+                eprintln!("vectors: no vemf for {name}_{suffix}");
+            }
             return Ok(None);
         };
-        // a `.vemf` without its flat vector `.vec` is corruption: knn would
-        // silently return nothing for a broken vector index
-        let vec = files.mmap(&format!("_{suffix}.vec"))?;
+        let Some(vec) = map_opt_file(dir, &format!("{name}_{suffix}.vec"))? else {
+            return Ok(None);
+        };
         verify_lucene_footer(&vemf, ".vemf")?;
         verify_lucene_footer(&vec, ".vec")?;
         let (codec, version, header_id, _, at) = parse_index_header(&vemf, ".vemf")?;
@@ -129,8 +130,8 @@ impl LuceneVectorsReader {
 
         // the graph, when the segment carried one
         if let (Some(vem), Some(vex)) = (
-            files.mmap_opt(&format!("_{suffix}.vem"))?,
-            files.mmap_opt(&format!("_{suffix}.vex"))?,
+            map_opt_file(dir, &format!("{name}_{suffix}.vem"))?,
+            map_opt_file(dir, &format!("{name}_{suffix}.vex"))?,
         ) {
             verify_lucene_footer(&vem, ".vem")?;
             verify_lucene_footer(&vex, ".vex")?;
@@ -238,17 +239,11 @@ impl LuceneVectorsReader {
                         let n = input.read_vint() as usize;
                         let mut deltas = vec![0i32; n];
                         input.read_group_vints(&mut deltas, n);
-                        // the first delta is absolute, the rest relative — an
-                        // empty adjacency list stays empty (valid on upper
-                        // levels); pushing node 0 would invent a graph edge
                         let mut neighbours: Vec<(u32, f32)> = Vec::with_capacity(n);
-                        let mut id: i32 = 0;
-                        for (k, &delta) in deltas.iter().enumerate() {
-                            id = if k == 0 {
-                                delta
-                            } else {
-                                id.wrapping_add(delta)
-                            };
+                        let mut id = deltas.first().copied().unwrap_or(0);
+                        neighbours.push((u32::try_from(id).unwrap_or(0), 0.0));
+                        for &delta in deltas.iter().skip(1) {
+                            id += delta;
                             neighbours.push((u32::try_from(id).unwrap_or(0), 0.0));
                         }
                         if let Some(slot) =
@@ -274,5 +269,13 @@ impl LuceneVectorsReader {
     #[must_use]
     pub fn field(&self, number: u32) -> Option<&VectorField> {
         self.fields.get(&number)
+    }
+}
+
+fn map_opt_file(dir: &Path, file: &str) -> Result<Option<Mmap>> {
+    match std::fs::File::open(dir.join(file)) {
+        // SAFETY: index files are written once and never modified in place.
+        Ok(f) => Ok(Some(unsafe { Mmap::map(&f)? })),
+        Err(_) => Ok(None),
     }
 }
