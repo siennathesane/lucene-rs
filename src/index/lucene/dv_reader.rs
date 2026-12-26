@@ -24,7 +24,7 @@ use crate::codec::lz4;
 use crate::codec::store::In;
 use crate::document::DocValuesType;
 use crate::error::{Result, corrupt};
-use crate::index::doc_values::{Columns, SortValue, sortable_f64_bits};
+use crate::index::doc_values::{Columns, SortValue, unsortable_f64_bits};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -232,7 +232,13 @@ impl LuceneDvReader {
         // norms live beside the doc values (.nvm/.nvd) but exist without them
         let norms = Self::read_norms(dir, name, id, max_doc)?;
         let Ok(dvm_bytes) = std::fs::read(dir.join(format!("{name}_{suffix}.dvm"))) else {
-            // segments without doc values carry no dv files at all
+            // segments without doc values carry no dv files at all; fields that
+            // DECLARE doc values without them are corruption
+            if fields.iter().any(|f| f.doc_values.is_some()) {
+                return Err(corrupt(
+                    ".dvm: fields declare doc values but the file is missing",
+                ));
+            }
             return Ok(Self {
                 columns: Columns::new(),
                 norms,
@@ -362,7 +368,9 @@ impl LuceneDvReader {
             let num_docs = read_int_le(meta) as usize;
             let addr_start = meta.read_long() as usize;
             let shift = meta.read_vint();
-            Some((MonoReader::parse(meta, num_docs + 1, shift)?, addr_start))
+            let table = MonoReader::parse(meta, num_docs + 1, shift)?;
+            let _addresses_length = meta.read_long();
+            Some((table, addr_start))
         } else {
             None
         };
@@ -450,7 +458,9 @@ impl LuceneDvReader {
         let addresses = if max_length > min_length {
             let addr_start = meta.read_long() as usize;
             let shift = meta.read_vint();
-            Some((MonoReader::parse(meta, num_docs + 1, shift)?, addr_start))
+            let table = MonoReader::parse(meta, num_docs + 1, shift)?;
+            let _addresses_length = meta.read_long();
+            Some((table, addr_start))
         } else {
             None
         };
@@ -614,9 +624,9 @@ impl LuceneDvReader {
             column[at] = values
                 .into_iter()
                 .map(|raw| match info.doc_values {
-                    Some(DocValuesType::F64) => {
-                        SortValue::F64(f64::from_bits(sortable_f64_bits(raw as u64)))
-                    }
+                    Some(DocValuesType::F64) => SortValue::F64(f64::from_bits(
+                        crate::index::doc_values::unsortable_f64_bits(raw as u64),
+                    )),
                     _ => SortValue::I64(raw),
                 })
                 .collect();
