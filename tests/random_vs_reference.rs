@@ -529,11 +529,11 @@ fn unordered_near_matches(sub: &[Vec<SpanMatch>], slop: u32) -> Vec<SpanMatch> {
 fn build_index(dir: &std::path::Path, docs: &[RefDoc], rng: &mut Rng) {
     let config = IndexWriterConfig::new(WhitespaceAnalyzer)
         .max_buffered_docs(97)
-        .merge_policy(LogMergePolicy {
+        .merge_policy(lucene_rs::index::merge::MergePolicy::Log(LogMergePolicy {
             merge_factor: 4,
             min_merge_docs: 50,
             max_merge_docs: u32::MAX,
-        });
+        }));
     let w = IndexWriter::open(dir, config).unwrap();
     for (i, d) in docs.iter().enumerate() {
         let mut doc = Document::new()

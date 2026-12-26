@@ -26,7 +26,7 @@ pub use deletion::{
 };
 pub use field_infos::{FieldInfo, FieldInfos};
 pub use live_docs::LiveDocs;
-pub use merge::LogMergePolicy;
+pub use merge::{LogMergePolicy, MergePolicy, SegStat, TieredMergePolicy};
 pub use reader::{CollectionStats, DirectoryReader, TermStats};
 pub use segment::{FieldStats, SegmentInfo, SegmentReader};
 pub use writer::{IndexWriter, IndexWriterConfig, OpenMode, SoftDeletesPolicy};
