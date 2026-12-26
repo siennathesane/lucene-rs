@@ -540,7 +540,8 @@ fn parse_node(tip: &[u8], at: usize) -> Result<(Option<TrieOutput>, Children)> {
             let has_out = header & (1 << 5) != 0;
             let enc_bytes = (((header >> 6) & 7) as usize) + 1;
             let strategy = (header >> 9) & 3;
-            let strat_bytes = (((header >> 11) & 3) as usize) + 1;
+            // the strategy byte count rides bits 11-15: up to 32 bytes
+            let strat_bytes = (((header >> 11) & 31) as usize) + 1;
             let min_label = ((header >> 16) & 0xFF) as u8;
             pos = at + 3;
             // layout: [encoded output][childCount (only with floors)][strategy]

@@ -102,6 +102,7 @@ fn concurrent_writers_and_nrt_visibility() {
     // commit publishes; a plain DirectoryReader::open sees it too
     w.commit().unwrap();
     let committed = DirectoryReader::open(dir.path()).unwrap();
+    committed.check_integrity().unwrap();
     assert_eq!(
         IndexSearcher::new(committed)
             .count(&Query::MatchAll)
