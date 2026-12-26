@@ -4,7 +4,7 @@
 use crate::codec::store::In;
 use crate::error::{Error, Result, corrupt};
 use crate::index::codec_util::{check_header, read_string, verify_checksum};
-use crate::index::lucene::dv_suffix;
+use crate::index::segment::{EXTENSIONS, live_docs_file, soft_deletes_file};
 use crate::num::usize_from;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
