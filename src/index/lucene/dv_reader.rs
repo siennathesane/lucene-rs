@@ -24,9 +24,16 @@ use crate::codec::lz4;
 use crate::codec::store::In;
 use crate::document::DocValuesType;
 use crate::error::{Result, corrupt};
-use crate::index::doc_values::{Columns, SortValue};
+use crate::index::doc_values::{Columns, SortValue, sortable_f64_bits};
 use memmap2::Mmap;
 use std::collections::HashMap;
+use std::path::Path;
+
+fn map(dir: &Path, file: &str) -> Result<Mmap> {
+    let f = std::fs::File::open(dir.join(file))?;
+    // SAFETY: index files are written once and never modified in place.
+    Ok(unsafe { Mmap::map(&f)? })
+}
 
 fn read_int_le(i: &mut In<'_>) -> i32 {
     let b = i.data.get(i.pos..i.pos + 4).unwrap_or(&[]);
@@ -46,6 +53,14 @@ fn read_short_le(i: &mut In<'_>) -> u16 {
     u16::from_le_bytes(<[u8; 2]>::try_from(b).unwrap_or([0; 2]))
 }
 
+fn map_opt(dir: &Path, file: &str) -> Result<Option<Mmap>> {
+    match std::fs::File::open(dir.join(file)) {
+        // SAFETY: index files are written once and never modified in place.
+        Ok(f) => Ok(Some(unsafe { Mmap::map(&f)? })),
+        Err(_) => Ok(None),
+    }
+}
+
 const DISI_BLOCK_SIZE: usize = 65536;
 const DISI_MAX_ARRAY_LENGTH: usize = (1 << 12) - 1;
 const DISI_SENTINEL_BLOCK: usize = (i32::MAX as usize) >> 16;
@@ -59,7 +74,7 @@ const REVERSE_INDEX_SHIFT: u32 = 10;
 const DM_META_BYTES: usize = 21;
 
 /// LSB-first `DirectWriter` bit reads.
-pub fn read_direct_bits(data: &[u8], start: usize, index: usize, bits: u32) -> Result<u64> {
+fn read_direct_bits(data: &[u8], start: usize, index: usize, bits: u32) -> Result<u64> {
     let mut value = 0u64;
     let mut bitpos = start * 8 + index * bits as usize;
     let mut left = bits;
@@ -207,29 +222,22 @@ impl LuceneDvReader {
     /// # Errors
     /// On malformed files.
     pub fn open(
-        files: &super::reader::SegmentFiles,
+        dir: &Path,
+        name: &str,
         id: &[u8; 16],
         suffix: &str,
         fields: &crate::index::field_infos::FieldInfos,
         max_doc: u32,
     ) -> Result<Self> {
-        // norms live beside the doc values (.nvm/.nvd) but exist without them
-        let norms = Self::read_norms(files, id, max_doc)?;
-        let Some(dvm_bytes) = files.read_opt(&format!("_{suffix}.dvm"))? else {
-            // segments without doc values carry no dv files at all; fields that
-            // DECLARE doc values without them are corruption
-            if fields.iter().any(|f| f.doc_values.is_some()) {
-                return Err(corrupt(
-                    ".dvm: fields declare doc values but the file is missing",
-                ));
-            }
+        let Ok(dvm_bytes) = std::fs::read(dir.join(format!("{name}_{suffix}.dvm"))) else {
+            // segments without doc values carry no dv files at all
             return Ok(Self {
                 columns: Columns::new(),
-                norms,
+                norms: HashMap::new(),
             });
         };
-        let dvd = files.mmap(&format!("_{suffix}.dvd"))?;
-        let dvp = files.mmap_opt(&format!("_{suffix}.dvp"))?;
+        let dvd = map(dir, &format!("{name}_{suffix}.dvd"))?;
+        let dvp = map_opt(dir, &format!("{name}_{suffix}.dvp"))?;
         verify_lucene_footer(&dvm_bytes, ".dvm")?;
         verify_lucene_footer(&dvd, ".dvd")?;
         let (codec, _, header_id, _, start) = parse_index_header(&dvm_bytes, ".dvm")?;
@@ -288,17 +296,22 @@ impl LuceneDvReader {
                     }
                     column
                 }
-                // SORTED_NUMERIC — the f64 attribute applies to multi-valued
-                // columns exactly as it does to single-valued ones
-                4 => Self::column_i64(
-                    Self::numeric_entry(&mut meta, dvd_view, disi_data, max_doc, true)?,
-                    info,
-                    max,
-                ),
+                4 => {
+                    let rows = Self::numeric_entry(&mut meta, dvd_view, disi_data, max_doc, true)?;
+                    let mut column = vec![Vec::new(); max];
+                    for (doc, values) in rows {
+                        let at = usize::try_from(doc).unwrap_or(usize::MAX);
+                        if at < max {
+                            column[at] = values.into_iter().map(SortValue::I64).collect();
+                        }
+                    }
+                    column
+                }
                 v => return Err(corrupt(format!(".dvm: bad entry type {v}"))),
             };
             columns.insert(number, column);
         }
+        let norms = Self::read_norms(dir, name, id, max_doc)?;
         Ok(Self { columns, norms })
     }
 
@@ -344,19 +357,11 @@ impl LuceneDvReader {
         let values_length = meta.read_long() as usize;
         let jump_table_offset = meta.read_long() as i64;
         let _ = values_length;
-        // the multi layout always carries numDocsWithField after the value
-        // entry; the address table follows only when documents have >1 value
-        let addresses = if multi {
-            let num_docs_with_field = read_int_le(meta) as usize;
-            if num_values > num_docs_with_field as u64 {
-                let addr_start = meta.read_long() as usize;
-                let shift = meta.read_vint();
-                let table = MonoReader::parse(meta, num_docs_with_field + 1, shift)?;
-                let _addresses_length = meta.read_long();
-                Some((table, addr_start))
-            } else {
-                None
-            }
+        let addresses = if multi && num_values > u64::from(docs.len() as u32) {
+            let num_docs = read_int_le(meta) as usize;
+            let addr_start = meta.read_long() as usize;
+            let shift = meta.read_vint();
+            Some((MonoReader::parse(meta, num_docs + 1, shift)?, addr_start))
         } else {
             None
         };
@@ -444,21 +449,17 @@ impl LuceneDvReader {
         let addresses = if max_length > min_length {
             let addr_start = meta.read_long() as usize;
             let shift = meta.read_vint();
-            let table = MonoReader::parse(meta, num_docs + 1, shift)?;
-            let _addresses_length = meta.read_long();
-            Some((table, addr_start))
+            Some((MonoReader::parse(meta, num_docs + 1, shift)?, addr_start))
         } else {
             None
         };
         let mut column = vec![Vec::new(); max];
         let mut at = 0usize;
-        for (ord, doc) in docs.into_iter().enumerate() {
-            // the address table is indexed by doc-with-value ordinal and holds
-            // cumulative byte offsets — track the two separately
+        for doc in docs {
             let len = addresses.as_ref().map_or(min_length, |(table, base)| {
                 usize::try_from(
-                    table.get(ord + 1, data, *base).unwrap_or(0)
-                        - table.get(ord, data, *base).unwrap_or(0),
+                    table.get(at + 1, data, *base).unwrap_or(0)
+                        - table.get(at, data, *base).unwrap_or(0),
                 )
                 .unwrap_or(0)
             });
@@ -489,11 +490,10 @@ impl LuceneDvReader {
         let _max_length = read_int_le(meta);
         let _max_block_length = read_int_le(meta);
         let terms_start = meta.read_long() as usize;
-        let terms_len = meta.read_long();
+        let _terms_len = meta.read_long();
         let addr_start = meta.read_long() as usize;
         let _addr_len = meta.read_long();
         let mut terms = Vec::with_capacity(size);
-        let mut decompressed;
         for block in 0..num_blocks {
             // block addresses are relative to the terms data; their packed bits
             // live in the address region (the DM offsets are relative to it)
@@ -502,22 +502,12 @@ impl LuceneDvReader {
             let mut input = In::new(data, at);
             let first_len = input.read_vint() as usize;
             let first = take_bytes(&mut input, first_len)?.to_vec();
-            // Lucene's decompressBlock: the length marker rides only when bytes
-            // remain past the first term (`offset < termsDataLength - 1`) — a
-            // block holding just its dictionary term (e.g. the lone empty
-            // keyword) carries none
-            let in_region = (input.pos - terms_start) as u64;
-            let compressed: &[u8] = if terms_len.checked_sub(1).is_some_and(|t| in_region < t) {
-                let uncompressed = input.read_vint() as usize;
-                // the first term rides uncompressed ahead of the compressed suffix
-                // stream and seeds its LZ4 window as the preset dictionary
-                decompressed =
-                    lz4::decompress_with_dict(&input.data[input.pos..], uncompressed, &first)
-                        .map_err(|e| corrupt(format!(".dvd: terms LZ4: {e:?}")))?;
-                &decompressed
-            } else {
-                &[]
-            };
+            let uncompressed = input.read_vint() as usize;
+            // the first term rides uncompressed ahead of the compressed suffix
+            // stream and seeds its LZ4 window as the preset dictionary
+            let compressed =
+                lz4::decompress_with_dict(&input.data[input.pos..], uncompressed, &first)
+                    .map_err(|e| corrupt(format!(".dvd: terms LZ4: {e:?}")))?;
             terms.push(first.clone());
             let mut previous = first;
             let mut at = 0usize;
@@ -623,9 +613,9 @@ impl LuceneDvReader {
             column[at] = values
                 .into_iter()
                 .map(|raw| match info.doc_values {
-                    Some(DocValuesType::F64) => SortValue::F64(f64::from_bits(
-                        crate::index::doc_values::unsortable_f64_bits(raw as u64),
-                    )),
+                    Some(DocValuesType::F64) => {
+                        SortValue::F64(f64::from_bits(sortable_f64_bits(raw as u64)))
+                    }
                     _ => SortValue::I64(raw),
                 })
                 .collect();
@@ -639,14 +629,15 @@ impl LuceneDvReader {
     /// # Errors
     /// On malformed files.
     fn read_norms(
-        files: &super::reader::SegmentFiles,
+        dir: &Path,
+        name: &str,
         id: &[u8; 16],
         max_doc: u32,
     ) -> Result<HashMap<u32, Vec<u8>>> {
-        let Some(nvm_bytes) = files.read_opt(".nvm")? else {
+        let Ok(nvm_bytes) = std::fs::read(dir.join(format!("{name}.nvm"))) else {
             return Ok(HashMap::new());
         };
-        let nvd = files.mmap(".nvd")?;
+        let nvd = map(dir, &format!("{name}.nvd"))?;
         verify_lucene_footer(&nvm_bytes, ".nvm")?;
         verify_lucene_footer(&nvd, ".nvd")?;
         let (codec, _, header_id, _, start) = parse_index_header(&nvm_bytes, ".nvm")?;
