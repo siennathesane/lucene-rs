@@ -465,8 +465,7 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return Vec::new();
         };
-        data
-            .iter_terms(info.number)
+        data.iter_terms(info.number)
             .into_iter()
             .filter(|(term, _)| aut.run(term))
             .collect()
