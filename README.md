@@ -29,7 +29,8 @@ actually runs, check the answers are identical, then time both.
 ## New in 10.6.1
 
 Typed numeric ranges, single-value and multi-valued doc values, field sorting and stateless
-`search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, HNSW vector search,
+`search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, span queries (near
+with slop and ordering constraints, or, first), HNSW vector search,
 sloppy phrases, LZ4-compressed stored fields, highlighting, soft deletes with recovery
 reads, index-time sorting, commit snapshots with deletion policies, per-thread concurrent
 indexing with NRT readers, and concurrent segment search.
@@ -121,7 +122,7 @@ lucene-rs check  ./idx                                          # verify every c
 | `search::bulk` | `BatchScoreBulkScorer`, `MaxScoreBulkScorer`, `BlockMaxConjunctionBulkScorer`, `ScorerUtil` |
 | `search::collector` | `TopScoreDocCollector` (exact hit counts up to 1,000, then dynamic pruning), sort and `search_after` collectors |
 | `search::scorer` | `ConjunctionScorer`, `DisjunctionSumScorer`, `ReqExclScorer`, `ReqOptSumScorer`, exact `PhraseScorer` |
-| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery` (+ slop), `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
+| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery` (+ slop), `SpanQuery` (near/or/first), `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
 | `automaton` | `LevenshteinAutomata` (with transpositions), wildcard/regexp compilation; `FieldTerms::intersect` seeks the block index by automaton |
 | `index::points` | BKD-style 1-D numeric points with whole-leaf counting |
 | `index::vector` | HNSW graph search (Lucene's diversity heuristic) |
