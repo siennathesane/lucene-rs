@@ -569,6 +569,8 @@ pub fn liv_image(id: &[u8; 16], del_gen: u64, words: &[u64]) -> Vec<u8> {
 pub struct LuceneSegmentData {
     stored: LuceneStoredReader,
     pub(crate) terms: LuceneTermsReader,
+    /// Doc values and norms, materialized at open.
+    pub(crate) dv: LuceneDvReader,
 }
 
 impl LuceneSegmentData {
@@ -603,7 +605,8 @@ impl LuceneSegmentData {
             files: si.files,
         };
         let stored = LuceneStoredReader::open(dir, name, &si.id, si.max_doc)?;
-        Ok((info, Self { stored, terms }))
+        let dv = LuceneDvReader::open(dir, name, &si.id, &dv_suffix(0), &info.fields, si.max_doc)?;
+        Ok((info, Self { stored, terms, dv }))
     }
 
     /// One document's stored fields as a native-format record.
@@ -626,6 +629,18 @@ impl LuceneSegmentData {
     #[must_use]
     pub fn terms_field(&self, number: u32) -> Option<&LuceneFieldTerms> {
         self.terms.field(number)
+    }
+
+    /// The decoded doc values column of a field.
+    #[must_use]
+    pub fn dv_column(&self, number: u32) -> Option<&[Vec<crate::index::doc_values::SortValue>]> {
+        self.dv.columns.get(&number).map(Vec::as_slice)
+    }
+
+    /// The field's decoded norms.
+    #[must_use]
+    pub fn norms(&self, number: u32) -> Option<&[u8]> {
+        self.dv.norms(number)
     }
 
     /// Looks up a term's postings state.

@@ -32,6 +32,7 @@ use std::io::Write as IoWrite;
 use std::path::Path;
 
 pub(crate) mod doc_values;
+pub(crate) mod dv_reader;
 pub(crate) mod points;
 pub(crate) mod postings;
 pub(crate) mod reader;
@@ -42,6 +43,7 @@ pub(crate) mod terms_reader;
 pub(crate) mod vectors;
 
 pub(crate) use doc_values::*;
+pub(crate) use dv_reader::LuceneDvReader;
 pub(crate) use points::*;
 pub(crate) use postings::*;
 pub(crate) use reader::*;

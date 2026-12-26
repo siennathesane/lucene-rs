@@ -716,6 +716,10 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<Vec<u32>> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene points reader lands with the #45 card
+            return None;
+        }
         let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         let view = crate::index::points::PointsView::new(layout, data);
@@ -760,6 +764,10 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<u64> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene points reader lands with the #45 card
+            return None;
+        }
         let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         let view = crate::index::points::PointsView::new(layout, data);
@@ -788,6 +796,10 @@ impl SegmentReader {
 
     /// Per-document point values of `field` (ascending), for merges.
     pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene points_rows reader lands with the #45 card
+            return None;
+        }
         let (data, layouts) = self.native().pts.as_ref()?;
         let layout = layouts.get(&self.info.fields.get(field)?.number)?;
         Some(crate::index::points::PointsView::new(layout, data).rows(self.info.max_doc))
@@ -795,9 +807,9 @@ impl SegmentReader {
 
     /// Key access over a field's column, in either storage generation.
     pub(crate) fn column_keys(&self, field: &str) -> Option<ColumnKeys<'_>> {
-        if let SegmentData::Lucene(_) = &self.data {
-            // the Lucene doc values reader lands with the #44 card
-            return None;
+        if let SegmentData::Lucene(data) = &self.data {
+            let info = self.info.fields.get(field)?;
+            return data.dv_column(info.number).map(ColumnKeys::Ram);
         }
         let number = self.info.fields.get(field)?.number;
         match &self.native().dv {
@@ -828,6 +840,10 @@ impl SegmentReader {
 
     /// Segment-local IDs of documents carrying at least one value for `field`.
     pub(crate) fn docs_with_value(&self, field: &str) -> Vec<u32> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene docs_with_value reader lands with the #45 card
+            return Vec::new();
+        }
         let Some(number) = self.info.fields.get(field).map(|f| f.number) else {
             return Vec::new();
         };
@@ -854,6 +870,38 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Vec<u32> {
+        // Lucene segments keep columns in RAM: the range scan walks them
+        if let SegmentData::Lucene(data) = &self.data {
+            let Some(info) = self.info.fields.get(field) else {
+                return Vec::new();
+            };
+            let Some(column) = data.dv_column(info.number) else {
+                return Vec::new();
+            };
+            let in_range = |v: &SortValue| -> bool {
+                let lower_ok = match lower {
+                    std::ops::Bound::Unbounded => true,
+                    std::ops::Bound::Included(b) => v.compare(b) != std::cmp::Ordering::Less,
+                    std::ops::Bound::Excluded(b) => v.compare(b) == std::cmp::Ordering::Greater,
+                };
+                let upper_ok = match upper {
+                    std::ops::Bound::Unbounded => true,
+                    std::ops::Bound::Included(b) => v.compare(b) != std::cmp::Ordering::Greater,
+                    std::ops::Bound::Excluded(b) => v.compare(b) == std::cmp::Ordering::Less,
+                };
+                lower_ok && upper_ok
+            };
+            return column
+                .iter()
+                .enumerate()
+                .filter_map(|(doc, values)| {
+                    values
+                        .iter()
+                        .any(in_range)
+                        .then_some(u32::try_from(doc).unwrap_or(u32::MAX))
+                })
+                .collect();
+        }
         self.info
             .fields
             .get(field)
@@ -940,6 +988,10 @@ impl SegmentReader {
     }
 
     pub(crate) fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
+        if let SegmentData::Lucene(_) = &self.data {
+            // the Lucene terms_iter reader lands with the #45 card
+            return None;
+        }
         Some(self.field_terms(number)?.cursor(&self.native().tim))
     }
 
@@ -988,9 +1040,8 @@ impl SegmentReader {
     /// One norm byte per document, if the field has norms.
     #[must_use]
     pub fn norms(&self, number: u32) -> Option<&[u8]> {
-        if let SegmentData::Lucene(_) = &self.data {
-            // the Lucene norms reader lands with the #44 card
-            return None;
+        if let SegmentData::Lucene(data) = &self.data {
+            return data.norms(number);
         }
         self.native().nrm.get(norms_range(
             self.info.field_stats(number)?,

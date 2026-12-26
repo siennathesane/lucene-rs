@@ -59,8 +59,7 @@ pub struct IndexWriterConfig {
     /// User data carried into the next commit (Lucene's live commit data).
     pub commit_user_data: std::collections::BTreeMap<String, String>,
     /// Which on-disk format this writer produces (native by default; the Apache
-    /// Lucene 10.6.1 formats are under construction — see
-    /// [`crate::index::lucene_writer`]).
+    /// Lucene 10.6.1 formats land on the compat branch).
     pub write_format: crate::index::lucene::WriteFormat,
 }
 

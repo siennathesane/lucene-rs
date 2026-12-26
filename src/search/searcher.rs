@@ -141,7 +141,7 @@ impl IndexSearcher {
     }
 
     /// The segment's knn vector field, for brute-force scoring in tools
-    /// ([`lucene_rs::index::vector::VectorField::search`] is the graph search).
+    /// (`VectorField::search` is the graph search).
     #[must_use]
     pub fn vector_field(&self, field: &str) -> Option<&crate::index::vector::VectorField> {
         self.reader
@@ -158,6 +158,16 @@ impl IndexSearcher {
             .locate(doc)
             .map(|(seg, local)| seg.all_values(field, local))
             .unwrap_or_default()
+    }
+
+    /// The stored BM25 norm byte of an indexed field for one document — Lucene's
+    /// `getNormValues` view, `None` when the field carries no norms.
+    #[must_use]
+    pub fn norm(&self, doc: u32, field: &str) -> Option<u8> {
+        let (seg, local) = self.reader.locate(doc)?;
+        let number = seg.field_infos().get(field)?.number;
+        seg.norms(number)
+            .and_then(|norms| norms.get(usize::try_from(local).ok()?).copied())
     }
 
     pub(super) fn create_weight(&self, q: &Query, boost: f32) -> Weight {
