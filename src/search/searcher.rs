@@ -13,6 +13,7 @@ use crate::search::scorer::{
     BoxScorer, ConjunctionScorer, ConstantScorer, DisjunctionScorer, MatchAllScorer, PhraseScorer,
     ReqExclScorer, ReqOptScorer,
 };
+use crate::search::span::span_scorer;
 use crate::search::term_scorer::TermScorer;
 use crate::sim::{Bm25, avg_field_length, idf, idf_sum};
 use std::ops::Bound;
@@ -86,6 +87,12 @@ pub(super) enum Weight {
         terms: Vec<(Vec<u8>, u32)>,
         sim: Option<Bm25>,
         slop: u32,
+    },
+    /// Span queries (near/or/first) over the positions tier.
+    Span {
+        field: String,
+        query: crate::search::span::SpanQuery,
+        sim: Option<Bm25>,
     },
     MatchAll {
         score: f32,
@@ -212,18 +219,7 @@ impl IndexSearcher {
                 k: *k,
             },
             Query::Term(term) => {
-                let field = term.field.as_str();
-                let sim = match (
-                    self.reader.collection_stats(field),
-                    self.reader.term_stats(field, &term.bytes),
-                ) {
-                    (Some(c), Some(t)) => Some(Bm25::new(
-                        boost,
-                        idf(t.doc_freq, c.doc_count),
-                        avg_field_length(c.sum_total_term_freq, c.doc_count),
-                    )),
-                    _ => None,
-                };
+                let sim = term_similarity(&self.reader, &term.field, &term.bytes, boost);
                 Weight::Term {
                     term: term.clone(),
                     sim,
@@ -262,6 +258,11 @@ impl IndexSearcher {
                     slop: p.slop,
                 }
             }
+            Query::Span { field, query } => Weight::Span {
+                field: field.clone(),
+                query: query.clone(),
+                sim: span_similarity(&self.reader, field, query, boost),
+            },
             Query::Boost(inner, b) => self.create_weight(inner, boost * b),
             Query::ConstantScore(inner) => Weight::ConstantScore {
                 inner: Box::new(self.create_weight(inner, 0.0)),
@@ -474,6 +475,56 @@ impl IndexSearcher {
         }
         Ok(total)
     }
+}
+
+/// Single-term similarity over the field's collection statistics (Lucene's
+/// `TermWeight` statistics).
+fn term_similarity(
+    reader: &DirectoryReader,
+    field: &str,
+    bytes: &[u8],
+    boost: f32,
+) -> Option<Bm25> {
+    match (
+        reader.collection_stats(field),
+        reader.term_stats(field, bytes),
+    ) {
+        (Some(c), Some(t)) => Some(Bm25::new(
+            boost,
+            idf(t.doc_freq, c.doc_count),
+            avg_field_length(c.sum_total_term_freq, c.doc_count),
+        )),
+        _ => None,
+    }
+}
+
+/// Span weight similarity: the summed idf of the distinct leaf terms with postings,
+/// over the field's collection statistics (Lucene's `SpanWeight.buildSimWeight`).
+fn span_similarity(
+    reader: &DirectoryReader,
+    field: &str,
+    query: &crate::search::span::SpanQuery,
+    boost: f32,
+) -> Option<Bm25> {
+    let c = reader.collection_stats(field)?;
+    let stats: Vec<_> = query
+        .leaf_terms()
+        .iter()
+        .map(|t| reader.term_stats(field, t))
+        .collect();
+    let idfs: Vec<f32> = stats
+        .iter()
+        .filter_map(|s| s.as_ref())
+        .filter(|s| s.doc_freq > 0)
+        .map(|s| idf(s.doc_freq, c.doc_count))
+        .collect();
+    (!idfs.is_empty()).then(|| {
+        Bm25::new(
+            boost,
+            idf_sum(idfs),
+            avg_field_length(c.sum_total_term_freq, c.doc_count),
+        )
+    })
 }
 
 fn term_scorer<'a>(
@@ -784,6 +835,9 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             slop,
         } => phrase_scorer(seg, field, terms, sim.as_ref(), *slop)?
             .map(|s| -> BoxScorer { Box::new(s) }),
+        Weight::Span { field, query, sim } => {
+            span_scorer(seg, field, query, sim.as_ref())?.map(|s| -> BoxScorer { Box::new(s) })
+        }
         Weight::Boolean {
             clauses,
             min_should_match,
