@@ -78,71 +78,107 @@ public class LuceneGate {
         System.out.println("stored=" + corpus.size());
       }
 
-      // norms: quantized token count per doc (intToByte4), when the field has them
-      org.apache.lucene.index.NumericDocValues norms =
-          reader.leaves().get(0).reader().getNormValues(field);
-      if (norms != null) {
-        for (int d = 0; d < corpus.size(); d++) {
+      // norms: quantized token count per doc (intToByte4), when the field has
+      // them; every leaf is checked (multi-segment indexes have no single leaf
+      // holding the whole corpus)
+      int normChecked = 0;
+      for (var leaf : reader.leaves()) {
+        org.apache.lucene.index.NumericDocValues norms =
+            leaf.reader().getNormValues(field);
+        if (norms == null) {
+          continue;
+        }
+        for (int d = 0; d < leaf.reader().maxDoc(); d++) {
           if (norms.nextDoc() != d) {
-            throw new AssertionError("norms: expected doc " + d + " got " + norms.docID());
+            throw new AssertionError("norms: expected leaf doc " + d + " got " + norms.docID());
           }
-          int tokens = corpus.get(d).isBlank() ? 0 : corpus.get(d).split("\\s+").length;
+          int global = leaf.docBase + d;
+          int tokens = corpus.get(global).isBlank() ? 0 : corpus.get(global).split("\\s+").length;
           byte want = org.apache.lucene.util.SmallFloat.intToByte4(tokens);
           if (norms.longValue() != (want & 0xFFL)) {
-            throw new AssertionError("norms: doc " + d + " norm " + norms.longValue()
+            throw new AssertionError("norms: doc " + global + " norm " + norms.longValue()
                 + " expected " + (want & 0xFFL));
           }
+          normChecked++;
         }
-        System.out.println("norms=" + corpus.size());
+      }
+      if (normChecked > 0) {
+        System.out.println("norms=" + normChecked);
       }
 
       // doc values: numeric "n" must equal the doc index; sorted "tag" must be
       // t{index mod 1000}
-      org.apache.lucene.index.NumericDocValues ndv =
-          reader.leaves().get(0).reader().getNumericDocValues("n");
-      if (ndv != null) {
-        for (int d = 0; d < corpus.size(); d++) {
-          if (ndv.nextDoc() != d) {
-            throw new AssertionError("dv n: expected doc " + d + " got " + ndv.docID());
-          }
-          if (ndv.longValue() != d) {
-            throw new AssertionError("dv n: doc " + d + " value " + ndv.longValue());
-          }
+      int ndvChecked = 0;
+      for (var leaf : reader.leaves()) {
+        org.apache.lucene.index.NumericDocValues ndv =
+            leaf.reader().getNumericDocValues("n");
+        if (ndv == null) {
+          continue;
         }
-        System.out.println("numericDv=" + corpus.size());
-      }
-      org.apache.lucene.index.SortedDocValues sdv =
-          reader.leaves().get(0).reader().getSortedDocValues("tag");
-      if (sdv != null) {
-        for (int d = 0; d < corpus.size(); d++) {
-          if (sdv.nextDoc() != d) {
-            throw new AssertionError("dv tag: expected doc " + d + " got " + sdv.docID());
+        for (int d = 0; d < leaf.reader().maxDoc(); d++) {
+          if (ndv.nextDoc() != d) {
+            throw new AssertionError("dv n: expected leaf doc " + d + " got " + ndv.docID());
           }
-          String want = String.format("t%03d", d % 1000);
+          int global = leaf.docBase + d;
+          if (ndv.longValue() != global) {
+            throw new AssertionError("dv n: doc " + global + " value " + ndv.longValue());
+          }
+          ndvChecked++;
+        }
+      }
+      if (ndvChecked > 0) {
+        System.out.println("numericDv=" + ndvChecked);
+      }
+      int sdvChecked = 0;
+      int sdvOrds = -1;
+      for (var leaf : reader.leaves()) {
+        org.apache.lucene.index.SortedDocValues sdv =
+            leaf.reader().getSortedDocValues("tag");
+        if (sdv == null) {
+          continue;
+        }
+        sdvOrds = sdv.getValueCount();
+        for (int d = 0; d < leaf.reader().maxDoc(); d++) {
+          if (sdv.nextDoc() != d) {
+            throw new AssertionError("dv tag: expected leaf doc " + d + " got " + sdv.docID());
+          }
+          int global = leaf.docBase + d;
+          String want = String.format("t%03d", global % 1000);
           String got = sdv.lookupOrd(sdv.ordValue()).utf8ToString();
           if (!want.equals(got)) {
-            throw new AssertionError("dv tag: doc " + d + " ord " + sdv.ordValue() + " = " + got
+            throw new AssertionError("dv tag: doc " + global + " ord " + sdv.ordValue() + " = " + got
                 + " expected " + want);
           }
+          sdvChecked++;
         }
-        System.out.println("sortedDv=" + sdv.getValueCount());
+      }
+      if (sdvChecked > 0) {
+        System.out.println("sortedDv=" + sdvOrds);
       }
 
       // binary dv: "bin" must be b{index mod 10000}
-      org.apache.lucene.index.BinaryDocValues bdv =
-          reader.leaves().get(0).reader().getBinaryDocValues("bin");
-      if (bdv != null) {
-        for (int d = 0; d < corpus.size(); d++) {
+      int bdvChecked = 0;
+      for (var leaf : reader.leaves()) {
+        org.apache.lucene.index.BinaryDocValues bdv =
+            leaf.reader().getBinaryDocValues("bin");
+        if (bdv == null) {
+          continue;
+        }
+        for (int d = 0; d < leaf.reader().maxDoc(); d++) {
           if (bdv.nextDoc() != d) {
-            throw new AssertionError("dv bin: expected doc " + d + " got " + bdv.docID());
+            throw new AssertionError("dv bin: expected leaf doc " + d + " got " + bdv.docID());
           }
-          String want = String.format("b%04d", d % 10000);
+          int global = leaf.docBase + d;
+          String want = String.format("b%04d", global % 10000);
           String got = bdv.binaryValue().utf8ToString();
           if (!want.equals(got)) {
-            throw new AssertionError("dv bin: doc " + d + " = " + got + " expected " + want);
+            throw new AssertionError("dv bin: doc " + global + " = " + got + " expected " + want);
           }
+          bdvChecked++;
         }
-        System.out.println("binaryDv=" + corpus.size());
+      }
+      if (bdvChecked > 0) {
+        System.out.println("binaryDv=" + bdvChecked);
       }
 
       // points: 1-D field "n" must visit every doc via PointValues.intersect
