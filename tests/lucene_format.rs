@@ -117,3 +117,68 @@ fn term_search_round_trip() {
         .unwrap();
     assert_eq!(phrase, 20, "phrase alpha beta");
 }
+
+#[test]
+fn doc_values_and_norms_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let w = config(dir.path(), OpenMode::Create);
+        for i in 0..90u32 {
+            let mut d = Document::new();
+            d.add(Field::string("id", format!("id{i:02}"), Store::No));
+            d.add(Field::text("body", format!("body number {i}"), Store::No));
+            d.add(Field::numeric_i64("n", i64::from(i), Store::No));
+            d.add(Field::sorted_keyword(
+                "tag",
+                format!("t{:03}", i % 30),
+                Store::No,
+            ));
+            d.add(Field::stored("price", FieldValue::I64(i64::from(i) * 7)));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let reader = DirectoryReader::open(dir.path()).unwrap();
+    let searcher = IndexSearcher::new(reader);
+    // a dv range: n in [10, 19)
+    let range = searcher
+        .count(&Query::I64Range {
+            field: "n".into(),
+            lower: std::ops::Bound::Included(10),
+            upper: std::ops::Bound::Excluded(20),
+        })
+        .unwrap();
+    assert_eq!(range, 10, "dv range count");
+    // doc values sort: by n descending through search_after
+    let sort = Sort::Fields(vec![SortField::new(
+        "n",
+        SortOrder::Desc,
+        MissingValue::Last,
+    )]);
+    let sorted = searcher
+        .search_after(&Query::MatchAll, &sort, 90, None)
+        .unwrap();
+    assert_eq!(sorted.len(), 90);
+    let first_n = sorted[0].sort_values[0].clone();
+    let last_n = sorted[89].sort_values[0].clone();
+    // the reader materializes n as I64 columns
+    assert_eq!(first_n, Some(SortValue::I64(89)), "highest n first");
+    assert_eq!(last_n, Some(SortValue::I64(0)), "lowest n last");
+
+    // sorted dv fields are doc-values only (no postings): read the decoded
+    // keyword column directly for three documents
+    for doc in [0u32, 45, 89] {
+        let values = searcher.doc_values(doc, "tag");
+        assert_eq!(
+            values,
+            vec![SortValue::Keyword(format!("t{:03}", doc % 30))],
+            "tag of doc {doc}"
+        );
+    }
+    // norms: BM25 on a normed field still scores (body is indexed+analyzed)
+    let scored = searcher
+        .search(&Query::Term(Term::new("body", "number")), 90)
+        .unwrap();
+    assert_eq!(scored.total_hits.value, 90);
+    assert!(scored.score_docs[0].score > 0.0);
+}
