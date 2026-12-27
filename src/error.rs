@@ -49,3 +49,33 @@ impl From<std::io::Error> for Error {
 pub fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corrupt(msg.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_and_source_cover_every_variant() {
+        let io = Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(io.to_string(), "I/O error: missing");
+        assert!(std::error::Error::source(&io).is_some());
+        for (err, text) in [
+            (Error::Corrupt("bad".into()), "corrupt index: bad"),
+            (Error::IllegalArgument("no".into()), "illegal argument: no"),
+            (
+                Error::LockObtainFailed("held".into()),
+                "lock obtain failed: held",
+            ),
+            (Error::QueryParse("??".into()), "cannot parse query: ??"),
+            (Error::IndexNotFound("d".into()), "no index found: d"),
+        ] {
+            assert_eq!(err.to_string(), text);
+            assert!(std::error::Error::source(&err).is_none());
+        }
+        assert!(matches!(
+            Error::from(std::io::Error::other("x")),
+            Error::Io(_)
+        ));
+        assert!(matches!(corrupt("c"), Error::Corrupt(m) if m == "c"));
+    }
+}
