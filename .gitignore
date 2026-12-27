@@ -5,6 +5,7 @@ bench/jars/
 bench/src-lucene/
 bench/java/classes/
 bench/results-*.tsv
+bench/results/
 bench/bin/
 __pycache__/
 .env.local
