@@ -36,6 +36,7 @@ pub(crate) mod dv_reader;
 pub(crate) mod points;
 pub(crate) mod points_reader;
 pub(crate) mod postings;
+pub mod quantized;
 pub mod quantizer;
 pub(crate) mod reader;
 pub(crate) mod segment_writer;
