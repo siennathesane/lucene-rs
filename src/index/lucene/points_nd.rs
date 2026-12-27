@@ -772,6 +772,109 @@ mod tests {
     }
 
     #[test]
+    fn leaf_codec_round_trips_small_corpora() {
+        use super::super::points_reader::decode_leaf_nd;
+        use crate::codec::store::In;
+        use crate::index::lucene::reader::parse_index_header;
+
+        #[allow(clippy::expect_used)]
+        let pack = |x: i64, y: i64| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&sortable_i64(x).to_be_bytes());
+            v.extend_from_slice(&sortable_i64(y).to_be_bytes());
+            v
+        };
+        let corpora: Vec<Vec<(Vec<u8>, u32)>> = vec![
+            // three distinct values, all dims distinct
+            vec![(pack(5, 7), 0), (pack(5, 9), 1), (pack(6, 7), 2)],
+            // duplicates across and within dimensions (low cardinality path)
+            vec![(pack(5, 5), 0), (pack(5, 5), 1), (pack(5, 5), 2)],
+            // shared prefixes: values differing only in low bytes
+            vec![
+                (pack(1, 2), 0),
+                (pack(1, 3), 1),
+                (pack(1, 258), 2),
+                (pack(258, 1), 3),
+            ],
+            // mixed magnitudes with negatives
+            vec![(pack(-3, 12), 0), (pack(12, -3), 1), (pack(-3, -3), 2)],
+        ];
+        for points in &corpora {
+            let mut sorted = points.clone();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut w = LucenePointsWriter::new(&[1u8; 16]);
+            write_field_ndims(&mut w, 0, sorted.clone());
+            let files = w.finish();
+            let kdd = &files[0].1;
+            let (_, _, _, _, at) = parse_index_header(kdd, ".kdd").unwrap();
+            let mut input = In::new(kdd, at);
+            let mut out = Vec::new();
+            decode_leaf_nd(&mut input, 2, 8, &mut out).unwrap();
+            // the leaf order follows the SORT DIMENSION (dim slice, then doc
+            // id), not the full packed bytes — compare as ordered sets
+            let mut got = out.clone();
+            got.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            assert_eq!(got, sorted, "corpus {sorted:?}");
+        }
+    }
+
+    #[test]
+    fn leaf_codec_round_trips_segment_corpus() {
+        use super::super::points_reader::decode_leaf_nd;
+        use crate::codec::store::In;
+        use crate::index::lucene::reader::parse_index_header;
+
+        let point_of = |i: u64| -> [i64; 2] {
+            [
+                i64::try_from((i * 7) % 5000).unwrap_or(0),
+                i64::try_from((i * 13) % 5000).unwrap_or(0),
+            ]
+        };
+        let pack = |p: &[i64; 2]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&sortable_i64(p[0]).to_be_bytes());
+            v.extend_from_slice(&sortable_i64(p[1]).to_be_bytes());
+            v
+        };
+        let mut points = Vec::new();
+        for i in 0..200u64 {
+            points.push((pack(&point_of(i)), u32::try_from(i).unwrap_or(u32::MAX)));
+            if i % 10 == 0 {
+                points.push((
+                    pack(&[point_of(i)[1], point_of(i)[0]]),
+                    u32::try_from(i).unwrap_or(u32::MAX),
+                ));
+            }
+        }
+        let mut sorted = points.clone();
+        sorted.sort_by(|a, b| {
+            let dim = 0usize; // whatever the writer picks; compare as sets below
+            let _ = dim;
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+        });
+        let mut w = LucenePointsWriter::new(&[1u8; 16]);
+        write_field_ndims(&mut w, 0, sorted.clone());
+        let files = w.finish();
+        let kdd = &files[0].1;
+        let (_, _, _, _, at) = parse_index_header(kdd, ".kdd").unwrap();
+        let mut input = In::new(kdd, at);
+        let mut out = Vec::new();
+        decode_leaf_nd(&mut input, 2, 8, &mut out).unwrap();
+        let mut got = out.clone();
+        got.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(
+            got.len(),
+            sorted.len(),
+            "row count {} vs {}",
+            got.len(),
+            sorted.len()
+        );
+        for (g, wnt) in got.iter().zip(&sorted) {
+            assert_eq!(g, wnt, "row mismatch");
+        }
+    }
+
+    #[test]
     fn empty_field_writes_nothing() {
         let mut writer = LucenePointsWriter::new(&[2u8; 16]);
         write_field_ndims(&mut writer, 0, Vec::new());

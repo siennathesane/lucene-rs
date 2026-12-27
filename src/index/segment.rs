@@ -420,6 +420,26 @@ impl SegmentReader {
         Some(points.rows(self.info.max_doc))
     }
 
+    /// The decoded N-dimensional point fields (test/merge access).
+    #[cfg(test)]
+    pub(crate) fn points_nd_for_test(
+        &self,
+    ) -> &std::collections::HashMap<u32, crate::index::lucene::points_reader::NdPointsField> {
+        let data = self.data.as_lucene();
+        data.points
+            .as_ref()
+            .map(|p| &p.nd_fields)
+            .expect("nd points decode")
+    }
+
+    /// Per-document packed N-dimensional point rows for the merge path.
+    pub(crate) fn points_nd_rows(&self, field: &str) -> Option<Vec<Vec<Vec<u8>>>> {
+        let data = self.data.as_lucene();
+        let info = self.info.fields.get(field)?;
+        let points = data.points.as_ref()?.nd_field(info.number)?;
+        Some(points.rows_by_doc(self.info.max_doc))
+    }
+
     /// A point bound's sortable bits: only numeric values carry points.
     const fn to_bits_bound(bound: &std::ops::Bound<SortValue>) -> Option<std::ops::Bound<u64>> {
         match bound {

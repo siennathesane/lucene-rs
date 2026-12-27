@@ -768,6 +768,7 @@ pub(crate) fn merge_segments(
     }
     let (stored, columns) = merged_stored_columns(readers, &maps, infos, max_doc)?;
     w.set_points(merge_points(infos, readers, &maps));
+    w.set_points_nd(merge_points_nd(infos, readers, &maps));
     w.set_vectors(merge_vectors(readers, &maps)?);
     w.set_doc_values(columns);
     w.set_stored(stored);
@@ -879,7 +880,10 @@ fn merge_points(
     maps: &[Vec<Option<u32>>],
 ) -> crate::index::points::PointFields {
     let mut points = crate::index::points::PointFields::new();
-    for info in infos.iter().filter(|f| f.point_kind.is_some()) {
+    for info in infos
+        .iter()
+        .filter(|f| f.point_kind.is_some() && f.point_dims <= 1)
+    {
         let source_rows: Vec<Vec<Vec<u64>>> = readers
             .iter()
             .map(|reader| reader.points_rows(&info.name).unwrap_or_default())
@@ -901,6 +905,48 @@ fn merge_points(
                         .or_default()
                         .push(crate::index::points::Point {
                             value: *value,
+                            doc: *new,
+                        });
+                }
+            }
+        }
+    }
+    points
+}
+
+/// N-dimensional points merge through the same document mapping, carrying the
+/// packed sortable rows verbatim (the N-dim flush re-partitions them).
+fn merge_points_nd(
+    infos: &crate::index::field_infos::FieldInfos,
+    readers: &[&SegmentReader],
+    maps: &[Vec<Option<u32>>],
+) -> crate::index::points::NdPointFields {
+    let mut points = crate::index::points::NdPointFields::new();
+    for info in infos
+        .iter()
+        .filter(|f| f.point_kind.is_some() && f.point_dims > 1)
+    {
+        let source_rows: Vec<Vec<Vec<Vec<u8>>>> = readers
+            .iter()
+            .map(|reader| reader.points_nd_rows(&info.name).unwrap_or_default())
+            .collect();
+        for (seg_idx, (reader, map)) in readers.iter().zip(maps.iter()).enumerate() {
+            for (doc, new) in (0..reader.max_doc()).zip(map) {
+                let Some(new) = new else {
+                    continue;
+                };
+                let Some(rows) = source_rows
+                    .get(seg_idx)
+                    .and_then(|rows| rows.get(usize_from(doc)))
+                else {
+                    continue;
+                };
+                for packed in rows {
+                    points
+                        .entry(info.number)
+                        .or_default()
+                        .push(crate::index::points::NdPoint {
+                            packed: packed.clone(),
                             doc: *new,
                         });
                 }
