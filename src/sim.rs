@@ -1,4 +1,5 @@
-//! `SmallFloat` norm encoding and `BM25Similarity`, ported from Lucene 10.5.
+//! `SmallFloat` norm encoding, `BM25Similarity` and `LMDirichletSimilarity`, ported
+//! from Lucene.
 // Numeric kernel ported 1:1 from Lucene: indexes, offsets and integer casts mirror the Java
 // source and sit on hot paths, so the numeric lints are relaxed here (and only here). Slice
 // indexing stays bounds-checked: a corrupt index panics, it never reads out of bounds.
@@ -141,6 +142,45 @@ impl Bm25 {
     #[must_use]
     pub fn score_x(&self, x: f32) -> f32 {
         self.weight - self.weight / (1f32 + x)
+    }
+}
+
+/// Per-term scorer of `LMDirichletSimilarity` with the `DefaultCollectionModel`.
+///
+/// `p(w|C) = (termTotalFreq + 1) / (fieldTokens + 1)`; score = `boost * (log(1 +
+/// freq / (mu * p)) + log(mu / (docLen + mu)))` clamped at zero, all math in f64 and
+/// cast back per Lucene's `SimilarityBase` (the f64 `ln(1 + x)` rounding is kept, not
+/// `ln_1p`, matching `Math.log`).
+#[derive(Clone)]
+pub struct LmDirichlet {
+    mu: f64,
+    p: f64,
+    boost: f64,
+}
+
+impl LmDirichlet {
+    /// Scorer for one term from raw statistics (mu defaults to 2000 in Lucene).
+    #[must_use]
+    pub fn for_term(boost: f32, mu: f32, term_total_freq: u64, field_total_term_freq: u64) -> Self {
+        Self {
+            mu: f64::from(mu),
+            p: (term_total_freq as f64 + 1.0) / (field_total_term_freq as f64 + 1.0),
+            boost: f64::from(boost),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(
+        clippy::imprecise_flops,
+        reason = "Match Lucene's Math.log(1 + x) rounding rather than ln_1p(x)"
+    )]
+    pub fn score(&self, freq: f32, norm: u8) -> f32 {
+        let freq = f64::from(freq);
+        let doc_len = f64::from(byte4_to_int(norm));
+        let score = self.boost
+            * ((1.0 + freq / (self.mu * self.p)).ln() + (self.mu / (doc_len + self.mu)).ln());
+        if score > 0.0 { score as f32 } else { 0.0 }
     }
 }
 

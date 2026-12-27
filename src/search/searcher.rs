@@ -5,7 +5,7 @@ use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::index::doc_values::SortValue;
-use crate::index::{DirectoryReader, LiveDocs, SegmentReader, Term};
+use crate::index::{CollectionStats, DirectoryReader, LiveDocs, SegmentReader, Term};
 use crate::search::bulk::{BlockMaxConjunctionBulkScorer, MaxScoreBulkScorer, score_term};
 use crate::search::collector::TopScoreDocCollector;
 use crate::search::query::{Occur, Query};
@@ -15,7 +15,7 @@ use crate::search::scorer::{
 };
 use crate::search::span::span_scorer;
 use crate::search::term_scorer::TermScorer;
-use crate::sim::{Bm25, avg_field_length, idf, idf_sum};
+use crate::sim::{Bm25, LmDirichlet, avg_field_length, idf, idf_sum};
 use std::ops::Bound;
 
 /// Exact hit counting stops after this many hits (Lucene's default for `search(query, n)`).
@@ -48,6 +48,50 @@ pub struct TopDocs {
     pub score_docs: Vec<ScoreDoc>,
 }
 
+/// The similarity configured for a field (Lucene's per-field similarities; BM25 is the
+/// default everywhere).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimilarityConfig {
+    /// Lucene's default `BM25Similarity`.
+    Bm25,
+    /// `LMDirichletSimilarity` with the default collection model.
+    LmDirichlet { mu: f32 },
+}
+
+/// A similarity weight with per-term statistics baked in (Lucene's `SimScorer`).
+#[allow(clippy::large_enum_variant)] // Bm25 carries a 256-entry score cache
+#[derive(Clone)]
+pub enum SimWeight {
+    Bm25(Bm25),
+    /// One scorer per leaf term; a phrase/span weight sums them (Lucene's
+    /// `MultiSimScorer`).
+    Lm(Vec<LmDirichlet>),
+}
+
+impl SimWeight {
+    #[must_use]
+    pub fn score(&self, freq: f32, norm: u8) -> f32 {
+        match self {
+            Self::Bm25(b) => b.score(freq, norm),
+            Self::Lm(scorers) => {
+                let mut sum = 0f32;
+                for s in scorers {
+                    sum += s.score(freq, norm);
+                }
+                sum
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn as_bm25(&self) -> Option<&Bm25> {
+        match self {
+            Self::Bm25(b) => Some(b),
+            Self::Lm(_) => None,
+        }
+    }
+}
+
 /// A query prepared against index-wide statistics (Lucene's `Weight`).
 pub(super) enum Weight {
     Range {
@@ -76,7 +120,7 @@ pub(super) enum Weight {
     /// `sim` is `None` when the term occurs nowhere in the index.
     Term {
         term: Term,
-        sim: Option<Bm25>,
+        sim: Option<SimWeight>,
     },
     Boolean {
         clauses: Vec<(Self, Occur)>,
@@ -85,14 +129,14 @@ pub(super) enum Weight {
     Phrase {
         field: String,
         terms: Vec<(Vec<u8>, u32)>,
-        sim: Option<Bm25>,
+        sim: Option<SimWeight>,
         slop: u32,
     },
     /// Span queries (near/or/first) over the positions tier.
     Span {
         field: String,
         query: crate::search::span::SpanQuery,
-        sim: Option<Bm25>,
+        sim: Option<SimWeight>,
     },
     MatchAll {
         score: f32,
@@ -113,6 +157,10 @@ pub struct IndexSearcher {
     /// Segments searched in parallel across this many scoped threads (0/1 = sequential;
     /// Lucene's `IndexSearcher` with an executor).
     concurrency: usize,
+    /// Per-field similarity configuration (Lucene's `PerFieldSimilarityWrapper`);
+    /// unlisted fields use the default.
+    default_similarity: SimilarityConfig,
+    field_similarities: std::collections::BTreeMap<String, SimilarityConfig>,
 }
 
 impl IndexSearcher {
@@ -121,6 +169,8 @@ impl IndexSearcher {
         Self {
             reader,
             concurrency: 1,
+            default_similarity: SimilarityConfig::Bm25,
+            field_similarities: std::collections::BTreeMap::new(),
         }
     }
 
@@ -131,7 +181,85 @@ impl IndexSearcher {
         Self {
             reader,
             concurrency: threads.max(1),
+            default_similarity: SimilarityConfig::Bm25,
+            field_similarities: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Sets the default similarity for fields without a specific one (Lucene's
+    /// `IndexSearcher.setSimilarity`).
+    #[must_use]
+    pub const fn with_default_similarity(mut self, sim: SimilarityConfig) -> Self {
+        self.default_similarity = sim;
+        self
+    }
+
+    /// Sets the similarity of one field (Lucene's `PerFieldSimilarityWrapper`).
+    #[must_use]
+    pub fn field_similarity(mut self, field: impl Into<String>, sim: SimilarityConfig) -> Self {
+        self.field_similarities.insert(field.into(), sim);
+        self
+    }
+
+    fn similarity_of(&self, field: &str) -> SimilarityConfig {
+        self.field_similarities
+            .get(field)
+            .copied()
+            .unwrap_or(self.default_similarity)
+    }
+
+    /// A similarity weight over `(term bytes, boost)` pairs — `None` when the field or
+    /// every term has no postings (Lucene's `buildSimWeight` semantics).
+    fn term_sim_weight(&self, field: &str, terms: &[(Vec<u8>, f32)]) -> Option<SimWeight> {
+        let config = self.similarity_of(field);
+        match config {
+            SimilarityConfig::Bm25 => {
+                let c = self.reader.collection_stats(field)?;
+                let mut idfs = Vec::with_capacity(terms.len());
+                for (bytes, boost) in terms {
+                    // terms absent from the index drop out (Lucene's term-state map)
+                    let Some(t) = self.reader.term_stats(field, bytes) else {
+                        continue;
+                    };
+                    if t.doc_freq > 0 {
+                        idfs.push(idf(t.doc_freq, c.doc_count) * *boost);
+                    }
+                }
+                (!idfs.is_empty()).then(|| {
+                    SimWeight::Bm25(Bm25::new(
+                        1.0,
+                        idf_sum(idfs),
+                        avg_field_length(c.sum_total_term_freq, c.doc_count),
+                    ))
+                })
+            }
+            SimilarityConfig::LmDirichlet { mu } => {
+                let c = self.reader.collection_stats(field)?;
+                let mut scorers = Vec::with_capacity(terms.len());
+                for (bytes, boost) in terms {
+                    let Some(t) = self.reader.term_stats(field, bytes) else {
+                        continue;
+                    };
+                    scorers.push(LmDirichlet::for_term(
+                        *boost,
+                        mu,
+                        t.total_term_freq,
+                        c.sum_total_term_freq,
+                    ));
+                }
+                (!scorers.is_empty()).then_some(SimWeight::Lm(scorers))
+            }
+        }
+    }
+
+    fn span_sim_weight(
+        &self,
+        field: &str,
+        query: &crate::search::span::SpanQuery,
+        boost: f32,
+    ) -> Option<SimWeight> {
+        let (_c, pairs) = span_leaf_stats(&self.reader, field, query, boost)?;
+        self.term_sim_weight(field, &pairs)
     }
 
     #[must_use]
@@ -219,7 +347,7 @@ impl IndexSearcher {
                 k: *k,
             },
             Query::Term(term) => {
-                let sim = term_similarity(&self.reader, &term.field, &term.bytes, boost);
+                let sim = self.term_sim_weight(&term.field, &[(term.bytes.clone(), boost)]);
                 Weight::Term {
                     term: term.clone(),
                     sim,
@@ -237,20 +365,9 @@ impl IndexSearcher {
                 min_should_match: b.minimum_should_match,
             },
             Query::Phrase(p) => {
-                let c = self.reader.collection_stats(&p.field);
-                let stats: Option<Vec<_>> = p
-                    .terms
-                    .iter()
-                    .map(|(t, _)| self.reader.term_stats(&p.field, t))
-                    .collect();
-                let sim = match (c, stats) {
-                    (Some(c), Some(stats)) => Some(Bm25::new(
-                        boost,
-                        idf_sum(stats.iter().map(|t| idf(t.doc_freq, c.doc_count))),
-                        avg_field_length(c.sum_total_term_freq, c.doc_count),
-                    )),
-                    _ => None,
-                };
+                let pairs: Vec<(Vec<u8>, f32)> =
+                    p.terms.iter().map(|(t, _)| (t.clone(), boost)).collect();
+                let sim = self.term_sim_weight(&p.field, &pairs);
                 Weight::Phrase {
                     field: p.field.clone(),
                     terms: p.terms.clone(),
@@ -261,7 +378,7 @@ impl IndexSearcher {
             Query::Span { field, query } => Weight::Span {
                 field: field.clone(),
                 query: query.clone(),
-                sim: span_similarity(&self.reader, field, query, boost),
+                sim: self.span_sim_weight(field, query, boost),
             },
             Query::Boost(inner, b) => self.create_weight(inner, boost * b),
             Query::ConstantScore(inner) => Weight::ConstantScore {
@@ -477,54 +594,19 @@ impl IndexSearcher {
     }
 }
 
-/// Single-term similarity over the field's collection statistics (Lucene's
-/// `TermWeight` statistics).
-fn term_similarity(
-    reader: &DirectoryReader,
-    field: &str,
-    bytes: &[u8],
-    boost: f32,
-) -> Option<Bm25> {
-    match (
-        reader.collection_stats(field),
-        reader.term_stats(field, bytes),
-    ) {
-        (Some(c), Some(t)) => Some(Bm25::new(
-            boost,
-            idf(t.doc_freq, c.doc_count),
-            avg_field_length(c.sum_total_term_freq, c.doc_count),
-        )),
-        _ => None,
-    }
-}
+/// Term/boost pairs over a span tree's distinct leaf terms.
+type TermBoosts = Vec<(Vec<u8>, f32)>;
 
-/// Span weight similarity: the summed idf of the distinct leaf terms with postings,
-/// over the field's collection statistics (Lucene's `SpanWeight.buildSimWeight`).
-fn span_similarity(
+/// The distinct-leaf-term statistics of a span tree, with the query boost.
+fn span_leaf_stats(
     reader: &DirectoryReader,
     field: &str,
     query: &crate::search::span::SpanQuery,
     boost: f32,
-) -> Option<Bm25> {
+) -> Option<(CollectionStats, TermBoosts)> {
     let c = reader.collection_stats(field)?;
-    let stats: Vec<_> = query
-        .leaf_terms()
-        .iter()
-        .map(|t| reader.term_stats(field, t))
-        .collect();
-    let idfs: Vec<f32> = stats
-        .iter()
-        .filter_map(|s| s.as_ref())
-        .filter(|s| s.doc_freq > 0)
-        .map(|s| idf(s.doc_freq, c.doc_count))
-        .collect();
-    (!idfs.is_empty()).then(|| {
-        Bm25::new(
-            boost,
-            idf_sum(idfs),
-            avg_field_length(c.sum_total_term_freq, c.doc_count),
-        )
-    })
+    let pairs: Vec<(Vec<u8>, f32)> = query.leaf_terms().into_iter().map(|t| (t, boost)).collect();
+    Some((c, pairs))
 }
 
 fn term_scorer<'a>(
@@ -543,10 +625,30 @@ fn term_scorer<'a>(
     ))
 }
 
-/// A clause that is a (possibly boosted, already folded into `sim`) term.
-const fn as_term(w: &Weight) -> Option<(&Term, Option<&Bm25>)> {
+/// Doc-at-a-time scorer for a non-BM25 term weight.
+fn sim_term_scorer<'a>(
+    seg: &'a SegmentReader,
+    term: &Term,
+    sim: &SimWeight,
+) -> Option<BoxScorer<'a>> {
+    let (field, meta) = seg.term_meta(&term.field, &term.bytes)?;
+    let pe = seg.postings(&field, &meta, false, false);
+    Some(Box::new(crate::search::scorer::SimTermScorer::new(
+        pe,
+        sim.clone(),
+        seg.norms(field.number),
+    )))
+}
+
+/// A clause that is a (possibly boosted, already folded into `sim`) BM25 term — the
+/// bulk scorers need BM25's impacts; other similarities fall to the generic paths.
+const fn as_bm25_term(w: &Weight) -> Option<(&Term, Option<&Bm25>)> {
     match w {
-        Weight::Term { term, sim } => Some((term, sim.as_ref())),
+        Weight::Term { term, sim } => match sim {
+            Some(SimWeight::Bm25(b)) => Some((term, Some(b))),
+            Some(SimWeight::Lm(_)) => None,
+            None => Some((term, None)),
+        },
         _ => None,
     }
 }
@@ -557,9 +659,9 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
     match w {
         Weight::Term {
             term,
-            sim: Some(sim),
+            sim: Some(SimWeight::Bm25(bm25)),
         } => {
-            if let Some(mut s) = term_scorer(seg, term, sim, true) {
+            if let Some(mut s) = term_scorer(seg, term, bm25, true) {
                 score_term(&mut s, c, live);
             }
             return Ok(());
@@ -568,7 +670,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
         Weight::Phrase {
             field,
             terms,
-            sim,
+            sim: sim @ Some(SimWeight::Bm25(_)),
             slop,
         } => {
             if let Some(mut s) = phrase_scorer(seg, field, terms, sim.as_ref(), *slop)? {
@@ -579,7 +681,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
         Weight::Boolean {
             clauses,
             min_should_match,
-        } if clauses.iter().all(|(w, _)| as_term(w).is_some()) => {
+        } if clauses.iter().all(|(w, _)| as_bm25_term(w).is_some()) => {
             let only = |o: &[Occur]| clauses.iter().all(|(_, x)| o.contains(x));
             let musts = clauses.iter().filter(|(_, o)| *o == Occur::Must).count();
             if only(&[Occur::Should]) && *min_should_match <= 1 {
@@ -587,7 +689,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
                 let scorers: Vec<TermScorer> = clauses
                     .iter()
                     .filter_map(|(w, _)| {
-                        as_term(w).and_then(|(t, sim)| term_scorer(seg, t, sim?, false))
+                        as_bm25_term(w).and_then(|(t, sim)| term_scorer(seg, t, sim?, false))
                     })
                     .collect();
                 let mut scorers = scorers;
@@ -603,7 +705,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
             if only(&[Occur::Must, Occur::Filter]) && musts >= 2 {
                 let mut scorers = Vec::with_capacity(clauses.len());
                 for (w, _) in clauses {
-                    let Some((t, sim)) = as_term(w) else {
+                    let Some((t, sim)) = as_bm25_term(w) else {
                         return Ok(());
                     };
                     match sim.and_then(|sim| term_scorer(seg, t, sim, false)) {
@@ -754,7 +856,7 @@ fn phrase_scorer<'a>(
     seg: &'a SegmentReader,
     field: &str,
     terms: &[(Vec<u8>, u32)],
-    sim: Option<&Bm25>,
+    sim: Option<&SimWeight>,
     slop: u32,
 ) -> Result<Option<PhraseScorer<'a>>> {
     let Some(info) = seg.field_infos().get(field) else {
@@ -819,10 +921,12 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
         // knn scores are per-document similarities and feed the collector directly in
         // `score_segment`; a knn clause nested in a boolean query is not supported.
         Weight::Knn { .. } | Weight::MatchNone => None,
-        Weight::Term { term, sim } => sim
-            .as_ref()
-            .and_then(|sim| term_scorer(seg, term, sim, false))
-            .map(|s| -> BoxScorer { Box::new(s) }),
+        Weight::Term { term, sim } => sim.as_ref().and_then(|sim| match sim {
+            SimWeight::Bm25(b) => {
+                term_scorer(seg, term, b, false).map(|s| -> BoxScorer { Box::new(s) })
+            }
+            other @ SimWeight::Lm(_) => sim_term_scorer(seg, term, other),
+        }),
         Weight::MatchAll { score } => Some(Box::new(MatchAllScorer::new(seg.max_doc(), *score))),
         Weight::SoftDeleted { score } => soft_deleted_scorer(seg, *score),
         Weight::ConstantScore { inner, score } => {
