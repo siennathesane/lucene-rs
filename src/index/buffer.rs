@@ -141,8 +141,11 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
             }
             if let Some(kind) = f.field_type.point_kind {
                 let ok = if f.field_type.point_dims > 1 {
-                    crate::index::points::nd_point_dims(&f.value)
-                        .is_some_and(|dims| u32::try_from(dims) == Ok(f.field_type.point_dims))
+                    crate::index::points::nd_point_dims(
+                        &f.value,
+                        usize::try_from(f.field_type.point_num_bytes).unwrap_or(0),
+                    )
+                    .is_some_and(|dims| u32::try_from(dims) == Ok(f.field_type.point_dims))
                 } else {
                     crate::index::points::point_bits(kind, &f.value).is_some()
                 };

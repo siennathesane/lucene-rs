@@ -29,6 +29,14 @@ pub enum Query {
         lower: std::ops::Bound<f64>,
         upper: std::ops::Bound<f64>,
     },
+    /// N-dimensional long-point box (Lucene's `LongPoint.newRangeQuery` over
+    /// several dimensions): documents with ANY point whose every dimension
+    /// lands inside the per-dimension bounds.
+    PointBox {
+        field: String,
+        lower: Vec<i64>,
+        upper: Vec<i64>,
+    },
     /// Documents carrying at least one doc value for the field
     /// (Lucene's `FieldExistsQuery`).
     FieldExists {
@@ -212,6 +220,18 @@ impl Query {
             (Self::MatchAll, Self::MatchAll)
             | (Self::MatchNone, Self::MatchNone)
             | (Self::SoftDeleted, Self::SoftDeleted) => true,
+            (
+                Self::PointBox {
+                    field: fa,
+                    lower: al,
+                    upper: au,
+                },
+                Self::PointBox {
+                    field: fb,
+                    lower: bl,
+                    upper: bu,
+                },
+            ) => fa == fb && al == bl && au == bu,
             _ => false,
         }
     }
@@ -275,6 +295,17 @@ impl Query {
         Self::Prefix {
             field: field.into(),
             prefix: prefix.as_ref().to_string(),
+        }
+    }
+
+    /// N-dimensional long-point box (Lucene's `LongPoint.newRangeQuery`): every
+    /// dimension of the point must fall within its bounds; documents match when
+    /// ANY of their points does.
+    pub fn point_box(field: impl Into<String>, lower: &[i64], upper: &[i64]) -> Self {
+        Self::PointBox {
+            field: field.into(),
+            lower: lower.to_vec(),
+            upper: upper.to_vec(),
         }
     }
 

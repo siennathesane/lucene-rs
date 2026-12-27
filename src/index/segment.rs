@@ -412,6 +412,30 @@ impl SegmentReader {
         Some(points.count_range(&Self::to_bits_bound(lower)?, &Self::to_bits_bound(upper)?))
     }
 
+    /// Documents with ANY N-dimensional point of `field` inside the box.
+    pub(crate) fn points_box_docs(
+        &self,
+        field: &str,
+        lower: &[i64],
+        upper: &[i64],
+    ) -> Option<Vec<u32>> {
+        let data = self.data.as_lucene();
+        let info = self.info.fields.get(field)?;
+        let points = data.points.as_ref()?.nd_field(info.number)?;
+        Some(points.box_docs(lower, upper))
+    }
+
+    /// Distinct documents with a point of `field` inside the box.
+    pub(crate) fn points_box_count(
+        &self,
+        field: &str,
+        lower: &[i64],
+        upper: &[i64],
+    ) -> Option<u64> {
+        let docs = self.points_box_docs(field, lower, upper)?;
+        Some(u64::try_from(docs.len()).unwrap_or(u64::MAX))
+    }
+
     /// Per-document point values of `field` (ascending), for merges.
     pub(crate) fn points_rows(&self, field: &str) -> Option<Vec<Vec<u64>>> {
         let data = self.data.as_lucene();
