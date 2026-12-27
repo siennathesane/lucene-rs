@@ -19,7 +19,7 @@
 )]
 
 use super::*;
-use crate::codec::postings_writer::TermMeta;
+use crate::codec::postings_reader::TermMeta;
 use crate::codec::store::In;
 use crate::error::{Result, corrupt};
 use crate::index::segment::FieldStats;

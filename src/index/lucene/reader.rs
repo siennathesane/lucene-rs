@@ -1032,7 +1032,7 @@ impl LuceneSegmentData {
         &self,
         number: u32,
         term: &[u8],
-    ) -> Option<crate::codec::postings_writer::TermMeta> {
+    ) -> Option<crate::codec::postings_reader::TermMeta> {
         self.terms
             .field(number)
             .and_then(|f| self.terms.lookup(f, term))
@@ -1046,7 +1046,7 @@ impl LuceneSegmentData {
     pub fn iter_terms(
         &self,
         number: u32,
-    ) -> Vec<(Vec<u8>, crate::codec::postings_writer::TermMeta)> {
+    ) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
         self.terms
             .field(number)
             .map_or_else(Vec::new, |f| self.terms.iter_terms(f))

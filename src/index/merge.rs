@@ -5,7 +5,7 @@
 //! sort is configured, in which case documents interleave across sources in sort order.
 
 use crate::codec::postings_reader::NO_MORE_DOCS;
-use crate::codec::postings_writer::TermMeta;
+use crate::codec::postings_reader::TermMeta;
 use crate::document::IndexOptions;
 use crate::error::{Error, Result};
 use crate::index::doc_values::{Columns, DvKey, SortValue, compare_keys};

@@ -15,7 +15,7 @@
     clippy::cast_precision_loss
 )]
 
-use crate::codec::postings_writer::TermMeta;
+use crate::codec::postings_reader::TermMeta;
 
 pub struct TermsIter<'a> {
     terms: std::vec::IntoIter<(Vec<u8>, TermMeta)>,
