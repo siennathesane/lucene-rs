@@ -1082,6 +1082,70 @@ mod postings_tests {
         );
     }
 
+    /// A term with more than one full position block (256) carrying payloads AND
+    /// offsets: the block flush encodes payload lengths, payload bytes and offset
+    /// starts/lengths per block, and the level-0 skip entry records the pay pointer.
+    #[test]
+    fn payload_offset_blocks_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = [9u8; 16];
+        let mut w = LucenePostingsWriter::new(&id, "");
+        w.set_field(FieldModes {
+            freqs: true,
+            positions: true,
+            offsets: true,
+            payloads: true,
+            norms: false,
+        });
+        w.start_term();
+        let positions = 300u32; // one full 256-block plus a 44-position tail
+        w.write_doc(0, positions, 1);
+        for p in 0..positions {
+            w.write_position(p, p, p.saturating_add(1), b"pay-0123456789");
+        }
+        w.finish_term(1, u64::from(positions));
+        let _doc_end = finish_into_dir(w, dir.path(), "_0");
+        let pay = std::fs::read(dir.path().join("_0.pay")).unwrap();
+        let pos = std::fs::read(dir.path().join("_0.pos")).unwrap();
+        assert_ne!(pay.len(), 0);
+        assert_ne!(pos.len(), 0);
+        assert!(read_header_codec(&pay).is_ok());
+        assert!(read_header_codec(&pos).is_ok());
+    }
+
+    /// Doc-id shapes decide the doc-block encoding: consecutive docs take the
+    /// CONTINUOUS shortcut, an 8-apart spread within a 16x window takes the
+    /// BITSET block, and both decode back exactly.
+    #[test]
+    fn continuous_and_bitset_doc_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = [10u8; 16];
+        let mut w = LucenePostingsWriter::new(&id, "");
+        w.start_term();
+        // CONTINUOUS_IDS: min2max == count
+        for d in 0..200u32 {
+            w.write_doc(d, 1, 1);
+        }
+        let meta_cont = w.finish_term(200, 200);
+        w.start_term();
+        // BITSET_IDS: strictly sorted, min2max (129) <= count (17) << 4
+        let spread: Vec<u32> = (0..17u32).map(|k| k * 8).collect();
+        for d in &spread {
+            w.write_doc(*d, 1, 1);
+        }
+        let meta_bits = w.finish_term(17, 17);
+        let _doc_end = finish_into_dir(w, dir.path(), "_0");
+        let doc = std::fs::read(dir.path().join("_0.doc")).unwrap();
+        assert_eq!(
+            test_decode_docs(&doc, meta_cont.doc_start_fp, 200, None),
+            (0..200).collect::<Vec<u32>>()
+        );
+        assert_eq!(
+            test_decode_docs(&doc, meta_bits.doc_start_fp, 17, None),
+            spread
+        );
+    }
+
     #[test]
     fn dense_blocks_600_docs() {
         let dir = tempfile::tempdir().unwrap();
