@@ -111,11 +111,37 @@ fn compare_parts(
     order.then(a_doc.cmp(&b_doc))
 }
 
-/// One candidate inside a segment's local heap; `keys` borrow the segment's column data.
+/// Inline capacity for sort keys: the overwhelming majority of sorts carry one
+/// or two fields; deeper sorts fall back to an owned `Vec`.
+const INLINE_KEYS: usize = 4;
+
+/// A hit's sort keys: an inline array (no per-document allocation) when the
+/// sort fits, otherwise an owned vector. The keys borrow the segment's column
+/// data.
+enum HitKeys<'a> {
+    Inline {
+        n: u8,
+        keys: [Option<DvKey<'a>>; INLINE_KEYS],
+    },
+    Owned(Vec<Option<DvKey<'a>>>),
+}
+
+impl HitKeys<'_> {
+    fn as_slice(&self) -> &[Option<DvKey<'_>>] {
+        match self {
+            // `n <= INLINE_KEYS` is the constructor's contract
+            #[allow(clippy::indexing_slicing)]
+            Self::Inline { n, keys } => &keys[..usize::from(*n)],
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// One candidate inside a segment's local heap.
 struct SegHit<'a> {
     doc: u32,
     score: f32,
-    keys: Vec<Option<DvKey<'a>>>,
+    keys: HitKeys<'a>,
     sort: &'a Sort,
 }
 
@@ -134,10 +160,10 @@ impl Ord for SegHit<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         // `compare_parts` ranks better hits `Less`, so a `BinaryHeap`'s peak is the worst.
         compare_parts(
-            &self.keys,
+            self.keys.as_slice(),
             self.score,
             self.doc,
-            &other.keys,
+            other.keys.as_slice(),
             other.score,
             other.doc,
             self.sort,
@@ -251,7 +277,9 @@ impl IndexSearcher {
         let Some(after) = after else {
             return Ok(Vec::new());
         };
-        if !after.score.is_finite() {
+        // field-sort boundaries carry NaN scores (they are never compared);
+        // only score-sort boundaries must be finite
+        if matches!(sort, Sort::Score) && !after.score.is_finite() {
             return Err(invalid("boundary score must be finite"));
         }
         match sort {
@@ -370,6 +398,9 @@ fn collect_segment(
     // Early termination applies here too: same queried order, keys non-decreasing.
     let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
     let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
+    // field sorts never read scores (compare_parts ranks by keys, ties by doc
+    // id): skip BM25 entirely and carry NaN like Lucene's sorted searches
+    let scoring = matches!(ctx.sort, Sort::Score);
     loop {
         let doc = scorer.next_doc();
         if doc == NO_MORE_DOCS {
@@ -379,27 +410,42 @@ fn collect_segment(
             continue;
         }
         let local = u32::try_from(doc).map_err(|_| invalid("negative doc ID"))?;
-        let hit_keys: Vec<Option<DvKey<'_>>> = ctx
-            .fields
-            .iter()
-            .zip(&keys)
-            .map(|(f, k)| {
-                k.as_ref()
-                    .and_then(|k| k.selector_key(local, f.selector == Selector::Max))
-            })
-            .collect();
+        let keys = if ctx.fields.len() <= INLINE_KEYS {
+            let mut inline = [None; INLINE_KEYS];
+            for (v, (f, k)) in inline.iter_mut().zip(ctx.fields.iter().zip(&keys)) {
+                *v = k
+                    .as_ref()
+                    .and_then(|k| k.selector_key(local, f.selector == Selector::Max));
+            }
+            HitKeys::Inline {
+                n: u8::try_from(ctx.fields.len()).unwrap_or(u8::MAX),
+                keys: inline,
+            }
+        } else {
+            HitKeys::Owned(
+                ctx.fields
+                    .iter()
+                    .zip(&keys)
+                    .map(|(f, k)| {
+                        k.as_ref()
+                            .and_then(|k| k.selector_key(local, f.selector == Selector::Max))
+                    })
+                    .collect(),
+            )
+        };
+        let score = if scoring { scorer.score() } else { f32::NAN };
         let hit = SegHit {
             doc: base.saturating_add(local),
-            score: scorer.score(),
-            keys: hit_keys,
+            score,
+            keys,
             sort: ctx.sort,
         };
-        if !hit.score.is_finite() {
+        if scoring && !hit.score.is_finite() {
             return Err(invalid("nonfinite score"));
         }
         if ctx.after.is_some() {
             let c = compare_parts(
-                &hit.keys,
+                hit.keys.as_slice(),
                 hit.score,
                 hit.doc,
                 ctx.after_keys,
