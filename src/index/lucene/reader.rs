@@ -134,7 +134,10 @@ impl SegmentFiles {
                 })
             }
             Self::Compound { cfs, entries, .. } => {
-                let Some(&(offset, len)) = entries.get(part) else {
+                // compound entries carry full segment file names, like the part
+                // the Plain arm builds
+                let key = format!("{}{}", self.name(), part);
+                let Some(&(offset, len)) = entries.get(&key) else {
                     return Err(corrupt(format!(
                         ".cfs: {}{} is not in the compound file",
                         self.name(),
@@ -176,7 +179,8 @@ impl SegmentFiles {
                 }
             }
             Self::Compound { entries, .. } => {
-                if entries.contains_key(part) {
+                let key = format!("{}{}", self.name(), part);
+                if entries.contains_key(&key) {
                     Ok(Some(self.mmap(part)?))
                 } else {
                     Ok(None)
@@ -207,7 +211,8 @@ impl SegmentFiles {
                 }
             }
             Self::Compound { entries, .. } => {
-                if entries.contains_key(part) {
+                let key = format!("{}{}", self.name(), part);
+                if entries.contains_key(&key) {
                     Ok(Some(self.read(part)?))
                 } else {
                     Ok(None)
@@ -221,7 +226,9 @@ impl SegmentFiles {
     pub fn exists(&self, part: &str) -> bool {
         match self {
             Self::Plain { dir, .. } => dir.join(format!("{}{}", self.name(), part)).is_file(),
-            Self::Compound { entries, .. } => entries.contains_key(part),
+            Self::Compound { entries, .. } => {
+                entries.contains_key(&format!("{}{}", self.name(), part))
+            }
         }
     }
 }
@@ -1602,5 +1609,113 @@ mod liv_tests {
         for doc in 0..max_doc {
             assert_eq!(parsed.get(doc), doc != 5 && doc != 129, "doc {doc}");
         }
+    }
+}
+
+/// Repacks a written plain segment into compound form: `_0.cfs` concatenates the
+/// segment's files, `_0.cfe` carries `Lucene90CompoundEntries`, and the `.si`
+/// compound flag flips (with the footer CRC re-stamped). Exercises the whole
+/// Compound mmap/read path, which the writer itself never produces.
+#[cfg(test)]
+mod compound_tests {
+    use super::*;
+
+    fn repack_into_compound(dir: &std::path::Path) {
+        // every file of the segment except the ones compound excludes
+        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|n| {
+                n.starts_with('_')
+                    && !n.to_lowercase().ends_with(".si")
+                    && !n.to_lowercase().ends_with(".cfe")
+                    && !n.to_lowercase().ends_with(".cfs")
+            })
+            .collect();
+        names.sort();
+        for name in &names {
+            let data = std::fs::read(dir.join(name)).unwrap();
+            parts.push((name.clone(), data));
+        }
+        // cfs: raw concatenation
+        let mut cfs = Vec::new();
+        let mut cfe = LuceneOut::new();
+        index_header(&mut cfe, "Lucene90CompoundEntries", 0, &[3u8; 16], "");
+        cfe.write_vint(u32::try_from(parts.len()).unwrap_or(u32::MAX));
+        let mut running = 0u64;
+        for (name, data) in &parts {
+            cfs.extend_from_slice(data);
+            cfe.write_string(name);
+            cfe.write_long(running);
+            cfe.write_long(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            running += u64::try_from(data.len()).unwrap_or(u64::MAX);
+        }
+        footer(&mut cfe);
+        std::fs::write(dir.join("_0.cfs"), &cfs).unwrap();
+        crate::index::commit::write_unsynced(&dir.join("_0.cfe"), cfe.buf()).unwrap();
+
+        // flip the .si compound byte and re-stamp its footer
+        let mut si = std::fs::read(dir.join("_0.si")).unwrap();
+        let (_, _, _, _, pos) = parse_index_header(&si, ".si").unwrap();
+        let mut i = In::new(&si, pos);
+        let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
+        let has_min_version = i.read_byte();
+        if has_min_version != 0 {
+            let _ = (i.read_int_le(), i.read_int_le(), i.read_int_le());
+        }
+        let _max_doc = i.read_int_le();
+        let compound_at = i.pos;
+        si[compound_at] = 1;
+        // re-stamp: strip the old footer (16 bytes), recompute the CRC
+        let content = &si[..si.len() - 16];
+        let mut cs = Vec::with_capacity(content.len() + 8);
+        cs.extend_from_slice(content);
+        cs.extend_from_slice(&LUCENE_FOOTER_MAGIC.to_be_bytes());
+        cs.extend_from_slice(&0u32.to_be_bytes());
+        let mut restamped = content.to_vec();
+        restamped.extend_from_slice(&LUCENE_FOOTER_MAGIC.to_be_bytes());
+        restamped.extend_from_slice(&0u32.to_be_bytes());
+        restamped.extend_from_slice(&u64::from(crc32fast::hash(&cs)).to_be_bytes());
+        crate::index::commit::write_unsynced(&dir.join("_0.si"), &restamped).unwrap();
+    }
+
+    #[test]
+    fn compound_segment_opens_and_serves_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let w = crate::IndexWriter::open(
+                dir.path(),
+                crate::IndexWriterConfig::new(crate::analysis::WhitespaceAnalyzer)
+                    .open_mode(crate::index::OpenMode::Create),
+            )
+            .unwrap();
+            for i in 0..12 {
+                let doc = crate::Document::new().with(crate::Field::text(
+                    "body",
+                    if i % 3 == 0 {
+                        "alpha beta"
+                    } else {
+                        "gamma delta"
+                    },
+                    crate::Store::Yes,
+                ));
+                w.add_document(&doc).unwrap();
+            }
+            w.commit().unwrap();
+            w.close().unwrap();
+        }
+        repack_into_compound(dir.path());
+
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        assert_eq!(r.segments().len(), 1);
+        let s = crate::IndexSearcher::new(r);
+        let hits_alpha = s.search(&crate::Query::term("body", "alpha"), 100).unwrap();
+        assert_eq!(hits_alpha.total_hits.value, 4);
+        let hits_gamma = s.search(&crate::Query::term("body", "gamma"), 100).unwrap();
+        assert_eq!(hits_gamma.total_hits.value, 8);
+        // stored fields ride the compound entries too
+        let doc = s.doc(0).unwrap();
+        assert!(!doc.is_empty());
     }
 }
