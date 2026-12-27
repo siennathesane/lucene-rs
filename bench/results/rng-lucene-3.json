@@ -1,1 +1,1 @@
-{"engine":"lucene","per_query_us":{"ALL_WIDE":10.42,"ALL_MID":127.71,"ALL_NARROW":36.57,"TERM_NARROW":433.04,"TERM_TINY":340.97},"sink":23989248}
+{"engine":"lucene","per_query_us":{"ALL_WIDE":11.22,"ALL_MID":101.32,"ALL_NARROW":33.88,"TERM_NARROW":447.70,"TERM_TINY":357.04},"sink":23989248}

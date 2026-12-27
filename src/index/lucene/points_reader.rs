@@ -66,15 +66,29 @@ impl PointsField {
     /// Distinct documents with a point inside the bounds.
     #[must_use]
     pub fn count_range(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> u64 {
-        let mut docs: Vec<u32> = self
+        // a range covering the field's whole [min, max] matches every doc with
+        // the field — the count is the metadata's distinct-doc count (Lucene
+        // rewrites such ranges into a FieldExistsQuery)
+        if bounds_cover_field(lower, upper, self.min, self.max) {
+            return u64::from(self.num_docs);
+        }
+        // points are value-sorted, so the matching slice is contiguous: binary
+        // search its ends, then count distinct documents over it with a bitset
+        let lo = self
             .points
-            .iter()
-            .filter(|(value, _)| in_bounds(*value, lower, upper))
-            .map(|(_, doc)| *doc)
-            .collect();
-        docs.sort_unstable();
-        docs.dedup();
-        u64::try_from(docs.len()).unwrap_or(u64::MAX)
+            .partition_point(|(value, _)| !in_lower_bound(*value, lower));
+        let hi = lo + self.points[lo..].partition_point(|(value, _)| in_upper_bound(*value, upper));
+        let mut seen = vec![0u64; self.num_docs as usize / 64 + 1];
+        let mut distinct = 0u64;
+        for (_, doc) in &self.points[lo..hi] {
+            let word = (*doc as usize) / 64;
+            let bit = 1u64 << (*doc as usize % 64);
+            if seen[word] & bit == 0 {
+                seen[word] |= bit;
+                distinct += 1;
+            }
+        }
+        distinct
     }
 
     /// Per-document values, ascending per doc, for merges.
@@ -502,6 +516,39 @@ pub fn decode_leaf_nd(
         max,
         rows: points.len() - count..points.len(),
     })
+}
+
+/// The lower bound's half of `in_bounds`.
+const fn in_lower_bound(value: u64, lower: &Bound<u64>) -> bool {
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(v) => value >= *v,
+        Bound::Excluded(v) => value > *v,
+    }
+}
+
+/// The upper bound's half of `in_bounds`.
+const fn in_upper_bound(value: u64, upper: &Bound<u64>) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(v) => value <= *v,
+        Bound::Excluded(v) => value < *v,
+    }
+}
+
+/// Whether the bounds cover the field's entire `[min, max]` span.
+const fn bounds_cover_field(lower: &Bound<u64>, upper: &Bound<u64>, min: u64, max: u64) -> bool {
+    let low_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(v) => *v <= min,
+        Bound::Excluded(v) => *v < min,
+    };
+    let high_ok = match upper {
+        Bound::Unbounded => true,
+        Bound::Included(v) => *v >= max,
+        Bound::Excluded(v) => *v > max,
+    };
+    low_ok && high_ok
 }
 
 fn be_value(bytes: &[u8], bytes_per_dim: usize) -> Result<u64> {
