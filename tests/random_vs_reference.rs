@@ -150,8 +150,12 @@ impl Reference {
     fn score(&self, q: &Query, d: &RefDoc, boost: f32) -> Option<f64> {
         match q {
             // This reference corpus contains text fields plus doc-value columns and
-            // point fields; F64 ranges are exercised in numeric_search.rs.
-            Query::F64Range { .. } | Query::MatchNone | Query::SoftDeleted => None,
+            // point fields; F64 ranges and N-dimensional point boxes are
+            // exercised in numeric_search.rs / the points reader suite.
+            Query::F64Range { .. }
+            | Query::PointBox { .. }
+            | Query::MatchNone
+            | Query::SoftDeleted => None,
             Query::I64Range {
                 field,
                 lower,

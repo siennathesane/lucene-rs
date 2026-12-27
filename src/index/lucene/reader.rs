@@ -775,10 +775,10 @@ fn validate_per_field_formats(attributes: &[(String, String)]) -> Result<()> {
 fn read_point_kind(
     i: &mut In<'_>,
     attributes: &[(String, String)],
-) -> Result<(Option<DocValuesType>, u32)> {
+) -> Result<(Option<DocValuesType>, u32, u32)> {
     let dims = i.read_vint();
     if dims == 0 {
-        return Ok((None, 0));
+        return Ok((None, 0, 0));
     }
     let index_dims = i.read_vint();
     if index_dims != dims {
@@ -798,8 +798,10 @@ fn read_point_kind(
                     DocValuesType::I64
                 }),
                 dims,
+                8,
             ))
         }
+        4 => Ok((Some(DocValuesType::I64), dims, 4)),
         v => Err(corrupt(format!(".fnm: bad point num bytes {v}"))),
     }
 }
@@ -854,7 +856,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         let vector_quantized = attributes.iter().any(|(k, v)| {
             k == "PerFieldKnnVectorsFormat.format" && v == "Lucene104ScalarQuantizedVectorsFormat"
         });
-        let (point_kind, point_dims) = read_point_kind(&mut i, &attributes)?;
+        let (point_kind, point_dims, point_num_bytes) = read_point_kind(&mut i, &attributes)?;
         let vector_dim = i.read_vint();
         // encoding and similarity follow unconditionally (Lucene's reader reads
         // them even for dimension 0)
@@ -884,6 +886,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             has_norms,
             point_kind,
             point_dims,
+            point_num_bytes,
             vector,
             vector_quantized,
             dv_multi,

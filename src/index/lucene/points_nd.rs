@@ -43,6 +43,8 @@ pub fn write_field_ndims(
     if count == 0 {
         return;
     }
+    // bytes per dimension comes from the field (8 for long points, 4 for the
+    // encoded geo halves): num_dims is callers' contract, sizes come from data
     let bytes_per_dim = BKD_BYTES_PER_DIM;
     let packed_len = points[0].0.len();
     let num_dims = packed_len / bytes_per_dim;

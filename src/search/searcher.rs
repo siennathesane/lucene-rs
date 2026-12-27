@@ -100,6 +100,14 @@ pub(super) enum Weight {
         upper: Bound<SortValue>,
         score: f32,
     },
+    /// N-dimensional BKD box (Lucene's `PointRangeQuery` over several
+    /// dimensions): value-space bounds per dimension, constant score.
+    PointBox {
+        field: String,
+        lower: Vec<i64>,
+        upper: Vec<i64>,
+        score: f32,
+    },
     /// Documents with at least one doc value for the field.
     Exists {
         field: String,
@@ -307,9 +315,10 @@ impl IndexSearcher {
 
     pub(super) fn create_weight(&self, q: &Query, boost: f32) -> Weight {
         match q {
-            Query::I64Range { .. } | Query::F64Range { .. } | Query::FieldExists { .. } => {
-                create_column_weight(q, boost)
-            }
+            Query::I64Range { .. }
+            | Query::F64Range { .. }
+            | Query::FieldExists { .. }
+            | Query::PointBox { .. } => create_column_weight(q, boost),
             Query::Wildcard { field, pattern } => Weight::MultiTerm {
                 field: field.clone(),
                 automaton: crate::automaton::wildcard_to_automaton(pattern.as_bytes()),
@@ -483,6 +492,7 @@ impl IndexSearcher {
     ///
     /// # Errors
     /// As for [`IndexSearcher::search`].
+    #[allow(clippy::too_many_lines)] // per-weight count dispatch
     pub fn count(&self, query: &Query) -> Result<u64> {
         self.validate_query(query)?;
         let weight = self.create_weight(&query.rewrite(), 0.0);
@@ -490,16 +500,20 @@ impl IndexSearcher {
         for seg in self.reader.segments() {
             // Fast path: whole-leaf counting for point ranges (O(leaves), no decoding of
             // matching documents).
-            let fast = if let Weight::Range {
-                field,
-                lower,
-                upper,
-                ..
-            } = &weight
-            {
-                seg.points_count_docs(field, lower, upper)
-            } else {
-                None
+            let fast = match &weight {
+                Weight::Range {
+                    field,
+                    lower,
+                    upper,
+                    ..
+                } => seg.points_count_docs(field, lower, upper),
+                Weight::PointBox {
+                    field,
+                    lower,
+                    upper,
+                    ..
+                } => seg.points_box_count(field, lower, upper),
+                _ => None,
             };
             if let Some(n) = fast {
                 total = total.saturating_add(n);
@@ -773,6 +787,16 @@ fn create_column_weight(q: &Query, boost: f32) -> Weight {
             field: field.clone(),
             score: boost,
         },
+        Query::PointBox {
+            field,
+            lower,
+            upper,
+        } => Weight::PointBox {
+            field: field.clone(),
+            lower: lower.clone(),
+            upper: upper.clone(),
+            score: boost,
+        },
         _ => Weight::MatchNone,
     }
 }
@@ -886,6 +910,7 @@ fn phrase_scorer<'a>(
 }
 
 /// A doc-at-a-time scorer for any weight, or `None` if nothing in the segment can match.
+#[allow(clippy::too_many_lines)] // per-weight scorer dispatch
 pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<BoxScorer<'a>>> {
     Ok(match w {
         Weight::Range {
@@ -903,6 +928,16 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
                 docs, *score,
             )))
         }
+        Weight::PointBox {
+            field,
+            lower,
+            upper,
+            score,
+        } => seg
+            .points_box_docs(field, lower, upper)
+            .map(|docs| -> BoxScorer {
+                Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
+            }),
         Weight::Exists { field, score } => {
             let docs = seg.docs_with_value(field);
             if docs.is_empty() {

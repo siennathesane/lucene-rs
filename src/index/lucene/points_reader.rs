@@ -735,6 +735,37 @@ mod nd_tests {
         }
     }
 
+    /// The crate-side box query over the flushed N-dim field: result sets and
+    /// counts equal the corpus expectations (Lucene's `LongPoint.newRangeQuery`
+    /// semantics — the Java read gate verifies the same sets against real
+    /// Lucene on this corpus).
+    #[test]
+    fn point_box_query_matches_expected_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path(), 3);
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        let s = crate::IndexSearcher::new(r);
+        for (lo, hi) in [
+            ([0i64, 0], [1000, 1000]),
+            ([2000, 3000], [2500, 3500]),
+            ([0, 0], [4999, 4999]),
+            ([900, 900], [999, 999]),
+            ([4500, 500], [5000, 510]),
+        ] {
+            let q = crate::Query::point_box("pt", &lo, &hi);
+            let want = expected_in_box(lo, hi);
+            let hits = s.search(&q, 10_000).unwrap();
+            let mut got: Vec<u32> = hits.score_docs.iter().map(|h| h.doc).collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "box {lo:?}..{hi:?}");
+            assert_eq!(
+                s.count(&q).unwrap(),
+                u64::try_from(want.len()).unwrap_or(u64::MAX),
+                "count box {lo:?}..{hi:?}"
+            );
+        }
+    }
+
     /// Merges re-partition the packed rows: after a forced merge the single
     /// segment answers the same boxes with the same document ids.
     #[test]

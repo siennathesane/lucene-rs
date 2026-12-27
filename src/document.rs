@@ -79,6 +79,9 @@ pub struct FieldType {
     /// Point dimension count (Lucene's `pointDimensionCount`): 1 for `point_i64`/
     /// `point_f64`, more for N-dimensional long points.
     pub point_dims: u32,
+    /// Bytes per point dimension (Lucene's `pointNumBytes`): 8 for i64/f64
+    /// values, 4 for the encoded lat/lon halves of geo points.
+    pub point_num_bytes: u32,
     /// The field carries a dense knn vector of this dimension with this similarity
     /// (Lucene's `KnnFloatVectorField`).
     pub vector: Option<(u32, VectorSim)>,
@@ -99,6 +102,7 @@ impl FieldType {
         omit_norms: false,
         point_kind: None,
         point_dims: 1,
+        point_num_bytes: 8,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -112,6 +116,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         point_dims: 1,
+        point_num_bytes: 8,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -125,6 +130,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         point_dims: 1,
+        point_num_bytes: 8,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -339,6 +345,7 @@ impl Field {
                 omit_norms: true,
                 point_kind: None,
                 point_dims: 1,
+                point_num_bytes: 8,
                 vector: Some((dim, sim)),
                 vector_quantized: false,
                 payloads: false,

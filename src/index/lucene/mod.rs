@@ -564,7 +564,7 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         }); // pointDimensionCount
         if f.point_kind.is_some() {
             out.write_vint(f.point_dims); // pointIndexDimensionCount
-            out.write_vint(8); // pointNumBytes (i64/f64)
+            out.write_vint(f.point_num_bytes); // pointNumBytes
         }
         let (dim, sim) = f.vector.unwrap_or((0, crate::VectorSim::Euclidean));
         out.write_vint(dim);
@@ -770,6 +770,7 @@ mod tests {
                 doc_values: None,
                 point_kind: None,
                 point_dims: 1,
+                point_num_bytes: 8,
                 vector: None,
                 dv_multi: false,
                 soft_deletes: false,
