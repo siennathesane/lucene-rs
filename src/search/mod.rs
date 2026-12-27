@@ -14,6 +14,7 @@ mod util;
 
 pub use highlight::{HighlightPassage, Highlighter};
 pub use query::{BooleanQuery, Occur, PhraseQuery, Query};
+pub use searcher::SimilarityConfig;
 pub use searcher::{
     IndexSearcher, ScoreDoc, TOTAL_HITS_THRESHOLD, TopDocs, TotalHits, TotalHitsRelation,
 };

@@ -20,7 +20,6 @@ use crate::codec::postings_reader::{NO_MORE_DOCS, PostingsEnum};
 use crate::index::LiveDocs;
 use crate::search::collector::TopScoreDocCollector;
 use crate::search::term_scorer::TermScorer;
-use crate::sim::Bm25;
 
 pub trait Scorer {
     fn doc_id(&self) -> i32;
@@ -377,7 +376,7 @@ impl Scorer for ConstantScorer<'_> {
 pub struct PhraseScorer<'a> {
     /// (postings, query position), cheapest first
     postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
-    sim: Bm25,
+    sim: crate::search::searcher::SimWeight,
     norms: Option<&'a [u8]>,
     doc: i32,
     freq: u32,
@@ -407,7 +406,7 @@ pub struct PhraseScorer<'a> {
 impl<'a> PhraseScorer<'a> {
     pub fn new(
         mut postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
-        sim: Bm25,
+        sim: crate::search::searcher::SimWeight,
         norms: Option<&'a [u8]>,
         slop: u32,
     ) -> Self {
@@ -522,8 +521,33 @@ impl<'a> PhraseScorer<'a> {
     /// Top-k scoring with dynamic pruning (the role of Lucene's phrase impacts): once the
     /// collector has a competitive threshold, skips blocks whose best possible phrase score,
     /// bounded by each term's block impacts (phrase freq <= term freq), cannot compete, and
-    /// skips reading positions for docs whose smallest term freq cannot compete.
+    /// skips reading positions for docs whose smallest term freq cannot compete. The impact
+    /// bounds are BM25-specific — other similarities walk the plain conjunction loop.
     pub fn score_top_k(&mut self, c: &mut TopScoreDocCollector, live: Option<&LiveDocs>) {
+        if !matches!(self.sim, crate::search::searcher::SimWeight::Bm25(_)) {
+            let mut doc = self.postings[0].0.next_doc();
+            loop {
+                doc = self.conjunction(doc);
+                if doc == NO_MORE_DOCS {
+                    return;
+                }
+                if live.is_none_or(|l| l.get(doc as u32)) {
+                    let f = if self.slop == 0 {
+                        self.phrase_freq() as f32
+                    } else {
+                        self.sloppy_freq()
+                    };
+                    if f > 0.0 {
+                        c.collect(doc, self.sim.score(f, self.norm(doc)));
+                    }
+                }
+                doc = self.postings[0].0.next_doc();
+            }
+        }
+        let Some(bm25) = self.sim.as_bm25().cloned() else {
+            return;
+        };
+        let norm_inv = bm25.norm_inverses();
         let mut block_up_to = -1;
         let mut block_bound = f32::INFINITY;
         let mut doc = self.postings[0].0.next_doc();
@@ -540,8 +564,8 @@ impl<'a> PhraseScorer<'a> {
                     block_bound = f32::INFINITY;
                     for (pe, _, _) in &self.postings {
                         block_up_to = block_up_to.min(pe.doc_id_up_to(0));
-                        let x = pe.max_impact_x(0, self.sim.norm_inverses());
-                        block_bound = block_bound.min(self.sim.score_x(x));
+                        let x = pe.max_impact_x(0, norm_inv);
+                        block_bound = block_bound.min(bm25.score_x(x));
                     }
                 }
                 if block_bound < min_comp {
@@ -935,6 +959,51 @@ impl<'a> PhraseScorer<'a> {
             }
         }
         true
+    }
+}
+
+/// Doc-at-a-time scorer over any [`SimWeight`](crate::search::searcher::SimWeight) —
+/// the non-BM25 similarities skip the block-max fast paths and score per document.
+pub struct SimTermScorer<'a> {
+    pe: Box<PostingsEnum<'a>>,
+    weight: crate::search::searcher::SimWeight,
+    norms: Option<&'a [u8]>,
+    doc: i32,
+}
+
+impl<'a> SimTermScorer<'a> {
+    pub(crate) const fn new(
+        pe: Box<PostingsEnum<'a>>,
+        weight: crate::search::searcher::SimWeight,
+        norms: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            pe,
+            weight,
+            norms,
+            doc: -1,
+        }
+    }
+}
+
+impl Scorer for SimTermScorer<'_> {
+    fn doc_id(&self) -> i32 {
+        self.doc
+    }
+    fn next_doc(&mut self) -> i32 {
+        self.doc = self.pe.next_doc();
+        self.doc
+    }
+    fn advance(&mut self, target: i32) -> i32 {
+        self.doc = self.pe.advance(target);
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        let norm = self.norms.map_or(1, |n| n[self.doc as usize]);
+        self.weight.score(self.pe.freq() as f32, norm)
+    }
+    fn cost(&self) -> i64 {
+        self.pe.cost()
     }
 }
 

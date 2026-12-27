@@ -21,7 +21,6 @@
 use crate::codec::postings_reader::{NO_MORE_DOCS, PostingsEnum};
 use crate::index::SegmentReader;
 use crate::search::scorer::Scorer;
-use crate::sim::Bm25;
 
 /// A position is exhausted for the current doc (`Spans.NO_MORE_POSITIONS`).
 pub(crate) const NO_MORE_POSITIONS: i32 = i32::MAX;
@@ -841,17 +840,21 @@ impl FirstSpans<'_> {
 // ---- scorer ----
 
 /// Doc-at-a-time span scorer: the span frequency `Σ 1/(1 + width)` over the matches,
-/// scored with BM25 like Lucene's `SpanScorer`.
+/// scored with the configured similarity like Lucene's `SpanScorer`.
 pub(crate) struct SpanScorer<'a> {
     spans: Spans<'a>,
-    sim: Bm25,
+    sim: crate::search::searcher::SimWeight,
     norms: Option<&'a [u8]>,
     doc: i32,
     freq: f32,
 }
 
 impl<'a> SpanScorer<'a> {
-    pub(crate) const fn new(spans: Spans<'a>, sim: Bm25, norms: Option<&'a [u8]>) -> Self {
+    pub(crate) const fn new(
+        spans: Spans<'a>,
+        sim: crate::search::searcher::SimWeight,
+        norms: Option<&'a [u8]>,
+    ) -> Self {
         Self {
             spans,
             sim,
@@ -922,7 +925,7 @@ pub(crate) fn span_scorer<'a>(
     seg: &'a SegmentReader,
     field: &str,
     query: &SpanQuery,
-    sim: Option<&Bm25>,
+    sim: Option<&crate::search::searcher::SimWeight>,
 ) -> crate::error::Result<Option<SpanScorer<'a>>> {
     let Some(info) = seg.field_infos().get(field) else {
         return Ok(None);
