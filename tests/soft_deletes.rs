@@ -199,3 +199,34 @@ fn update_document_marks_the_old_doc_soft() {
         "the soft-deleted old version is recoverable"
     );
 }
+
+#[test]
+fn tiered_natural_merging_terminates_with_retained_marks() {
+    // a soft-heavy index under the tiered policy: the retained marks re-materialize as
+    // published deletions in every merged segment, so the deleted-percentage budget
+    // stays violated — natural merging must stop instead of re-selecting the same
+    // singleton merge forever
+    let dir = tempfile::tempdir().unwrap();
+    let config = IndexWriterConfig::new(WhitespaceAnalyzer)
+        .soft_deletes(true)
+        .max_buffered_docs(2)
+        .open_mode(OpenMode::Create);
+    let w = IndexWriter::open(dir.path(), config).unwrap();
+    for i in 0..20 {
+        w.add_document(&doc(&i.to_string(), "body text")).unwrap();
+        if i % 5 == 0 {
+            w.commit().unwrap();
+        }
+    }
+    // soft-delete most of the corpus
+    for i in 0..16 {
+        w.delete_documents(&Term::new("id", &i.to_string()));
+    }
+    w.commit().unwrap();
+    w.close().unwrap();
+
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    assert_eq!(s.count(&Query::MatchAll).unwrap(), 4);
+    let r = IndexSearcher::new(DirectoryReader::open_include_soft(dir.path()).unwrap());
+    assert_eq!(r.count(&Query::SoftDeleted).unwrap(), 16);
+}

@@ -1239,6 +1239,7 @@ impl IndexWriter {
     }
 
     fn maybe_merge(config: &IndexWriterConfig, state: &mut WriterState, dir: &Path) -> Result<()> {
+        let mut before = state.infos.segments.len();
         loop {
             match &config.merge_policy {
                 crate::index::merge::MergePolicy::Log(p) => {
@@ -1263,6 +1264,16 @@ impl IndexWriter {
                             .collect();
                         Self::merge_names(config, state, dir, &names)?;
                     }
+                    // A merge that changes neither the segment count nor any published
+                    // deletion count cannot make progress: under a soft-deletes
+                    // retention policy the marks re-materialize in every merged
+                    // segment, so the deleted-percentage budget would keep re-selecting
+                    // the same singleton merge forever. Stop instead (Lucene never hits
+                    // this because its merges expunge deletions outright).
+                    if state.infos.segments.len() == before {
+                        return Ok(());
+                    }
+                    before = state.infos.segments.len();
                 }
             }
         }
