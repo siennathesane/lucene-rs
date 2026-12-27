@@ -111,6 +111,7 @@ impl crate::analysis::AnalyzerSink for AccSink<'_> {
 pub struct DocumentsBuffer {
     columns: Columns,
     points: PointFields,
+    points_nd: crate::index::points::NdPointFields,
     vectors: std::collections::BTreeMap<u32, Vec<f32>>,
     fields: Vec<Option<FieldBuffer>>,
     stored: StoredFieldsWriter,
@@ -138,13 +139,19 @@ pub fn validate(doc: &Document, infos: &mut FieldInfos) -> Result<Vec<u32>> {
                 // to the same column; types must agree (enforced by `get_or_add` too).
                 SortValue::from_field(&f.value, kind)?;
             }
-            if let Some(kind) = f.field_type.point_kind
-                && crate::index::points::point_bits(kind, &f.value).is_none()
-            {
-                return Err(Error::IllegalArgument(format!(
-                    "point value has the wrong type or is not finite: {}",
-                    f.name
-                )));
+            if let Some(kind) = f.field_type.point_kind {
+                let ok = if f.field_type.point_dims > 1 {
+                    crate::index::points::nd_point_dims(&f.value)
+                        .is_some_and(|dims| u32::try_from(dims) == Ok(f.field_type.point_dims))
+                } else {
+                    crate::index::points::point_bits(kind, &f.value).is_some()
+                };
+                if !ok {
+                    return Err(Error::IllegalArgument(format!(
+                        "point value has the wrong type or is not finite: {}",
+                        f.name
+                    )));
+                }
             }
             if f.field_type.is_indexed() && f.value.as_str().is_none() {
                 return Err(Error::IllegalArgument(format!(
@@ -191,6 +198,7 @@ impl DocumentsBuffer {
         Self {
             columns: Columns::new(),
             points: PointFields::new(),
+            points_nd: crate::index::points::NdPointFields::new(),
             vectors: std::collections::BTreeMap::new(),
             fields: Vec::new(),
             stored: StoredFieldsWriter::new(),
@@ -248,18 +256,32 @@ impl DocumentsBuffer {
                 self.bytes_used += dim * 4;
             }
             if let Some(kind) = field.field_type.point_kind {
-                let Some(bits) = crate::index::points::point_bits(kind, &field.value) else {
-                    return Err(Error::IllegalArgument(format!(
-                        "point value has the wrong type or is not finite: {}",
-                        field.name
-                    )));
-                };
-                let _ = kind;
-                let rows = self.points.entry(number).or_default();
-                rows.push(Point {
-                    value: bits,
-                    doc: doc_id,
-                });
+                if field.field_type.point_dims > 1 {
+                    let crate::document::FieldValue::Bytes(packed) = &field.value else {
+                        return Err(Error::IllegalArgument(format!(
+                            "point value has the wrong type or is not finite: {}",
+                            field.name
+                        )));
+                    };
+                    let rows = self.points_nd.entry(number).or_default();
+                    rows.push(crate::index::points::NdPoint {
+                        packed: packed.clone(),
+                        doc: doc_id,
+                    });
+                } else {
+                    let Some(bits) = crate::index::points::point_bits(kind, &field.value) else {
+                        return Err(Error::IllegalArgument(format!(
+                            "point value has the wrong type or is not finite: {}",
+                            field.name
+                        )));
+                    };
+                    let _ = kind;
+                    let rows = self.points.entry(number).or_default();
+                    rows.push(Point {
+                        value: bits,
+                        doc: doc_id,
+                    });
+                }
             }
             if let Some(kind) = field.field_type.doc_values {
                 let value = SortValue::from_field(&field.value, kind)?;
@@ -588,6 +610,7 @@ impl DocumentsBuffer {
         w.set_stored(self.stored);
         w.set_doc_values(self.columns);
         w.set_points(self.points);
+        w.set_points_nd(self.points_nd);
         w.finish(dir)
     }
 }

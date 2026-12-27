@@ -34,6 +34,7 @@ use std::path::Path;
 pub(crate) mod doc_values;
 pub(crate) mod dv_reader;
 pub(crate) mod points;
+pub(crate) mod points_nd;
 pub(crate) mod points_reader;
 pub(crate) mod postings;
 pub mod quantized;
@@ -556,9 +557,13 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
             ));
         }
         write_map_of_strings(&mut out, &attributes);
-        out.write_vint(u32::from(f.point_kind.is_some()));
+        out.write_vint(if f.point_kind.is_some() {
+            f.point_dims
+        } else {
+            0
+        }); // pointDimensionCount
         if f.point_kind.is_some() {
-            out.write_vint(1); // pointIndexDimensionCount
+            out.write_vint(f.point_dims); // pointIndexDimensionCount
             out.write_vint(8); // pointNumBytes (i64/f64)
         }
         let (dim, sim) = f.vector.unwrap_or((0, crate::VectorSim::Euclidean));
@@ -764,6 +769,7 @@ mod tests {
                 has_norms: false,
                 doc_values: None,
                 point_kind: None,
+                point_dims: 1,
                 vector: None,
                 dv_multi: false,
                 soft_deletes: false,

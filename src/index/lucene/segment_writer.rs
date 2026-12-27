@@ -63,6 +63,7 @@ pub struct LuceneSegmentWriter {
     stored: Option<StoredFieldsWriter>,
     columns: Columns,
     points: PointFields,
+    points_nd: crate::index::points::NdPointFields,
     vectors: BTreeMap<u32, Vec<f32>>,
     index_sort: Option<Vec<SortField>>,
 }
@@ -85,6 +86,7 @@ impl LuceneSegmentWriter {
             stored: None,
             columns: Columns::new(),
             points: PointFields::new(),
+            points_nd: crate::index::points::NdPointFields::new(),
             vectors: BTreeMap::new(),
             index_sort: None,
         }
@@ -209,6 +211,10 @@ impl LuceneSegmentWriter {
         self.points = points;
     }
 
+    pub fn set_points_nd(&mut self, points_nd: crate::index::points::NdPointFields) {
+        self.points_nd = points_nd;
+    }
+
     pub fn set_vectors(&mut self, vectors: BTreeMap<u32, Vec<f32>>) {
         self.vectors = vectors;
     }
@@ -236,6 +242,7 @@ impl LuceneSegmentWriter {
         let mut mentioned = self.indexed.clone();
         mentioned.extend(self.columns.keys().copied());
         mentioned.extend(self.points.keys().copied());
+        mentioned.extend(self.points_nd.keys().copied());
         mentioned.extend(self.vectors.keys().copied());
         files.extend(doc_values_files(&id, &self.schema, &self.columns, max_doc));
         files.extend(stored_files(
@@ -252,7 +259,7 @@ impl LuceneSegmentWriter {
             &self.indexed,
             &self.field_norms,
         ));
-        files.extend(points_files(&id, &self.points));
+        files.extend(points_files(&id, &self.points, &self.points_nd));
         files.extend(vector_files(&id, &self.schema, &self.vectors, max_doc)?);
 
         // the segment's metadata must match its files: a stored-only mention of
@@ -271,7 +278,7 @@ impl LuceneSegmentWriter {
                     info.doc_values = None;
                     info.dv_multi = false;
                 }
-                if !self.points.contains_key(number) {
+                if !self.points.contains_key(number) && !self.points_nd.contains_key(number) {
                     info.point_kind = None;
                 }
                 if !self.vectors.contains_key(number) {
@@ -482,15 +489,25 @@ fn norms_files(
     norms.finish()
 }
 
-/// Point files for every point field with a value in this segment.
-fn points_files(id: &[u8; 16], points: &PointFields) -> Vec<SegmentFile> {
-    if points.is_empty() {
+/// Point files for every point field with a value in this segment: 1-D fields
+/// take the sorted single-dimension path, N-dimensional fields the recursive
+/// split-dimension path, both into the shared `.kdd`/`.kdm`/`.kdi` streams.
+fn points_files(
+    id: &[u8; 16],
+    points: &PointFields,
+    points_nd: &crate::index::points::NdPointFields,
+) -> Vec<SegmentFile> {
+    if points.is_empty() && points_nd.is_empty() {
         return Vec::new();
     }
     let mut writer = LucenePointsWriter::new(id);
     for (number, rows) in points {
         let pts: Vec<(u64, u32)> = rows.iter().map(|p| (p.value, p.doc)).collect();
         writer.write_field(*number, pts);
+    }
+    for (number, rows) in points_nd {
+        let pts: Vec<(Vec<u8>, u32)> = rows.iter().map(|p| (p.packed.clone(), p.doc)).collect();
+        super::points_nd::write_field_ndims(&mut writer, *number, pts);
     }
     writer.finish()
 }

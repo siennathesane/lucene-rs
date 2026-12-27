@@ -16,6 +16,9 @@ pub struct FieldInfo {
     pub has_norms: bool,
     /// The field carries indexed numeric points of this value type (range filters).
     pub point_kind: Option<DocValuesType>,
+    /// Point dimension count (1 for single-value points, more for N-dimensional
+    /// long points).
+    pub point_dims: u32,
     /// The field carries a dense knn vector: dimension and similarity.
     pub vector: Option<(u32, VectorSim)>,
     /// The knn vectors are scalar-quantized (`Lucene104ScalarQuantizedVectorsFormat`)
@@ -100,6 +103,7 @@ impl FieldInfos {
             index_options: ft.index_options,
             has_norms: ft.is_indexed() && !ft.omit_norms,
             point_kind: ft.point_kind,
+            point_dims: ft.point_dims,
             vector: ft.vector,
             vector_quantized: ft.vector_quantized,
             dv_multi: false,
@@ -148,6 +152,12 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
             a.name
         )));
     }
+    if a.point_kind.is_some() && b.point_kind.is_some() && a.point_dims != b.point_dims {
+        return Err(Error::IllegalArgument(format!(
+            "cannot change point dimension count of {}",
+            a.name
+        )));
+    }
     if let (Some((ad, asim)), Some((bd, bsim))) = (a.vector, b.vector)
         && (ad != bd || asim != bsim)
     {
@@ -163,6 +173,11 @@ fn merge_info(a: &FieldInfo, b: &FieldInfo) -> Result<FieldInfo> {
     };
     merged.doc_values = a.doc_values.or(b.doc_values);
     merged.point_kind = a.point_kind.or(b.point_kind);
+    merged.point_dims = if a.point_kind.is_some() {
+        a.point_dims
+    } else {
+        b.point_dims
+    };
     merged.vector = a.vector.or(b.vector);
     merged.dv_multi = a.dv_multi || b.dv_multi;
     Ok(merged)

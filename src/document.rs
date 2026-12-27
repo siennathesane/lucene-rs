@@ -1,6 +1,8 @@
 //! Documents and fields, mirroring Lucene's `Document`, `Field`, `FieldType`, `TextField`,
 //! `StringField` and `StoredField`.
 
+use crate::index::doc_values::sortable_i64;
+
 /// What an indexed field records in its postings (Lucene's `IndexOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IndexOptions {
@@ -74,6 +76,9 @@ pub struct FieldType {
     /// variant selects the value type (`Some(I64)` for `point_i64`, `Some(F64)` for
     /// `point_f64`, `None` for no points).
     pub point_kind: Option<DocValuesType>,
+    /// Point dimension count (Lucene's `pointDimensionCount`): 1 for `point_i64`/
+    /// `point_f64`, more for N-dimensional long points.
+    pub point_dims: u32,
     /// The field carries a dense knn vector of this dimension with this similarity
     /// (Lucene's `KnnFloatVectorField`).
     pub vector: Option<(u32, VectorSim)>,
@@ -93,6 +98,7 @@ impl FieldType {
         stored: false,
         omit_norms: false,
         point_kind: None,
+        point_dims: 1,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -105,6 +111,7 @@ impl FieldType {
         stored: false,
         omit_norms: true,
         point_kind: None,
+        point_dims: 1,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -117,6 +124,7 @@ impl FieldType {
         stored: true,
         omit_norms: true,
         point_kind: None,
+        point_dims: 1,
         vector: None,
         vector_quantized: false,
         payloads: false,
@@ -294,6 +302,26 @@ impl Field {
         Self::new(name, value, ft)
     }
 
+    /// Indexed N-dimensional long point (Lucene's `LongPoint` over several
+    /// dimensions): each document point packs one sortable big-endian value per
+    /// dimension; range filters span every dimension. One value per dimension is
+    /// [`Field::point_i64`].
+    pub fn point_i64_nd(name: impl Into<String>, values: &[i64]) -> Self {
+        let mut packed = Vec::with_capacity(values.len().saturating_mul(8));
+        for v in values {
+            packed.extend_from_slice(&sortable_i64(*v).to_be_bytes());
+        }
+        let mut ft = FieldType::STORED_ONLY.stored(false);
+        ft.point_kind = Some(DocValuesType::I64);
+        ft.point_dims = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        Self {
+            name: name.into(),
+            value: FieldValue::Bytes(packed),
+            field_type: ft,
+            payloads: Vec::new(),
+        }
+    }
+
     /// Dense knn vector (Lucene's `KnnFloatVectorField`): approximate nearest-neighbor
     /// search over `vector` with `sim`. Not stored; one vector per document per field
     /// (dense in this version, ordinal = document id).
@@ -310,6 +338,7 @@ impl Field {
                 stored: false,
                 omit_norms: true,
                 point_kind: None,
+                point_dims: 1,
                 vector: Some((dim, sim)),
                 vector_quantized: false,
                 payloads: false,

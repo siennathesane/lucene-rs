@@ -15,6 +15,30 @@ pub struct Point {
 /// Writer-side accumulation per field number.
 pub type PointFields = BTreeMap<u32, Vec<Point>>;
 
+/// One N-dimensional point to index: packed sortable bytes (dims × 8,
+/// big-endian) and the document.
+#[derive(Clone, Debug)]
+pub struct NdPoint {
+    pub packed: Vec<u8>,
+    pub doc: u32,
+}
+
+/// Writer-side accumulation per field number for N-dimensional fields.
+pub type NdPointFields = BTreeMap<u32, Vec<NdPoint>>;
+
+/// Dimension count of an N-dim i64 point field value (packed sortable bytes,
+/// big-endian): `None` unless the value is raw bytes whose length is a
+/// non-zero multiple of 8.
+#[must_use]
+pub const fn nd_point_dims(v: &FieldValue) -> Option<usize> {
+    match v {
+        FieldValue::Bytes(bytes) if !bytes.is_empty() && bytes.len() % 8 == 0 => {
+            Some(bytes.len() / 8)
+        }
+        _ => None,
+    }
+}
+
 /// Sortable bits of a numeric point value (rejects NaN doubles and non-numeric values).
 pub const fn point_bits(kind: DocValuesType, v: &FieldValue) -> Option<u64> {
     match (kind, v) {
