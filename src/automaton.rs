@@ -174,7 +174,7 @@ impl Automaton {
     /// Whether every byte string is accepted from `start`. The automaton is minimized, so
     /// equivalent states are merged: the state is universal exactly when it is accepting
     /// and its transitions are self-loops covering the whole byte range.
-    fn is_universal_state(&self, start: usize) -> bool {
+    pub(crate) fn is_universal_state(&self, start: usize) -> bool {
         if !self.accepts(start) {
             return false;
         }
@@ -1209,5 +1209,330 @@ mod tests {
         // …and a range whose strings share only the prefix "ab" boundary: [ab, ab\x01)
         // contains exactly "ab" — accepted
         assert!(w.accepts_all_in_range(b"ab", Some(b"ab\x01")));
+    }
+}
+
+/// `IntersectTermsEnum` over the segment's materialized dictionary: the sorted
+/// terms ARE the trie. Automaton states advance incrementally along shared
+/// prefixes; a dead prefix skips its whole range (nothing under it can be
+/// live); a universal state bulk-accepts its whole range through the prefix
+/// docFreq sum — the arc-level pruning that keeps scattered fuzzy counts off
+/// the per-term walk (#39).
+struct SortedWalk<'a> {
+    terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    aut: &'a Automaton,
+    /// prefix docFreq sums: `psum[i] = Σ doc_freq of terms[..i]`
+    psum: Vec<u64>,
+}
+
+impl<'a> SortedWalk<'a> {
+    fn new(
+        terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+        aut: &'a Automaton,
+    ) -> Self {
+        let mut psum = Vec::with_capacity(terms.len() + 1);
+        psum.push(0u64);
+        for (_, meta) in terms {
+            let last = psum[psum.len() - 1];
+            psum.push(last.saturating_add(u64::from(meta.doc_freq)));
+        }
+        Self { terms, aut, psum }
+    }
+
+    /// First index >= `from` whose term does NOT start with `prefix`.
+    fn range_end(&self, from: usize, prefix: &[u8]) -> usize {
+        let mut lo = from;
+        let mut hi = self.terms.len();
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if self.terms[mid].0.starts_with(prefix) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Visits every accepted term: `on_term(i)` per matching term, `on_range(from, end)`
+    /// per bulk-accepted universal subtree (already inclusive of every term in it).
+    /// Returns the set as (matched indices, bulk ranges) so count and collect share
+    /// one traversal.
+    fn walk(&self) -> (Vec<usize>, Vec<(usize, usize)>) {
+        let mut matches = Vec::new();
+        let mut ranges = Vec::new();
+        if self.terms.is_empty() {
+            return (matches, ranges);
+        }
+        // `states[d]` = automaton state after consuming the first `d` bytes of the
+        // current term's prefix context (states[0] = start)
+        let mut states: Vec<usize> = vec![0];
+        let mut prev: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < self.terms.len() {
+            let term = self.terms[i].0.as_slice();
+            let common = prev
+                .iter()
+                .zip(term.iter())
+                .take_while(|(x, y)| x == y)
+                .count();
+            states.truncate(common + 1);
+            let mut state = states[common];
+            let mut dead_at = None;
+            for (d, &b) in term.iter().enumerate().skip(common) {
+                if let Some(next) = self.aut.step(state, b) {
+                    states.push(next);
+                    state = next;
+                } else {
+                    dead_at = Some(d);
+                    break;
+                }
+            }
+            if let Some(d) = dead_at {
+                // nothing under term[..=d] can be live: skip the whole prefix range
+                i = self.range_end(i, &term[..=d]);
+                prev = term[..=d].to_vec();
+                continue;
+            }
+            if self.aut.is_universal_state(state) {
+                // every continuation from here is accepted: the whole subtree bulk-adds
+                let end = self.range_end(i, term);
+                ranges.push((i, end));
+                i = end;
+                prev.clear();
+                prev.extend_from_slice(term);
+                continue;
+            }
+            if self.aut.accepts(state) {
+                matches.push(i);
+            }
+            i += 1;
+            prev.clear();
+            prev.extend_from_slice(term);
+        }
+        (matches, ranges)
+    }
+
+    /// Total docFreq over every accepted term.
+    #[must_use]
+    pub fn doc_freq_sum(&self) -> u64 {
+        let (matches, ranges) = self.walk();
+        let mut total = 0u64;
+        for &i in &matches {
+            total = total.saturating_add(u64::from(self.terms[i].1.doc_freq));
+        }
+        for (from, end) in ranges {
+            total = total.saturating_add(self.psum[end].saturating_sub(self.psum[from]));
+        }
+        total
+    }
+
+    /// Every accepted `(term, meta)` in dictionary order: one merge loop over
+    /// singles and bulk ranges by start index (ranges are disjoint and ascending).
+    #[must_use]
+    pub fn intersect(&self) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
+        let (matches, ranges) = self.walk();
+        let mut out = Vec::new();
+        let mut mi = 0usize;
+        let mut ri = 0usize;
+        loop {
+            let next_match = matches.get(mi).copied();
+            let next_range = ranges.get(ri).copied();
+            let (Some(m), Some((from, end))) = (next_match, next_range) else {
+                break;
+            };
+            if from <= m {
+                out.extend(self.terms[from..end].iter().cloned());
+                ri += 1;
+                while matches.get(mi).is_some_and(|&x| x < end) {
+                    mi += 1;
+                }
+            } else {
+                out.push(self.terms[m].clone());
+                mi += 1;
+            }
+        }
+        // tail: singles then remaining bulk ranges (all past the last merge point)
+        while let Some(&m) = matches.get(mi) {
+            out.push(self.terms[m].clone());
+            mi += 1;
+        }
+        while let Some(&(from, end)) = ranges.get(ri) {
+            out.extend(self.terms[from..end].iter().cloned());
+            ri += 1;
+        }
+        out
+    }
+}
+
+impl Automaton {
+    /// The doc-freq sum over the sorted dictionary for the terms this automaton
+    /// accepts, pruning dead prefixes and bulk-summing universal subtrees
+    /// (Lucene's `IntersectTermsEnum` counting path, #39).
+    #[must_use]
+    pub fn walk_doc_freqs(
+        &self,
+        terms: &[(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    ) -> u64 {
+        SortedWalk::new(terms, self).doc_freq_sum()
+    }
+
+    /// Every accepted `(term, meta)` from the sorted dictionary, in order, with the
+    /// same pruning (match sets must stay exactly equal to the per-term scan).
+    #[must_use]
+    pub fn intersect_terms(
+        &self,
+        terms: &[(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    ) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
+        SortedWalk::new(terms, self).intersect()
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use crate::codec::postings_reader::TermMeta;
+
+    fn meta(df: u32) -> TermMeta {
+        TermMeta {
+            doc_freq: df,
+            total_term_freq: u64::from(df),
+            doc_start_fp: 0,
+            pos_start_fp: 0,
+            pay_start_fp: 0,
+            last_pos_block_offset: -1,
+            singleton_doc_id: -1,
+        }
+    }
+
+    fn naive_doc_freq(aut: &Automaton, terms: &[(Vec<u8>, TermMeta)]) -> u64 {
+        terms
+            .iter()
+            .filter(|(t, _)| aut.run(t))
+            .map(|(_, m)| u64::from(m.doc_freq))
+            .sum()
+    }
+
+    fn naive_intersect(aut: &Automaton, terms: &[(Vec<u8>, TermMeta)]) -> Vec<Vec<u8>> {
+        terms
+            .iter()
+            .filter(|(t, _)| aut.run(t))
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    fn check(aut: &Automaton, terms: &[(Vec<u8>, TermMeta)]) {
+        let walk = SortedWalk::new(terms, aut);
+        assert_eq!(
+            walk.doc_freq_sum(),
+            naive_doc_freq(aut, terms),
+            "count mismatch for {:?}",
+            terms
+                .iter()
+                .map(|(t, _)| String::from_utf8_lossy(t))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            walk.intersect()
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>(),
+            naive_intersect(aut, terms),
+            "match-set mismatch"
+        );
+    }
+
+    fn dict() -> Vec<(Vec<u8>, TermMeta)> {
+        [
+            ("bar", 3),
+            ("bare", 1),
+            ("bark", 2),
+            ("car", 5),
+            ("care", 7),
+            ("carp", 11),
+            ("cart", 13),
+            ("core", 17),
+            ("door", 19),
+            ("forest", 23),
+            ("formal", 29),
+            ("format", 31),
+            ("form", 37),
+            ("forge", 41),
+        ]
+        .into_iter()
+        .map(|(t, df)| (t.as_bytes().to_vec(), meta(df)))
+        .collect()
+    }
+
+    #[test]
+    fn pruned_walk_equals_per_term_scan() {
+        let terms = dict();
+        check(&Automaton::compile(&Nfa::word(b"bark")), &terms);
+        check(&Automaton::compile(&Nfa::word(b"care")), &terms);
+        check(&Automaton::compile(&Nfa::word(b"zzz")), &terms);
+        // prefix-like: matches care, carp, cart (b/bare/bark via ?? no)
+        check(
+            &Automaton::compile(&Nfa::concat(&Nfa::word(b"car"), &Nfa::any_string())),
+            &terms,
+        );
+        // wildcard across shared prefixes
+        check(
+            &Automaton::compile(&Nfa::concat(&Nfa::word(b"for"), &Nfa::any_string())),
+            &terms,
+        );
+    }
+
+    #[test]
+    fn pruned_walk_matches_fuzzy_and_wildcard_automata() {
+        let terms = dict();
+        let fuzzy = Automaton::compile(&Nfa::levenshtein(b"cart", 1));
+        check(&fuzzy, &terms);
+        let fuzzy2 = Automaton::compile(&Nfa::levenshtein(b"fore", 2));
+        check(&fuzzy2, &terms);
+        let wild = Automaton::compile(&Nfa::concat(&Nfa::word(b"c"), &Nfa::any_string()));
+        check(&wild, &terms);
+    }
+
+    /// Deterministic pseudo-random dictionary: the pruned shortcuts (dead-prefix
+    /// skips, universal bulk ranges) must reproduce the naive scan exactly.
+    #[test]
+    fn pruned_walk_random_dictionaries_match_naive() {
+        let mut seed = 0x1234_5678_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % 97
+        };
+        for round in 0..8 {
+            let alphabet: &[u8] = if round % 2 == 0 { b"abc" } else { b"ab" };
+            let mut terms: Vec<(Vec<u8>, TermMeta)> = Vec::new();
+            let mut prev: Vec<u8> = Vec::new();
+            for _ in 0..200 {
+                // mostly extend the previous term: heavy shared prefixes
+                let t = if !prev.is_empty() && next() % 3 != 0 {
+                    let mut t = prev.clone();
+                    t.push(alphabet[(next() as usize) % alphabet.len()]);
+                    t
+                } else {
+                    let len = 1 + (next() as usize) % 4;
+                    (0..len)
+                        .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                        .collect::<Vec<_>>()
+                };
+                prev = t.clone();
+                terms.push((t, meta(u32::try_from(next() % 50).unwrap_or(1) + 1)));
+            }
+            // the walk's binary-search skips need the dictionary order the segment
+            // reader guarantees; the generator doesn't, so restore it here
+            terms.sort_by(|a, b| a.0.cmp(&b.0));
+            terms.dedup_by(|a, b| a.0 == b.0);
+            for pat in ["a", "ab", "abc", "aab", "b", "c"] {
+                let aut = Automaton::compile(&Nfa::levenshtein(pat.as_bytes(), 1));
+                check(&aut, &terms);
+            }
+            let wild = Automaton::compile(&Nfa::concat(&Nfa::word(b"a"), &Nfa::any_string()));
+            check(&wild, &terms);
+        }
     }
 }
