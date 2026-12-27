@@ -464,6 +464,100 @@ impl SegmentReader {
         Some(u64::try_from(docs.len()).unwrap_or(u64::MAX))
     }
 
+    /// Count of documents matching BOTH a term and a points-backed contiguous
+    /// range: the range's matching points form a value-sorted slice, so the
+    /// intersection builds the smaller side's doc bitset and walks the other's
+    /// postings sequentially — no per-document advances and no materialized
+    /// doc list (the wall the conjunction chase hit).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_sign_loss,
+        clippy::indexing_slicing,
+        clippy::too_many_lines
+    )] // the bitset indexing mirrors the codec's hot-path shapes; a corrupt
+    // slice panics, it never reads out of bounds
+    pub(crate) fn count_term_points_conjunction(
+        &self,
+        term_field: &str,
+        term_bytes: &[u8],
+        range_field: &str,
+        lower: &std::ops::Bound<SortValue>,
+        upper: &std::ops::Bound<SortValue>,
+    ) -> Option<u64> {
+        use crate::codec::postings_reader::NO_MORE_DOCS;
+        let data = self.data.as_lucene();
+        let range_info = self.info.fields.get(range_field)?;
+        let points = data.points.as_ref()?.field(range_info.number)?;
+        let lo_bits = Self::to_bits_bound(lower)?;
+        let hi_bits = Self::to_bits_bound(upper)?;
+        let (lo, hi) = points.matching_slice(&lo_bits, &hi_bits);
+        // lo <= hi by construction: matching_slice returns a valid span
+        #[allow(clippy::indexing_slicing)]
+        let slice = &points.points[lo..hi];
+        let term_info = self.info.fields.get(term_field)?;
+        let Some((_, meta)) = self
+            .term_meta(term_field, term_bytes)
+            .map(|(f, m)| (f.number, m))
+        else {
+            return Some(0); // the term occurs nowhere: the conjunction is empty
+        };
+        let mut postings = self.postings(term_info, &meta, false, false);
+        let live = self.live_docs();
+
+        // use this path when the term's postings walk is cheap relative to the
+        // chase (whose lead first materializes the range's document list — a
+        // full scan of the field's points): roughly doc_freq under ~50k. The
+        // shape depends on which side is smaller:
+        // - df <= slice: a bitset over the slice's docs, tested per posting
+        // - df > slice: a bitset over the term's docs (grown during one
+        //   postings walk), tested per slice entry
+        let df = usize::try_from(meta.doc_freq).unwrap_or(usize::MAX);
+        if df > 50_000 {
+            return None;
+        }
+        if df <= slice.len() {
+            let highest = slice.last().map_or(0, |(_, doc)| *doc);
+            let mut in_range = vec![0u64; highest as usize / 64 + 1];
+            for (_, doc) in slice {
+                in_range[(*doc as usize) / 64] |= 1u64 << (*doc as usize % 64);
+            }
+            let mut n = 0u64;
+            let mut d = postings.next_doc();
+            while d != NO_MORE_DOCS {
+                let doc = u32::try_from(d).unwrap_or(u32::MAX);
+                if in_range[doc as usize / 64] & (1u64 << (doc as usize % 64)) != 0
+                    && live.is_none_or(|l| l.get(doc))
+                {
+                    n += 1;
+                }
+                d = postings.next_doc();
+            }
+            return Some(n);
+        }
+        let mut has_term: Vec<u64> = Vec::new();
+        let mut d = postings.next_doc();
+        while d != NO_MORE_DOCS {
+            let doc = d as usize;
+            if doc / 64 >= has_term.len() {
+                has_term.resize(doc / 64 + 1, 0);
+            }
+            has_term[doc / 64] |= 1u64 << (doc % 64);
+            d = postings.next_doc();
+        }
+        let mut n = 0u64;
+        for (_, doc) in slice {
+            let word = *doc as usize / 64;
+            if word < has_term.len()
+                && has_term[word] & (1u64 << (*doc as usize % 64)) != 0
+                && live.is_none_or(|l| l.get(*doc))
+            {
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+
     /// Distinct documents with a point of `field` inside the box.
     pub(crate) fn points_box_count(
         &self,
