@@ -534,16 +534,10 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return 0;
         };
-        if data.terms.field(info.number).is_none() {
+        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
             return 0;
-        }
-        let mut total = 0u64;
-        for (term, meta) in data.iter_terms(info.number) {
-            if aut.run(&term) {
-                total = total.saturating_add(u64::from(meta.doc_freq));
-            }
-        }
-        total
+        };
+        aut.walk_doc_freqs(field_terms)
     }
 
     /// Every (term, meta) whose term the automaton accepts, in dictionary order.
@@ -556,10 +550,10 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return Vec::new();
         };
-        data.iter_terms(info.number)
-            .into_iter()
-            .filter(|(term, _)| aut.run(term))
-            .collect()
+        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
+            return Vec::new();
+        };
+        aut.intersect_terms(field_terms)
     }
 
     /// Postings metadata of `term` in `field`, if present.
