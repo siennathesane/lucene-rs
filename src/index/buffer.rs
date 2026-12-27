@@ -31,7 +31,8 @@ use std::path::Path;
 
 struct TermBuf {
     last_doc: i32,
-    /// Per doc: vInt(docDelta) [vInt(freq)] [freq x vInt(positionDelta)]
+    /// Per doc: vInt(docDelta) [vInt(freq)] [freq x (vInt(positionDelta)
+    /// [vInt(startDelta) vInt(endDelta)] [vInt(payloadIdx)])]
     buf: Vec<u8>,
 }
 
@@ -41,16 +42,21 @@ struct FieldBuffer {
     has_positions: bool,
     has_offsets: bool,
     has_norms: bool,
+    has_payloads: bool,
     ids: FxHashMap<Box<[u8]>, u32>,
     terms: Vec<TermBuf>,
     norms: Vec<u8>,
+    /// The field's distinct payloads; postings reference them by index.
+    payloads: Vec<Vec<u8>>,
 }
 
 /// One field of the document being inverted.
 #[derive(Default)]
 struct FieldAcc {
     number: u32,
-    pairs: Vec<(u32, u32, u32, u32)>, // (term id, position, start offset, end offset)
+    // (term id, position, start offset, end offset, payload index into the field's
+    // payload table)
+    pairs: Vec<(u32, u32, u32, u32, u32)>,
     length: u32,
     position: i64,
 }
@@ -61,6 +67,9 @@ struct AccSink<'a> {
     acc: &'a mut FieldAcc,
     bytes_used: &'a mut usize,
     want_offsets: bool,
+    /// The document's per-token payloads in token order (empty when the field has
+    /// none).
+    payloads: std::slice::Iter<'a, Vec<u8>>,
 }
 
 impl crate::analysis::AnalyzerSink for AccSink<'_> {
@@ -90,7 +99,12 @@ impl crate::analysis::AnalyzerSink for AccSink<'_> {
             (0, 0)
         };
         let pos = self.acc.position.max(0) as u32;
-        self.acc.pairs.push((id, pos, start, end));
+        let payload_idx = self.payloads.next().map_or(u32::MAX, |p| {
+            let idx = self.fb.payloads.len() as u32;
+            self.fb.payloads.push(p.clone());
+            idx
+        });
+        self.acc.pairs.push((id, pos, start, end, payload_idx));
     }
 }
 
@@ -269,7 +283,7 @@ impl DocumentsBuffer {
             }
         }
         let mut accs = std::mem::take(&mut self.accs);
-        let used = self.invert(doc, &numbers, analyzer, infos, &mut accs);
+        let used = self.invert(doc, &numbers, analyzer, infos, &mut accs)?;
         for acc in &mut accs[..used] {
             self.append_postings(doc_id, acc);
         }
@@ -294,7 +308,7 @@ impl DocumentsBuffer {
         analyzer: &dyn Analyzer,
         infos: &FieldInfos,
         accs: &mut Vec<FieldAcc>,
-    ) -> usize {
+    ) -> Result<usize> {
         let mut used = 0;
         for (f, &number) in doc.fields().iter().zip(numbers) {
             let (Some(text), Some(info)) = (f.value.as_str(), infos.by_number(number)) else {
@@ -311,9 +325,11 @@ impl DocumentsBuffer {
                 has_positions: info.index_options.has_positions(),
                 has_offsets: info.index_options.has_offsets(),
                 has_norms: info.has_norms,
+                has_payloads: info.store_payloads && info.index_options.has_positions(),
                 ids: FxHashMap::default(),
                 terms: Vec::new(),
                 norms: Vec::new(),
+                payloads: Vec::new(),
             });
             let acc_idx = accs[..used]
                 .iter()
@@ -333,25 +349,43 @@ impl DocumentsBuffer {
             let acc = &mut accs[acc_idx];
             let bytes_used = &mut self.bytes_used;
             let want_offsets = f.field_type.index_options.has_offsets();
-            let mut add = AccSink {
-                fb,
-                acc,
-                bytes_used,
-                want_offsets,
-            };
-            if f.field_type.tokenized {
-                analyzer.analyze(&f.name, text, &mut add);
+            let payloads_expected = if f.field_type.payloads {
+                f.payloads.len()
             } else {
-                crate::analysis::AnalyzerSink::token(
-                    &mut add,
-                    text,
-                    1,
-                    0,
-                    u32::try_from(text.len()).unwrap_or(0),
-                );
+                0
+            };
+            {
+                let payloads = f.payloads.iter();
+                let mut add = AccSink {
+                    fb,
+                    acc,
+                    bytes_used,
+                    want_offsets,
+                    payloads,
+                };
+                if f.field_type.tokenized {
+                    analyzer.analyze(&f.name, text, &mut add);
+                } else {
+                    crate::analysis::AnalyzerSink::token(
+                        &mut add,
+                        text,
+                        1,
+                        0,
+                        u32::try_from(text.len()).unwrap_or(0),
+                    );
+                }
+            }
+            // payloads ride token positions: one payload per token, no more, no less
+            if f.field_type.payloads && acc.pairs.len() != payloads_expected {
+                return Err(Error::IllegalArgument(format!(
+                    "field {} carries {} payloads for {} tokens",
+                    f.name,
+                    payloads_expected,
+                    acc.pairs.len()
+                )));
             }
         }
-        used
+        Ok(used)
     }
 
     /// Appends one document's postings (and norm) for one field.
@@ -374,12 +408,15 @@ impl DocumentsBuffer {
             if fb.has_positions {
                 let mut last = 0;
                 let mut last_start = 0;
-                for &(_, p, start, end) in group {
+                for &(_, p, start, end, pidx) in group {
                     push_vint(&mut tb.buf, p - last);
                     if fb.has_offsets {
                         push_vint(&mut tb.buf, start.wrapping_sub(last_start));
                         push_vint(&mut tb.buf, end.wrapping_sub(start));
                         last_start = start;
+                    }
+                    if fb.has_payloads {
+                        push_vint(&mut tb.buf, pidx);
                     }
                     last = p;
                 }
@@ -445,6 +482,7 @@ impl DocumentsBuffer {
     /// Writes the buffered documents as segment `name`. With `index_sort`, documents are
     /// first reordered into sort order (Lucene's `IndexSortConfig`): postings, stored
     /// fields, doc values, points, vectors and norms all take the new document IDs.
+    #[allow(clippy::too_many_lines)] // the postings walk mirrors the on-disk layout
     pub fn flush(
         mut self,
         dir: &Path,
@@ -533,7 +571,13 @@ impl DocumentsBuffer {
                             } else {
                                 (0, 0)
                             };
-                            w.add_position(p, start, end);
+                            let payload = if fb.has_payloads {
+                                let idx = input.read_vint() as usize;
+                                fb.payloads.get(idx).map_or(&[][..], Vec::as_slice)
+                            } else {
+                                &[]
+                            };
+                            w.add_position(p, start, end, payload);
                         }
                     }
                 }

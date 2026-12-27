@@ -7,6 +7,7 @@ use crate::num::{u32_from, usize_from};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // mirrors Lucene's FieldInfo flags
 pub struct FieldInfo {
     pub doc_values: Option<DocValuesType>,
     pub name: String,
@@ -24,6 +25,8 @@ pub struct FieldInfo {
     /// The field designates Lucene's soft-deletes marker: its per-document value
     /// marks the soft-deleted documents (`.fnm` flags bit 0x8).
     pub soft_deletes: bool,
+    /// Per-position payloads ride the postings (`.fnm` flags bit 0x4).
+    pub store_payloads: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,6 +100,7 @@ impl FieldInfos {
             vector: ft.vector,
             dv_multi: false,
             soft_deletes: false,
+            store_payloads: ft.payloads && ft.index_options.has_positions(),
         })?;
         Ok(number)
     }

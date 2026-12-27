@@ -1,7 +1,8 @@
 //! A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6: the
 //! Lucene104 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based
 //! indexing with deletes and merges, BKD-style 1-D points, HNSW vector search, automaton
-//! queries (wildcard/fuzzy/regexp/prefix), span queries (near/or/first), sloppy phrases,
+//! queries (wildcard/fuzzy/regexp/prefix), span queries (near/or/first), postings
+//! payloads, sloppy phrases,
 //! LZ4-compressed stored fields, highlighting, soft deletes with a recovery reader,
 //! index-time sorting, commit
 //! snapshots with deletion policies, doc values, analyzers and the classic query parser;

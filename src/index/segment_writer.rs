@@ -51,8 +51,15 @@ impl SegmentSink {
         self.writer.start_doc(doc, freq);
     }
     #[inline]
-    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
-        self.writer.add_position(position, start_offset, end_offset);
+    pub fn add_position(
+        &mut self,
+        position: u32,
+        start_offset: u32,
+        end_offset: u32,
+        payload: &[u8],
+    ) {
+        self.writer
+            .add_position(position, start_offset, end_offset, payload);
     }
     pub fn finish_term(&mut self, term: &[u8]) {
         self.writer.finish_term(term);

@@ -790,6 +790,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         // soft-deletes field (Lucene94FieldInfosFormat.SOFT_DELETES_FIELD)
         let omits_norms = bits & 0x2 != 0;
         let soft_deletes = bits & 0x8 != 0;
+        let store_payloads = bits & 0x4 != 0; // STORE_PAYLOADS
         let has_norms = index_options == IndexOptions::None || !omits_norms;
         let dv_type = i.read_byte();
         let (mut doc_values, dv_multi) = match dv_type {
@@ -838,6 +839,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             vector,
             dv_multi,
             soft_deletes,
+            store_payloads,
         })?;
     }
     Ok(infos)
