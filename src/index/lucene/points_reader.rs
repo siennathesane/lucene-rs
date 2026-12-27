@@ -128,6 +128,21 @@ pub struct NdPointsField {
     pub cells: Vec<LeafCell>,
 }
 
+/// The sortable big-endian bytes of one dimension's bound at the field's
+/// width: 8-byte dimensions carry the full sortable long, 4-byte dimensions
+/// the sortable int (Lucene's `NumericUtils.intToSortableBytes`).
+fn bound_bytes(value: i64, bytes_per_dim: usize) -> Vec<u8> {
+    if bytes_per_dim == 4 {
+        let v =
+            i64::from(i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX }));
+        let sortable = v ^ i64::from(i32::MIN);
+        let bytes = u32::try_from(sortable & 0xFFFF_FFFF).unwrap_or(0);
+        bytes.to_be_bytes().to_vec()
+    } else {
+        sortable_i64(value).to_be_bytes().to_vec()
+    }
+}
+
 impl NdPointsField {
     fn packed_len(&self) -> usize {
         usize::try_from(self.num_dims).unwrap_or(0) * self.bytes_per_dim
@@ -142,14 +157,13 @@ impl NdPointsField {
         let dims = usize::try_from(self.num_dims).unwrap_or(0);
         let bytes_per_dim = self.bytes_per_dim;
         // value-space bounds to sortable big-endian byte slices for the
-        // packed-byte comparisons
+        // packed-byte comparisons (4-byte dimensions are int-quantized, like
+        // the geo halves: their sortable form flips the 32-bit sign bit)
         let mut lower_bytes = Vec::with_capacity(lower.len() * bytes_per_dim);
         let mut upper_bytes = Vec::with_capacity(upper.len() * bytes_per_dim);
         for (lo, hi) in lower.iter().zip(upper.iter()) {
-            let lo_bytes = sortable_i64(*lo).to_be_bytes();
-            let hi_bytes = sortable_i64(*hi).to_be_bytes();
-            lower_bytes.extend_from_slice(&lo_bytes[8 - bytes_per_dim..]);
-            upper_bytes.extend_from_slice(&hi_bytes[8 - bytes_per_dim..]);
+            lower_bytes.extend_from_slice(&bound_bytes(*lo, bytes_per_dim));
+            upper_bytes.extend_from_slice(&bound_bytes(*hi, bytes_per_dim));
         }
         let cell_inside = |cell: &LeafCell| {
             (0..dims).all(|d| {
@@ -260,7 +274,7 @@ impl LucenePointsReader {
             }
             let _max_points_in_leaf = meta.read_vint();
             let bytes_per_dim = meta.read_vint() as usize;
-            if bytes_per_dim != super::points::BKD_BYTES_PER_DIM {
+            if bytes_per_dim != super::points::BKD_BYTES_PER_DIM && bytes_per_dim != 4 {
                 return Err(corrupt(".kdm: unexpected bytes per dimension"));
             }
             let packed_len = usize::try_from(num_dims).unwrap_or(0) * bytes_per_dim;
@@ -764,6 +778,86 @@ mod nd_tests {
                 "count box {lo:?}..{hi:?}"
             );
         }
+    }
+
+    /// Geo points (`LatLonPoint` encoding, 4-byte dimensions): flush, reopen and
+    /// box queries with the ceil/floor quantization convention, including a
+    /// date-line-crossing box.
+    #[test]
+    fn lat_lon_points_flush_box_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = crate::IndexWriter::open(
+            dir.path(),
+            crate::IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::Create),
+        )
+        .unwrap();
+        // (lat, lon) sample across the globe, including exact pole/line values
+        let samples: [(f64, f64); 12] = [
+            (0.0, 0.0),
+            (41.8919, 12.5113),   // Rome
+            (-33.8688, 151.2093), // Sydney
+            (35.6762, 139.6503),  // Tokyo
+            (55.7558, 37.6173),   // Moscow
+            (-22.9068, -43.1729), // Rio
+            (64.1466, -21.9426),  // Reykjavik
+            (89.999_999_9, 179.999_999_9),
+            (-89.0, -179.5),
+            (10.0, 179.0),
+            (-10.0, -179.0),
+            (45.0, 90.0),
+        ];
+        for (lat, lon) in &samples {
+            w.add_document(&crate::Document::new().with(crate::Field::lat_lon("loc", *lat, *lon)))
+                .unwrap();
+        }
+        w.commit().unwrap();
+        w.close().unwrap();
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        let s = crate::IndexSearcher::new(r);
+
+        let hits_of = |q: &crate::Query| -> Vec<u32> {
+            let mut docs: Vec<u32> = s
+                .search(q, 100)
+                .unwrap()
+                .score_docs
+                .iter()
+                .map(|h| h.doc)
+                .collect();
+            docs.sort_unstable();
+            docs
+        };
+
+        // Europe-ish box: Rome (12.5E) + Moscow (37.6E)
+        let got = hits_of(&crate::Query::lat_lon_box("loc", 30.0, 60.0, 10.0, 45.0));
+        assert_eq!(got, vec![1, 4], "europe box");
+        // a box whose minimum is a document's exact coordinate excludes that
+        // document: the minimum quantizes through CEIL, so the lower bound
+        // sits one cell above the doc's floor-encoded value (verified against
+        // real Lucene's newBoxQuery construction — its own toString shows the
+        // dequantized minimum at 41.89190003, one cell above)
+        let got = hits_of(&crate::Query::lat_lon_box(
+            "loc", 41.8919, 41.892, 12.5113, 12.512,
+        ));
+        assert!(got.is_empty(), "edge-exclusive box: {got:?}");
+        // nudging BOTH minima below Rome's cell includes it (each dimension's
+        // ceil must clear the doc's floor-encoded value)
+        let got = hits_of(&crate::Query::lat_lon_box(
+            "loc", 41.89189, 41.892, 12.51129, 12.512,
+        ));
+        assert_eq!(got, vec![1], "box nudged below the cell edges");
+        // no docs in the south pacific here
+        let got = hits_of(&crate::Query::lat_lon_box(
+            "loc", -50.0, -20.0, 170.0, 180.0,
+        ));
+        assert_eq!(got, Vec::<u32>::new(), "south pacific");
+        // date-line crossing: docs on BOTH sides (179 and -179)
+        let got = hits_of(&crate::Query::lat_lon_box(
+            "loc", -12.0, 12.0, 178.0, -178.0,
+        ));
+        assert_eq!(got, vec![9, 10], "date-line box");
+        // lat = 90 as the minimum can never match
+        let got = hits_of(&crate::Query::lat_lon_box("loc", 90.0, 91.0, 0.0, 1.0));
+        assert_eq!(got, Vec::<u32>::new(), "pole minimum");
     }
 
     /// Merges re-partition the packed rows: after a forced merge the single

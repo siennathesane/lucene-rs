@@ -42,8 +42,17 @@ pub const fn nd_point_dims(v: &FieldValue, num_bytes: usize) -> Option<usize> {
     }
 }
 
-/// `GeoEncodingUtils.encodeLatitude`: the 4-byte quantized latitude (lat = 90
-/// steps down first — the exact pole is unrepresentable).
+/// `NumericUtils.intToSortableBytes`: the sortable 4-byte form of a quantized
+/// geo dimension (sign-bit flipped, big-endian).
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss // the sign flip IS the sortable transform
+)]
+pub const fn sortable_i32_bytes(v: i32) -> [u8; 4] {
+    ((v as u32) ^ 0x8000_0000).to_be_bytes()
+}
+
 /// `GeoEncodingUtils.encodeLatitude`: the 4-byte quantized latitude (lat = 90
 /// steps down first — the exact pole is unrepresentable). Used by the `LatLon`
 /// work in the final `#29` slice.

@@ -328,6 +328,29 @@ impl Field {
         }
     }
 
+    /// Indexed geo point (Lucene's `LatLonPoint`): one (latitude, longitude)
+    /// pair quantized into two 4-byte sortable dimensions, exactly Lucene's
+    /// encoding; box and distance queries run over the BKD points.
+    pub fn lat_lon(name: impl Into<String>, latitude: f64, longitude: f64) -> Self {
+        let mut packed = Vec::with_capacity(8);
+        packed.extend_from_slice(&crate::index::points::sortable_i32_bytes(
+            crate::index::points::encode_latitude(latitude),
+        ));
+        packed.extend_from_slice(&crate::index::points::sortable_i32_bytes(
+            crate::index::points::encode_longitude(longitude),
+        ));
+        let mut ft = FieldType::STORED_ONLY.stored(false);
+        ft.point_kind = Some(DocValuesType::I64);
+        ft.point_dims = 2;
+        ft.point_num_bytes = 4;
+        Self {
+            name: name.into(),
+            value: FieldValue::Bytes(packed),
+            field_type: ft,
+            payloads: Vec::new(),
+        }
+    }
+
     /// Dense knn vector (Lucene's `KnnFloatVectorField`): approximate nearest-neighbor
     /// search over `vector` with `sim`. Not stored; one vector per document per field
     /// (dense in this version, ordinal = document id).

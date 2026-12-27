@@ -37,6 +37,17 @@ pub enum Query {
         lower: Vec<i64>,
         upper: Vec<i64>,
     },
+    /// Geo bounding box (Lucene's `LatLonPoint.newBoxQuery`): the double
+    /// bounds quantize to the 4-byte dimensions (ceil for the minimum, floor
+    /// for the maximum); a box crossing the date line rewrites to the OR of
+    /// the two open-ended boxes.
+    LatLonBox {
+        field: String,
+        min_latitude: f64,
+        max_latitude: f64,
+        min_longitude: f64,
+        max_longitude: f64,
+    },
     /// Documents carrying at least one doc value for the field
     /// (Lucene's `FieldExistsQuery`).
     FieldExists {
@@ -134,6 +145,7 @@ impl Query {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per query shape
     fn eq_impl(&self, other: &Self) -> bool {
         if let Some(v) = self.ranges_eq(other) {
             return v;
@@ -232,6 +244,28 @@ impl Query {
                     upper: bu,
                 },
             ) => fa == fb && al == bl && au == bu,
+            (
+                Self::LatLonBox {
+                    field: fa,
+                    min_latitude: ala,
+                    max_latitude: aha,
+                    min_longitude: alo,
+                    max_longitude: aho,
+                },
+                Self::LatLonBox {
+                    field: fb,
+                    min_latitude: bla,
+                    max_latitude: bha,
+                    min_longitude: blo,
+                    max_longitude: bho,
+                },
+            ) => {
+                fa == fb
+                    && ala.to_bits() == bla.to_bits()
+                    && aha.to_bits() == bha.to_bits()
+                    && alo.to_bits() == blo.to_bits()
+                    && aho.to_bits() == bho.to_bits()
+            }
             _ => false,
         }
     }
@@ -295,6 +329,23 @@ impl Query {
         Self::Prefix {
             field: field.into(),
             prefix: prefix.as_ref().to_string(),
+        }
+    }
+
+    /// Geo bounding box (Lucene's `LatLonPoint.newBoxQuery`).
+    pub fn lat_lon_box(
+        field: impl Into<String>,
+        min_latitude: f64,
+        max_latitude: f64,
+        min_longitude: f64,
+        max_longitude: f64,
+    ) -> Self {
+        Self::LatLonBox {
+            field: field.into(),
+            min_latitude,
+            max_latitude,
+            min_longitude,
+            max_longitude,
         }
     }
 
