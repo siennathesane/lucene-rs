@@ -111,6 +111,7 @@ impl LuceneSegmentWriter {
             freqs: opts.has_freqs(),
             positions: opts.has_positions(),
             offsets: opts.has_offsets(),
+            payloads: info.store_payloads && opts.has_positions(),
             norms: has_norms,
         });
         self.terms.begin_field(number, opts.has_freqs());
@@ -157,9 +158,15 @@ impl LuceneSegmentWriter {
     }
 
     #[inline]
-    pub fn add_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
+    pub fn add_position(
+        &mut self,
+        position: u32,
+        start_offset: u32,
+        end_offset: u32,
+        payload: &[u8],
+    ) {
         self.postings
-            .write_position(position, start_offset, end_offset);
+            .write_position(position, start_offset, end_offset, payload);
     }
 
     /// Ends the current term; terms that ended up with no documents are dropped.

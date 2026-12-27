@@ -571,7 +571,8 @@ impl SegmentReader {
         Some((f.clone(), meta))
     }
 
-    pub(crate) fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
+    #[must_use]
+    pub fn terms_iter(&self, number: u32) -> Option<TermsIter<'_>> {
         let data = self.data.as_lucene();
         let field = data.terms.field(number)?;
         let terms = data.terms.iter_terms(field);
@@ -594,6 +595,7 @@ impl SegmentReader {
             freqs: field.index_options.has_freqs(),
             positions: field.index_options.has_positions(),
             offsets: field.index_options.has_offsets(),
+            payloads: field.store_payloads && field.index_options.has_positions(),
         };
         let empty: &[u8] = &[];
         PostingsEnum::new(

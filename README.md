@@ -33,8 +33,8 @@ Typed numeric ranges, single-value and multi-valued doc values, field sorting an
 with slop and ordering constraints, or, first), HNSW vector search,
 sloppy phrases, LZ4-compressed stored fields, highlighting, soft deletes with recovery
 reads, index-time sorting, commit snapshots with deletion policies, per-thread concurrent
-indexing with NRT readers, concurrent segment search, and Lucene's default
-TieredMergePolicy (the log policy stays selectable).
+indexing with NRT readers, concurrent segment search, per-position postings
+payloads, Lucene's default TieredMergePolicy (the log policy stays selectable).
 [Strata](https://github.com/pc-style/strata),
 a separate search-server repository, consumes the published crate; no HTTP server or web
 framework is included in this workspace.

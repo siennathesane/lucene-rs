@@ -59,6 +59,7 @@ impl DocValuesType {
 }
 
 /// Postings, storage and single-valued column configuration.
+#[allow(clippy::struct_excessive_bools)] // mirrors Lucene's FieldInfo flags
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldType {
     pub doc_values: Option<DocValuesType>,
@@ -76,6 +77,8 @@ pub struct FieldType {
     /// The field carries a dense knn vector of this dimension with this similarity
     /// (Lucene's `KnnFloatVectorField`).
     pub vector: Option<(u32, VectorSim)>,
+    /// Per-position payloads ride the postings (Lucene's `FieldInfo.storePayloads`).
+    pub payloads: bool,
 }
 
 impl FieldType {
@@ -88,6 +91,7 @@ impl FieldType {
         omit_norms: false,
         point_kind: None,
         vector: None,
+        payloads: false,
     };
     /// Lucene's `StringField.TYPE_NOT_STORED`: the exact value as a single token, docs only.
     pub const STRING: Self = Self {
@@ -98,6 +102,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         vector: None,
+        payloads: false,
     };
     /// Lucene's `StoredField.TYPE`: stored, not indexed.
     pub const STORED_ONLY: Self = Self {
@@ -108,6 +113,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         vector: None,
+        payloads: false,
     };
 
     #[must_use]
@@ -123,6 +129,11 @@ impl FieldType {
     #[must_use]
     pub const fn with_omit_norms(mut self, omit: bool) -> Self {
         self.omit_norms = omit;
+        self
+    }
+    #[must_use]
+    pub const fn with_payloads(mut self, payloads: bool) -> Self {
+        self.payloads = payloads;
         self
     }
     #[must_use]
@@ -260,6 +271,10 @@ pub struct Field {
     pub name: String,
     pub value: FieldValue,
     pub field_type: FieldType,
+    /// One payload per analyzed token, in token order (Lucene's per-position payloads).
+    /// Only used when `field_type.payloads` is set; a token-count mismatch is an
+    /// indexing error.
+    pub payloads: Vec<Vec<u8>>,
 }
 
 impl Field {
@@ -290,7 +305,9 @@ impl Field {
                 omit_norms: true,
                 point_kind: None,
                 vector: Some((dim, sim)),
+                payloads: false,
             },
+            payloads: Vec::new(),
         }
     }
 
@@ -343,7 +360,28 @@ impl Field {
             name: name.into(),
             value: value.into(),
             field_type,
+            payloads: Vec::new(),
         }
+    }
+    /// Full-text field with per-position payloads: `tokens` are indexed at sequential
+    /// positions, `payloads[i]` rides token i's position (Lucene's payload-enabled
+    /// `TextField`). Not stored; chain `.stored()` via [`Field::new`] for custom setups.
+    pub fn payloads(name: impl Into<String>, tokens: &[(&str, &[u8])]) -> Self {
+        let value = tokens.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(" ");
+        Self {
+            name: name.into(),
+            value: FieldValue::Text(value),
+            field_type: FieldType::TEXT.with_payloads(true),
+            payloads: tokens.iter().map(|(_, p)| p.to_vec()).collect(),
+        }
+    }
+    /// Attaches per-token payloads to an existing field (token order; see
+    /// [`Field::payloads`]).
+    #[must_use]
+    pub fn with_token_payloads(mut self, payloads: Vec<Vec<u8>>) -> Self {
+        self.field_type.payloads = true;
+        self.payloads = payloads;
+        self
     }
     /// Full-text field (Lucene `TextField`).
     pub fn text(name: impl Into<String>, value: impl Into<String>, store: Store) -> Self {

@@ -38,6 +38,7 @@ fn read_le_long_n(data: &[u8], at: usize, n: usize) -> u64 {
 }
 
 /// The reader's per-field metadata and dictionary.
+#[allow(clippy::struct_excessive_bools)] // mirrors the field's index options
 pub struct LuceneFieldTerms {
     pub num_terms: u64,
     pub sum_doc_freq: u64,
@@ -47,6 +48,7 @@ pub struct LuceneFieldTerms {
     pub has_freqs: bool,
     pub has_positions: bool,
     pub has_offsets: bool,
+    pub has_payloads: bool,
     /// Every (term, meta) in dictionary order, materialized at open. Non-leaf
     /// blocks interleave their own terms with sub-block terms, so no per-block
     /// key range exists to binary search — the entries must be walked in order.
@@ -91,6 +93,7 @@ impl LuceneTermsReader {
     ///
     /// # Errors
     /// On malformed files.
+    #[allow(clippy::too_many_lines)] // walks the .tmd field records then the .tim blocks
     pub fn open(
         files: &super::reader::SegmentFiles,
         id: &[u8; 16],
@@ -167,6 +170,7 @@ impl LuceneTermsReader {
             let has_freqs = info.index_options.has_freqs();
             let has_positions = info.index_options.has_positions();
             let has_offsets = info.index_options.has_offsets();
+            let has_payloads = info.store_payloads && has_positions;
             let sum_total_term_freq = has_freqs.then(|| i.read_vlong());
             let sum_doc_freq = i.read_vlong();
             let doc_count = i.read_vint();
@@ -189,6 +193,7 @@ impl LuceneTermsReader {
                 has_freqs,
                 has_positions,
                 has_offsets,
+                has_payloads,
                 terms: Vec::new(),
             };
             let terms = materialize_dictionary(tim_view, tip_slice, &field, index_start, root_fp)?;
@@ -706,7 +711,7 @@ fn decode_term_state(
     if field.has_positions {
         let prev_pos = prev.map_or(0, |p| p.pos_start_fp);
         pos_start_fp = prev_pos + input.read_vlong();
-        if field.has_offsets {
+        if field.has_offsets || field.has_payloads {
             // the pay delta sits between the position delta and the block offset
             let prev_pay = prev.map_or(0, |p| p.pay_start_fp);
             pay_start_fp = prev_pay + input.read_vlong();

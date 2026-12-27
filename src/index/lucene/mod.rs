@@ -490,6 +490,9 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         if f.index_options != IndexOptions::None && !f.has_norms {
             bits |= 0x2; // OMIT_NORMS
         }
+        if f.store_payloads {
+            bits |= 0x4; // STORE_PAYLOADS
+        }
         out.write_byte(bits);
         out.write_byte(match f.index_options {
             IndexOptions::None => 0,
@@ -758,6 +761,7 @@ mod tests {
                 vector: None,
                 dv_multi: false,
                 soft_deletes: false,
+                store_payloads: false,
             })
             .unwrap();
         let fnm = fnm_image(&id, &infos).unwrap();

@@ -631,7 +631,7 @@ struct MergedDoc {
     new: u32,
     freq: u32,
     /// (position, start offset, end offset); empty without positions.
-    positions: Vec<(u32, u32, u32)>,
+    positions: Vec<(u32, u32, u32, Vec<u8>)>,
 }
 
 /// Collects one term's postings from one segment, remapping docs and skipping deleted
@@ -667,7 +667,13 @@ fn collect_postings(
                 } else {
                     (0, 0)
                 };
-                positions.push((pos, s, e));
+                // payloads survive merges (owned: the enum's buffers recycle)
+                let payload = if info.store_payloads {
+                    Vec::from(pe.payload())
+                } else {
+                    Vec::new()
+                };
+                positions.push((pos, s, e, payload));
             }
         }
         out.push(MergedDoc {
@@ -743,8 +749,8 @@ pub(crate) fn merge_segments(
             docs.sort_by_key(|d| d.new);
             for d in docs {
                 w.start_doc(d.new, d.freq);
-                for (pos, s, e) in d.positions {
-                    w.add_position(pos, s, e);
+                for (pos, s, e, payload) in d.positions {
+                    w.add_position(pos, s, e, &payload);
                 }
             }
             w.finish_term(&term);
