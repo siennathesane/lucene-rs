@@ -48,7 +48,6 @@ impl Default for DocAndFreqBuffer {
 
 pub const LEVEL1_FACTOR: usize = 32;
 pub const LEVEL1_NUM_DOCS: usize = LEVEL1_FACTOR * BLOCK_SIZE;
-const LEVEL1_MASK: usize = LEVEL1_NUM_DOCS - 1;
 
 /// Per-term metadata stored in the term dictionary (Lucene's `IntBlockTermState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
