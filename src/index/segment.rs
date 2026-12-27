@@ -2,7 +2,7 @@
 //! sorted postings (a flush or a merge); `SegmentReader` memory-maps one for searching.
 
 use crate::codec::postings_reader::{IndexedFeatures, PostingsEnum};
-use crate::codec::postings_writer::TermMeta;
+use crate::codec::postings_reader::TermMeta;
 use crate::document::{Document, Field, FieldType};
 use crate::error::{Result, corrupt};
 use crate::index::doc_values::{ColumnKeys, SortValue};
