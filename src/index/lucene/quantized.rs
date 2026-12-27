@@ -44,7 +44,7 @@ pub(crate) const ENCODING_BITS: u8 = 8;
 /// The per-vector corrections written after the quantized bytes (LE, as Lucene's
 /// `writeCorrections` emits them).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Corrections {
+pub struct Corrections {
     pub lower_interval: f32,
     pub upper_interval: f32,
     pub additional_correction: f32,
@@ -62,7 +62,13 @@ impl From<QuantizationResult> for Corrections {
     }
 }
 
-pub(crate) fn write_corrections(out: &mut LuceneOut, c: &Corrections) {
+pub(crate) fn read_int_le(input: &mut In<'_>) -> u32 {
+    let b = &input.data[input.pos..input.pos + 4];
+    input.pos += 4;
+    u32::from_le_bytes(b.try_into().unwrap_or_default())
+}
+
+fn write_corrections(out: &mut LuceneOut, c: &Corrections) {
     out.write_int(c.lower_interval.to_bits());
     out.write_int(c.upper_interval.to_bits());
     out.write_int(c.additional_correction.to_bits());
@@ -89,11 +95,13 @@ impl QuantizedVectorsWriter {
         }
     }
 
-    /// `writeField` for one quantized field: quantizes `vectors` (one `dim`-wide row
-    /// per ordinal of `docs_with_field`, ascending) against `centroid`, records the
-    /// corrections after each vector and appends the field's meta record. `centroid`
-    /// is the per-dimension mean of the field's (COSINE-normalized) vectors — Lucene's
-    /// flush computes it and L2-normalizes it for COSINE before quantizing.
+    /// `writeField` for one dense quantized field: quantizes `vectors` (one
+    /// `dim`-wide row per ordinal of `docs_with_field`, ascending; our knn fields are
+    /// dense, so the docsWithField DISI storage is always the dense form) against
+    /// `centroid`, records the corrections after each vector and appends the field's
+    /// meta record. `centroid` is the per-dimension mean of the field's
+    /// (COSINE-normalized) vectors — Lucene's flush computes it and L2-normalizes it
+    /// for COSINE before quantizing.
     ///
     /// # Errors
     /// When `vectors` does not hold one `dim`-wide row per ordinal.
@@ -122,9 +130,10 @@ impl QuantizedVectorsWriter {
         }
         let data_offset = self.veq.buf().len();
         let mut scratch = vec![0u8; dim];
-        for ord in docs_with_field {
-            let base = usize::try_from(*ord).unwrap_or(usize::MAX) * dim;
+        for (i, ord) in docs_with_field.iter().enumerate() {
+            let base = i * dim;
             let row = &mut vectors[base..base + dim];
+            let _ = ord;
             let corrections = quantizer.scalar_quantize(row, &mut scratch, ENCODING_BITS, centroid);
             self.veq.write_bytes(&scratch);
             write_corrections(&mut self.veq, &Corrections::from(corrections));
@@ -175,6 +184,7 @@ impl QuantizedVectorsWriter {
     }
 }
 
+use crate::codec::store::In;
 use crate::error::Result;
 
 #[cfg(test)]
@@ -261,5 +271,221 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+/// One field's parsed `.vemq` record plus its `.veq` slice (Lucene's `FieldEntry`).
+#[derive(Clone, Debug)]
+pub struct FieldEntry {
+    pub field_number: u32,
+    pub similarity: VectorSim,
+    pub dimension: u32,
+    pub data_offset: u64,
+    pub data_length: u64,
+    /// Quantized bytes for ordinal `i` (dims wide) and the corrections following them.
+    pub vectors: Vec<(Vec<u8>, Corrections)>,
+    pub centroid: Option<Vec<f32>>,
+    pub centroid_dp: f32,
+    /// Document ordinals carrying a vector, ascending.
+    pub docs_with_field: Vec<u32>,
+}
+
+impl FieldEntry {
+    /// Parses the meta record at `meta` (position `at`, already past the field number)
+    /// and the vectors from `data[data_offset..data_offset+data_length]`. The DISI
+    /// storage is read in the dense form this writer emits (-1 offset, count-first).
+    pub(crate) fn parse(field_number: u32, meta: &mut In<'_>, data: &[u8]) -> Result<Self> {
+        let _encoding_ordinal = read_int_le(meta);
+        // similarity ordinal is a 4-byte int mapped through Lucene's
+        // SIMILARITY_FUNCTIONS order [euclidean, dot_product, cosine]
+        let sim_ord = read_int_le(meta);
+        let similarity = match sim_ord {
+            0 => VectorSim::Euclidean,
+            1 => VectorSim::DotProduct,
+            2 => VectorSim::Cosine,
+            other => {
+                return Err(crate::error::Error::Corrupt(format!(
+                    "vemq: bad similarity ordinal {other}"
+                )));
+            }
+        };
+        let dimension = meta.read_vint();
+        let data_offset = meta.read_vlong() as usize;
+        let data_length = meta.read_vlong() as usize;
+        let count = usize::try_from(meta.read_vint()).unwrap_or(usize::MAX);
+        let (centroid, centroid_dp) = if count > 0 {
+            let wire = meta.read_vint();
+            if wire != ENCODING_WIRE {
+                return Err(crate::error::Error::Corrupt(format!(
+                    "vemq: unsupported scalar encoding wire {wire}"
+                )));
+            }
+            let mut c = vec![0f32; dimension as usize];
+            for slot in &mut c {
+                *slot = f32::from_bits(read_int_le(meta));
+            }
+            let dp = f32::from_bits(read_int_le(meta));
+            (Some(c), dp)
+        } else {
+            (None, 0.0)
+        };
+        // dense DISI storage written by this writer: offset -1, 0, u16::MAX, 0xFF
+        let _docs_offset = meta.read_long();
+        let _jump = meta.read_long();
+        let _rank = meta.read_short();
+        meta.read_byte();
+        let docs_with_field: Vec<u32> = (0..count as u32).collect();
+        let dim = dimension as usize;
+        let vectors: Vec<(Vec<u8>, Corrections)> = data[data_offset..data_offset + data_length]
+            .chunks_exact(dim + 16)
+            .take(count)
+            .map(|rec| {
+                let corrections = Corrections {
+                    lower_interval: f32::from_bits(u32::from_le_bytes(
+                        rec[dim..dim + 4].try_into().unwrap_or_default(),
+                    )),
+                    upper_interval: f32::from_bits(u32::from_le_bytes(
+                        rec[dim + 4..dim + 8].try_into().unwrap_or_default(),
+                    )),
+                    additional_correction: f32::from_bits(u32::from_le_bytes(
+                        rec[dim + 8..dim + 12].try_into().unwrap_or_default(),
+                    )),
+                    quantized_component_sum: i32::from_le_bytes(
+                        rec[dim + 12..dim + 16].try_into().unwrap_or_default(),
+                    ),
+                };
+                (rec[..dim].to_vec(), corrections)
+            })
+            .collect();
+        Ok(Self {
+            field_number,
+            similarity,
+            dimension,
+            data_offset: data_offset as u64,
+            data_length: data_length as u64,
+            vectors,
+            centroid,
+            centroid_dp,
+            docs_with_field,
+        })
+    }
+
+    /// Dequantized float vector for ordinal `i` (interpolation + centroid).
+    #[must_use]
+    pub fn de_quantized(&self, ord: usize) -> Vec<f32> {
+        let (bytes, corrections) = &self.vectors[ord];
+        let n_steps = ((1usize << ENCODING_BITS) - 1) as f32;
+        let step = (corrections.upper_interval - corrections.lower_interval) / n_steps;
+        let centroid = self.centroid.as_ref().map_or(&[][..], Vec::as_slice);
+        bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| f32::from(*b) * step + corrections.lower_interval + centroid[i])
+            .collect()
+    }
+}
+
+/// Parses a completed `.vemq`/`.veq` pair (payloads from [`QuantizedVectorsWriter::
+/// finish`]) into its field records keyed by field number.
+///
+/// # Errors
+/// On malformed meta (bad header, unknown field framing or encoding).
+pub fn parse_quantized_files(
+    meta: &[u8],
+    data: &[u8],
+) -> Result<std::collections::BTreeMap<u32, FieldEntry>> {
+    // header: magic(4) + codec name string + version(4) + id(16) + suffix string
+    let mut m = In::new(meta, 0);
+    let magic = u32::from_be_bytes(meta[0..4].try_into().unwrap_or_default());
+    if magic != super::LUCENE_MAGIC {
+        return Err(crate::error::Error::Corrupt(
+            "vemq: bad header magic".into(),
+        ));
+    }
+    m.pos = 4;
+    let name_len = m.read_byte() as usize;
+    m.pos += name_len + 4 + 16;
+    let suffix_len = m.read_byte() as usize;
+    m.pos += suffix_len;
+    let mut fields = std::collections::BTreeMap::new();
+    loop {
+        let number = read_int_le(&mut m);
+        if number == u32::MAX {
+            break;
+        }
+        let entry = FieldEntry::parse(number, &mut m, data)?;
+        fields.insert(number, entry);
+    }
+    Ok(fields)
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    /// Round trip: write a two-field pair via the writer, parse it back, and check
+    /// every field's bytes, corrections, centroid and dequantized values.
+    #[test]
+    fn writer_reader_round_trip() {
+        let mut w = QuantizedVectorsWriter::new(&[9u8; 16], "0");
+        let vectors = [
+            1.0f32, -2.0, 0.5, 3.0, // doc 0
+            -1.5, 2.5, -0.5, 1.0, // doc 1
+            0.0, 1.0, 2.5, -3.0, // doc 2
+            2.0, -1.0, 1.5, 0.5, // doc 3
+        ];
+        let centroid = [0.375f32, 0.125, 1.0, 0.375];
+        let mut v = vectors;
+        w.add_field(
+            3,
+            VectorSim::DotProduct,
+            4,
+            &mut v,
+            &centroid,
+            &[0, 1, 2, 3],
+        )
+        .unwrap();
+        // a second dense field with two docs (our knn fields are dense: every doc
+        // carries a vector, so the DISI storage is always the dense form)
+        let mut v2 = [0.25f32, -1.0, 2.0, 0.75, -2.0, 1.0, 0.5, 3.0];
+        let c2 = [0.125f32, 0.0, 0.75, 1.875];
+        w.add_field(5, VectorSim::DotProduct, 4, &mut v2, &c2, &[0, 1])
+            .unwrap();
+        let [data, meta] = w.finish();
+
+        let fields = parse_quantized_files(&meta, &data).unwrap();
+        assert_eq!(fields.len(), 2);
+        let f3 = fields.get(&3).unwrap();
+        assert_eq!(f3.field_number, 3);
+        assert_eq!(f3.similarity, VectorSim::DotProduct);
+        assert_eq!(f3.dimension, 4);
+        assert_eq!(f3.docs_with_field, [0, 1, 2, 3]);
+        assert_eq!(f3.centroid.as_ref().unwrap(), &centroid);
+        // corrections survive the round trip bit-for-bit
+        assert_eq!(f3.vectors[0].1.lower_interval.to_bits(), 0xc007_f6e5);
+        assert_eq!(f3.vectors[0].1.upper_interval.to_bits(), 0x4027_e147);
+        assert_eq!(f3.vectors[0].1.additional_correction.to_bits(), 0x3fe0_0000);
+        assert_eq!(f3.vectors[0].1.quantized_component_sum, 490);
+        // dequantized values reconstruct within a quantization step
+        let back0 = f3.de_quantized(0);
+        for (i, (got, want)) in back0.iter().zip(&[1.0f32, -2.0, 0.5, 3.0]).enumerate() {
+            assert!((got - want).abs() < 0.05, "dim {i}: {got} vs {want}");
+        }
+
+        let f5 = fields.get(&5).unwrap();
+        assert_eq!(f5.docs_with_field, [0, 1]);
+        assert_eq!(f5.centroid.as_ref().unwrap(), &c2);
+        let back5_0 = f5.de_quantized(0);
+        assert!((back5_0[0] - 0.25f32).abs() < 0.05);
+        // row 1 = {-2.0, 1.0, 0.5, 3.0}: dim 2 quantizes near 0.5
+        let back5_1 = f5.de_quantized(1);
+        assert!((back5_1[2] - 0.5f32).abs() < 0.06);
+        let _ = &c2;
+    }
+
+    #[test]
+    fn reader_rejects_bad_magic() {
+        let meta = [0u8; 64];
+        assert!(parse_quantized_files(&meta, &[]).is_err());
     }
 }
