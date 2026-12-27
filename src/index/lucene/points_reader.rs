@@ -78,9 +78,13 @@ impl PointsField {
             .points
             .partition_point(|(value, _)| !in_lower_bound(*value, lower));
         let hi = lo + self.points[lo..].partition_point(|(value, _)| in_upper_bound(*value, upper));
-        let mut seen = vec![0u64; self.num_docs as usize / 64 + 1];
+        let slice = &self.points[lo..hi];
+        // the bitset is indexed by doc id, which can exceed the distinct-doc
+        // count on sparse fields: size it from the slice's largest id
+        let highest = slice.iter().map(|(_, doc)| *doc).max().unwrap_or(0);
+        let mut seen = vec![0u64; highest as usize / 64 + 1];
         let mut distinct = 0u64;
-        for (_, doc) in &self.points[lo..hi] {
+        for (_, doc) in slice {
             let word = (*doc as usize) / 64;
             let bit = 1u64 << (*doc as usize % 64);
             if seen[word] & bit == 0 {
