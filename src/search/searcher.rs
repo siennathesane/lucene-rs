@@ -5,6 +5,9 @@ use crate::codec::postings_reader::NO_MORE_DOCS;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::index::doc_values::SortValue;
+use crate::index::points::{
+    encode_latitude, encode_latitude_ceil, encode_longitude, encode_longitude_ceil,
+};
 use crate::index::{CollectionStats, DirectoryReader, LiveDocs, SegmentReader, Term};
 use crate::search::bulk::{BlockMaxConjunctionBulkScorer, MaxScoreBulkScorer, score_term};
 use crate::search::collector::TopScoreDocCollector;
@@ -318,7 +321,8 @@ impl IndexSearcher {
             Query::I64Range { .. }
             | Query::F64Range { .. }
             | Query::FieldExists { .. }
-            | Query::PointBox { .. } => create_column_weight(q, boost),
+            | Query::PointBox { .. }
+            | Query::LatLonBox { .. } => create_column_weight(q, boost),
             Query::Wildcard { field, pattern } => Weight::MultiTerm {
                 field: field.clone(),
                 automaton: crate::automaton::wildcard_to_automaton(pattern.as_bytes()),
@@ -797,6 +801,69 @@ fn create_column_weight(q: &Query, boost: f32) -> Weight {
             upper: upper.clone(),
             score: boost,
         },
+        Query::LatLonBox {
+            field,
+            min_latitude,
+            max_latitude,
+            min_longitude,
+            max_longitude,
+        } => {
+            // Lucene's LatLonPoint.newBoxQuery: the minimum bounds quantize
+            // through ceil, the maximum through floor, so the box includes
+            // every cell it touches; lat = 90 can never match. The exact
+            // float comparisons are Lucene's (the values must be the same
+            // double, not nearly the same).
+            #[allow(clippy::float_cmp)]
+            if *min_latitude == 90.0 || (*min_longitude == 180.0 && *max_longitude == 180.0) {
+                return Weight::MatchNone;
+            }
+            let lower = [
+                i64::from(encode_latitude_ceil(*min_latitude)),
+                i64::from(encode_longitude_ceil(*min_longitude)),
+            ];
+            let upper = [
+                i64::from(encode_latitude(*max_latitude)),
+                i64::from(encode_longitude(*max_longitude)),
+            ];
+            if *max_longitude < *min_longitude {
+                // the box crosses the date line: OR of two boxes with the
+                // longitude open on opposite sides
+                let mut left_lower = lower;
+                left_lower[1] = i64::from(i32::MIN);
+                let mut right_upper = upper;
+                right_upper[1] = i64::from(i32::MAX);
+                Weight::Boolean {
+                    clauses: vec![
+                        (
+                            Weight::PointBox {
+                                field: field.clone(),
+                                lower: left_lower.to_vec(),
+                                upper: upper.to_vec(),
+                                score: boost,
+                            },
+                            Occur::Should,
+                        ),
+                        (
+                            Weight::PointBox {
+                                field: field.clone(),
+                                lower: lower.to_vec(),
+                                upper: right_upper.to_vec(),
+                                score: boost,
+                            },
+                            Occur::Should,
+                        ),
+                    ],
+                    min_should_match: 1,
+                }
+            } else {
+                Weight::PointBox {
+                    field: field.clone(),
+                    lower: lower.to_vec(),
+                    upper: upper.to_vec(),
+                    score: boost,
+                }
+            }
+        }
         _ => Weight::MatchNone,
     }
 }

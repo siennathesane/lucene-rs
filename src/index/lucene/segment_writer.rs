@@ -259,7 +259,12 @@ impl LuceneSegmentWriter {
             &self.indexed,
             &self.field_norms,
         ));
-        files.extend(points_files(&id, &self.points, &self.points_nd));
+        files.extend(points_files(
+            &id,
+            &self.schema,
+            &self.points,
+            &self.points_nd,
+        ));
         files.extend(vector_files(&id, &self.schema, &self.vectors, max_doc)?);
 
         // the segment's metadata must match its files: a stored-only mention of
@@ -494,6 +499,7 @@ fn norms_files(
 /// split-dimension path, both into the shared `.kdd`/`.kdm`/`.kdi` streams.
 fn points_files(
     id: &[u8; 16],
+    schema: &FieldInfos,
     points: &PointFields,
     points_nd: &crate::index::points::NdPointFields,
 ) -> Vec<SegmentFile> {
@@ -507,7 +513,14 @@ fn points_files(
     }
     for (number, rows) in points_nd {
         let pts: Vec<(Vec<u8>, u32)> = rows.iter().map(|p| (p.packed.clone(), p.doc)).collect();
-        super::points_nd::write_field_ndims(&mut writer, *number, pts);
+        let bytes_per_dim =
+            schema
+                .by_number(*number)
+                .map_or(super::points::BKD_BYTES_PER_DIM, |info| {
+                    usize::try_from(info.point_num_bytes)
+                        .unwrap_or(super::points::BKD_BYTES_PER_DIM)
+                });
+        super::points_nd::write_field_ndims(&mut writer, *number, bytes_per_dim, pts);
     }
     writer.finish()
 }

@@ -154,6 +154,7 @@ impl Reference {
             // exercised in numeric_search.rs / the points reader suite.
             Query::F64Range { .. }
             | Query::PointBox { .. }
+            | Query::LatLonBox { .. }
             | Query::MatchNone
             | Query::SoftDeleted => None,
             Query::I64Range {

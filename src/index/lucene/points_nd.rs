@@ -27,8 +27,7 @@
 )]
 
 use super::points::{
-    BKD_BYTES_PER_DIM, BKD_MAX_POINTS_IN_LEAF, BKD_VERSION, LucenePointsWriter,
-    num_left_leaf_nodes, write_doc_ids,
+    BKD_MAX_POINTS_IN_LEAF, BKD_VERSION, LucenePointsWriter, num_left_leaf_nodes, write_doc_ids,
 };
 use super::*;
 
@@ -37,15 +36,13 @@ use super::*;
 pub fn write_field_ndims(
     w: &mut LucenePointsWriter,
     field_number: u32,
+    bytes_per_dim: usize,
     mut points: Vec<(Vec<u8>, u32)>,
 ) {
     let count = points.len();
     if count == 0 {
         return;
     }
-    // bytes per dimension comes from the field (8 for long points, 4 for the
-    // encoded geo halves): num_dims is callers' contract, sizes come from data
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
     let packed_len = points[0].0.len();
     let num_dims = packed_len / bytes_per_dim;
     let num_leaves = count.div_ceil(BKD_MAX_POINTS_IN_LEAF);
@@ -54,7 +51,14 @@ pub fn write_field_ndims(
     // computePackedValueBounds over the whole field
     let mut min_packed = vec![0u8; packed_len];
     let mut max_packed = vec![0u8; packed_len];
-    compute_bounds(&points, 0, count, &mut min_packed, &mut max_packed);
+    compute_bounds(
+        &points,
+        0,
+        count,
+        bytes_per_dim,
+        &mut min_packed,
+        &mut max_packed,
+    );
 
     // points arrive in doc order, so a document's repeats are not adjacent —
     // count globally distinct doc ids like Lucene's BKD metadata
@@ -80,6 +84,7 @@ pub fn write_field_ndims(
         &mut split_packed_values,
         &mut split_dims,
         &mut leaf_fps,
+        bytes_per_dim,
     );
 
     // meta: per-field entry (same shape as 1-D, with the dimension counts)
@@ -97,7 +102,7 @@ pub fn write_field_ndims(
     w.kdm.write_bytes(&max_packed);
     w.kdm.write_vlong(count as u64);
     w.kdm.write_vint(docs_seen.len() as u32);
-    let packed_index = pack_index_nd(&leaf_fps, &split_packed_values, &split_dims);
+    let packed_index = pack_index_nd(&leaf_fps, &split_packed_values, &split_dims, bytes_per_dim);
     w.kdm
         .write_vint(u32::try_from(packed_index.len()).unwrap_or(u32::MAX));
     w.kdm.write_long(data_start);
@@ -112,6 +117,7 @@ struct BuildState<'a> {
     split_packed_values: &'a mut [u8],
     split_dims: &'a mut [u8],
     leaf_fps: &'a mut [u64],
+    bytes_per_dim: usize,
 }
 
 /// `BKDWriter.build`: reorder the slice into leaf blocks, writing each to the
@@ -130,12 +136,14 @@ fn build(
     split_packed_values: &mut [u8],
     split_dims: &mut [u8],
     leaf_fps: &mut [u64],
+    bytes_per_dim: usize,
 ) {
     let mut state = BuildState {
         parent_splits,
         split_packed_values,
         split_dims,
         leaf_fps,
+        bytes_per_dim,
     };
     build_inner(
         w,
@@ -161,7 +169,7 @@ fn build_inner(
     max_packed: &mut [u8],
     state: &mut BuildState<'_>,
 ) {
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
+    let bytes_per_dim = state.bytes_per_dim;
     let packed_len = points[0].0.len();
     let num_dims = packed_len / bytes_per_dim;
     if num_leaves == 1 {
@@ -264,7 +272,7 @@ fn build_inner(
         };
         if low_cost <= high_cost {
             w.kdd.write_byte(0xFE); // (byte) -2: low cardinality
-            write_actual_bounds(&mut w.kdd, &points[from..to], &cpl);
+            write_actual_bounds(&mut w.kdd, &points[from..to], &cpl, bytes_per_dim);
             let mut scratch = points[from].0.clone();
             let mut cardinality = 1u32;
             for p in &points[from + 1..to] {
@@ -289,7 +297,7 @@ fn build_inner(
             }
         } else {
             w.kdd.write_byte(sorted_dim as u8); // high cardinality
-            write_actual_bounds(&mut w.kdd, &points[from..to], &cpl);
+            write_actual_bounds(&mut w.kdd, &points[from..to], &cpl, bytes_per_dim);
             cpl[sorted_dim] += 1;
             let mut i = 0usize;
             while i < count {
@@ -321,9 +329,9 @@ fn build_inner(
             && num_dims > 2
             && state.parent_splits.iter().sum::<usize>() % 4 == 0
         {
-            compute_bounds(points, from, to, min_packed, max_packed);
+            compute_bounds(points, from, to, bytes_per_dim, min_packed, max_packed);
         }
-        let split_dim = split_dimension(min_packed, max_packed, state.parent_splits);
+        let split_dim = split_dimension(min_packed, max_packed, state.parent_splits, bytes_per_dim);
         let num_left = num_left_leaf_nodes(num_leaves);
         let mid = from + num_left * BKD_MAX_POINTS_IN_LEAF;
         // partition: selection by (split-dimension slice, doc id) — a sort on
@@ -375,8 +383,12 @@ fn build_inner(
 /// `BKDWriter.split`: a dimension split less than half as often as the most
 /// split dimension (and not all-equal) wins; otherwise the one with the largest
 /// span (byte-wise unsigned `max - min`).
-fn split_dimension(min_packed: &[u8], max_packed: &[u8], parent_splits: &[usize]) -> usize {
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
+fn split_dimension(
+    min_packed: &[u8],
+    max_packed: &[u8],
+    parent_splits: &[usize],
+    bytes_per_dim: usize,
+) -> usize {
     let max_num_splits = parent_splits.iter().copied().max().unwrap_or(0);
     for dim in 0..parent_splits.len() {
         let off = dim * bytes_per_dim;
@@ -419,13 +431,13 @@ fn compute_bounds(
     points: &[(Vec<u8>, u32)],
     from: usize,
     to: usize,
+    bytes_per_dim: usize,
     min_packed: &mut [u8],
     max_packed: &mut [u8],
 ) {
     min_packed.copy_from_slice(&points[from].0[..min_packed.len()]);
     max_packed.copy_from_slice(&points[from].0[..max_packed.len()]);
     for p in &points[from..to] {
-        let bytes_per_dim = BKD_BYTES_PER_DIM;
         let mut off = 0usize;
         while off < min_packed.len() {
             let end = off + bytes_per_dim;
@@ -446,8 +458,8 @@ fn write_actual_bounds(
     out: &mut LuceneOut,
     points: &[(Vec<u8>, u32)],
     common_prefix_lengths: &[usize],
+    bytes_per_dim: usize,
 ) {
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
     for (dim, prefix) in common_prefix_lengths.iter().enumerate() {
         let suffix_length = bytes_per_dim - prefix;
         if suffix_length > 0 {
@@ -471,9 +483,13 @@ fn write_actual_bounds(
 /// `BKDWriter.packIndex` with split dimensions: recursive prefix-coded split
 /// values (one per inner node, per split dimension), post-order left-then-right
 /// with vInt(leftNumBytes) separators.
-pub fn pack_index_nd(leaf_fps: &[u64], split_packed_values: &[u8], split_dims: &[u8]) -> Vec<u8> {
+pub fn pack_index_nd(
+    leaf_fps: &[u64],
+    split_packed_values: &[u8],
+    split_dims: &[u8],
+    bytes_per_dim: usize,
+) -> Vec<u8> {
     let num_leaves = leaf_fps.len();
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
     let num_index_dims = split_dims
         .iter()
         .copied()
@@ -490,6 +506,7 @@ pub fn pack_index_nd(leaf_fps: &[u64], split_packed_values: &[u8], split_dims: &
             split_dims,
             last_split: &mut last_split,
             negative_deltas: &mut negative_deltas,
+            bytes_per_dim,
         },
         0,
         false,
@@ -510,6 +527,7 @@ struct PackNdCtx<'a> {
     split_dims: &'a [u8],
     last_split: &'a mut [u8],
     negative_deltas: &'a mut [bool],
+    bytes_per_dim: usize,
 }
 
 fn recurse_pack_index_nd(
@@ -519,7 +537,7 @@ fn recurse_pack_index_nd(
     leaves_offset: usize,
     num_leaves: usize,
 ) -> usize {
-    let bytes_per_dim = BKD_BYTES_PER_DIM;
+    let bytes_per_dim = ctx.bytes_per_dim;
     let num_index_dims = ctx.negative_deltas.len();
     let mut buf: Vec<u8> = Vec::new();
     if num_leaves == 1 {
@@ -639,7 +657,7 @@ mod tests {
         points.push(pt(10_000, 10_000, 0));
         points.push(pt(20_000, -20_000, 1));
         let mut writer = LucenePointsWriter::new(&[9u8; 16]);
-        write_field_ndims(&mut writer, 4, points);
+        write_field_ndims(&mut writer, 4, 8, points);
         let files = writer.finish();
         assert_eq!(files.len(), 3);
 
@@ -700,7 +718,7 @@ mod tests {
     fn single_leaf_all_equal_values() {
         let points = vec![pt(5, 7, 0), pt(5, 7, 0), pt(5, 7, 1)];
         let mut writer = LucenePointsWriter::new(&[1u8; 16]);
-        write_field_ndims(&mut writer, 0, points);
+        write_field_ndims(&mut writer, 0, 8, points);
         let files = writer.finish();
         // one leaf, fully prefixed values: the 0xFF marker after docs + prefixes
         let kdd = &files[0].1;
@@ -755,14 +773,14 @@ mod tests {
         max[0] = 0x10; // dim 0 span: 0x10
         max[bytes_per_dim] = 0x40; // dim 1 span: 0x40 (largest)
         // parent splits balanced, spans differ: largest span wins
-        assert_eq!(split_dimension(&min, &max, &[1, 1]), 1);
+        assert_eq!(split_dimension(&min, &max, &[1, 1], 8), 1);
         // dim 1 split less than half of dim 0's: balancing picks dim 1 first
-        assert_eq!(split_dimension(&min, &max, &[4, 0]), 1);
+        assert_eq!(split_dimension(&min, &max, &[4, 0], 8), 1);
         // dim 0 under half AND non-degenerate: picked first despite smaller span
-        assert_eq!(split_dimension(&min, &max, &[0, 4]), 0);
+        assert_eq!(split_dimension(&min, &max, &[0, 4], 8), 0);
         // degenerate spans everywhere: falls through to the largest-span scan,
         // where all-equal dims yield a zero difference and dim 0 wins ties
-        assert_eq!(split_dimension(&min, &min, &[1, 1]), 0);
+        assert_eq!(split_dimension(&min, &min, &[1, 1], 8), 0);
     }
 
     #[test]
@@ -805,7 +823,7 @@ mod tests {
             let mut sorted = points.clone();
             sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut w = LucenePointsWriter::new(&[1u8; 16]);
-            write_field_ndims(&mut w, 0, sorted.clone());
+            write_field_ndims(&mut w, 0, 8, sorted.clone());
             let files = w.finish();
             let kdd = &files[0].1;
             let (_, _, _, _, at) = parse_index_header(kdd, ".kdd").unwrap();
@@ -855,7 +873,7 @@ mod tests {
             a.0.cmp(&b.0).then(a.1.cmp(&b.1))
         });
         let mut w = LucenePointsWriter::new(&[1u8; 16]);
-        write_field_ndims(&mut w, 0, sorted.clone());
+        write_field_ndims(&mut w, 0, 8, sorted.clone());
         let files = w.finish();
         let kdd = &files[0].1;
         let (_, _, _, _, at) = parse_index_header(kdd, ".kdd").unwrap();
@@ -879,7 +897,7 @@ mod tests {
     #[test]
     fn empty_field_writes_nothing() {
         let mut writer = LucenePointsWriter::new(&[2u8; 16]);
-        write_field_ndims(&mut writer, 0, Vec::new());
+        write_field_ndims(&mut writer, 0, 8, Vec::new());
         let files = writer.finish();
         // beyond the segment headers: no leaf blocks in data, no index bytes
         let (_, _, _, _, kdd_at) = parse_index_header(&files[0].1, ".kdd").unwrap();
