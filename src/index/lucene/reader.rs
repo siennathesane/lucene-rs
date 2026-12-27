@@ -718,6 +718,7 @@ fn validate_per_field_formats(attributes: &[(String, String)]) -> Result<()> {
             "PerFieldDocValuesFormat.format" => value != "Lucene90",
             "PerFieldKnnVectorsFormat.format" => {
                 value != crate::index::lucene::vectors::VECTORS_FORMAT
+                    && value != crate::index::lucene::quantized::QUANT_FORMAT
             }
             "PerFieldPostingsFormat.suffix"
             | "PerFieldDocValuesFormat.suffix"
@@ -807,6 +808,9 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         let attributes = read_string_map(&mut i, file)?;
         doc_values = restore_dv_kind(&attributes, doc_values);
         validate_per_field_formats(&attributes)?;
+        let vector_quantized = attributes.iter().any(|(k, v)| {
+            k == "PerFieldKnnVectorsFormat.format" && v == "Lucene104ScalarQuantizedVectorsFormat"
+        });
         let point_kind = read_point_kind(&mut i, &attributes)?;
         let vector_dim = i.read_vint();
         // encoding and similarity follow unconditionally (Lucene's reader reads
@@ -837,6 +841,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             has_norms,
             point_kind,
             vector,
+            vector_quantized,
             dv_multi,
             soft_deletes,
             store_payloads,
