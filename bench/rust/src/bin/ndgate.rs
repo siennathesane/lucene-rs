@@ -1,0 +1,98 @@
+//! `ndgate <index-dir> <dump-dir>` — the lucene-rs twin of `bench/java/NdPointsGate.java`
+//! (#29, part 1): write the shared 2-D point corpus and dump the masked `.kdd`/`.kdm`/
+//! `.kdi` bytes that must be byte-identical to Lucene's (the 16-byte segment id in each
+//! header and the 8-byte CRC in each footer are zeroed on both sides).
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::indexing_slicing,
+    // the corpus mirrors NdPointsGate.java's arithmetic shape literally
+    clippy::manual_is_multiple_of,
+    clippy::const_is_empty
+)]
+
+use lucene_rs::analysis::WhitespaceAnalyzer;
+use lucene_rs::index::OpenMode;
+use lucene_rs::{Document, Field, IndexWriter, IndexWriterConfig};
+use std::path::Path;
+
+const fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// every third document draws from a 64-value cluster (low-cardinality leaves,
+/// full-value duplicates); the rest span 2^20 values (high-cardinality leaves)
+const fn mask(i: u64) -> u64 {
+    if i % 3 == 0 { 0x3F } else { 0xF_FFFF }
+}
+
+const fn x_of(i: u64) -> i64 {
+    (splitmix64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1)) & mask(i)) as i64
+}
+
+const fn y_of(i: u64) -> i64 {
+    (splitmix64(i ^ 0xA5A5_A5A5_A5A5_A5A5) & mask(i)) as i64
+}
+
+const fn num_docs() -> u64 {
+    3000
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [index_dir, dump_dir] = args.as_slice() else {
+        return Err("usage: ndgate <index-dir> <dump-dir>".to_string());
+    };
+    write_index(Path::new(index_dir))?;
+    dump_points_files(Path::new(index_dir), Path::new(dump_dir))?;
+    println!("dumped masked points files to {dump_dir}");
+    Ok(())
+}
+
+fn write_index(dir: &Path) -> Result<(), String> {
+    let w = IndexWriter::open(
+        dir,
+        IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::Create),
+    )
+    .map_err(|e| e.to_string())?;
+    for i in 0..num_docs() {
+        let mut doc = Document::new().with(point_field(x_of(i), y_of(i)));
+        if i % 10 == 0 {
+            // multi-valued: every tenth document carries the swapped pair too
+            doc = doc.with(point_field(y_of(i), x_of(i)));
+        }
+        w.add_document(&doc).map_err(|e| e.to_string())?;
+    }
+    w.commit().map_err(|e| e.to_string())?;
+    w.close().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn point_field(x: i64, y: i64) -> Field {
+    Field::point_i64_nd("pt", &[x, y])
+}
+
+/// Copies the segment's `.kdd`/`.kdm`/`.kdi` to `out_dir` with the header id and
+/// footer CRC zeroed. Header id offset = 4 (magic) + 1 (vint codec length) +
+/// codecLen + 4 (BE version); the footer's last 8 bytes are the CRC.
+fn dump_points_files(index_dir: &Path, out_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    for ext in [".kdd", ".kdm", ".kdi"] {
+        let mut data =
+            std::fs::read(index_dir.join(format!("_0{ext}"))).map_err(|e| e.to_string())?;
+        let codec_len = usize::from(data[4]);
+        let id_at = 4 + 1 + codec_len + 4;
+        data[id_at..id_at + 16].fill(0);
+        let len = data.len();
+        data[len - 8..].fill(0);
+        std::fs::write(out_dir.join(format!("_0{ext}")), data).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
