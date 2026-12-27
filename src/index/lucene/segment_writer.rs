@@ -496,6 +496,7 @@ fn points_files(id: &[u8; 16], points: &PointFields) -> Vec<SegmentFile> {
 }
 
 /// Vector files for every dense vector field with a value in this segment.
+#[allow(clippy::too_many_lines)] // the two dispatch groups walk the same schema
 fn vector_files(
     id: &[u8; 16],
     schema: &FieldInfos,
@@ -552,6 +553,26 @@ fn vector_files(
         // the group suffix embeds the format name; Lucene numbers suffixes per
         // format name, so the quantized group starts at 0 like the HNSW group
         let suffix = format!("{}_0", crate::index::lucene::quantized::QUANT_FORMAT);
+        // Lucene104ScalarQuantizedVectorsFormat pairs the quantized .veq/.vemq
+        // with a raw float delegate (Lucene99FlatVectorsFormat) under the same
+        // suffix for exact rescoring
+        let mut delegate = LuceneVectorsWriter::new(id, &suffix);
+        delegate.graph = false;
+        for (number, rows) in &quantized {
+            let info = schema
+                .by_number(**number)
+                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+            let (dim, sim) = info
+                .vector
+                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+            delegate.add_field(**number, sim, dim, max_doc, rows)?;
+        }
+        files.extend(
+            delegate
+                .finish()
+                .into_iter()
+                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
+        );
         let mut writer = crate::index::lucene::quantized::QuantizedVectorsWriter::new(id, &suffix);
         for (number, rows) in &mut quantized {
             let info = schema

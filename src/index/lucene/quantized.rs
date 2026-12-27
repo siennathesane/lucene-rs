@@ -144,7 +144,7 @@ impl QuantizedVectorsWriter {
 
         // meta record (writeMeta)
         self.vemq.write_int(number);
-        self.vemq.write_int(0); // VectorEncoding.BYTE ordinal
+        self.vemq.write_int(1); // VectorEncoding.BYTE ordinal (FLOAT32 = 0, BYTE = 1)
         self.vemq.write_int(sim.to_byte() as u32);
         self.vemq.write_vint(u32::try_from(dim).unwrap_or(u32::MAX));
         self.vemq
@@ -251,7 +251,7 @@ mod tests {
         let number = i32::from_le_bytes(m[0..4].try_into().unwrap());
         assert_eq!(number, 0);
         let encoding = i32::from_le_bytes(m[4..8].try_into().unwrap());
-        assert_eq!(encoding, 0); // VectorEncoding.BYTE
+        assert_eq!(encoding, 1); // VectorEncoding.BYTE (FLOAT32 = 0, BYTE = 1)
         let sim = i32::from_le_bytes(m[8..12].try_into().unwrap());
         assert_eq!(sim, VectorSim::DotProduct.to_byte() as i32);
     }

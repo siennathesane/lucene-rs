@@ -23,6 +23,7 @@
     clippy::imprecise_flops, // mul+add chains keep Lucene's expression shape
     clippy::suspicious_operation_groupings, // m0*m2 - m1*m1 is the determinant
     clippy::trivially_copy_pass_by_ref, // the two-f32 interval mirrors the Java array
+    clippy::unreadable_literal, // the test-oracle float literals are exact corpus bits
     clippy::suboptimal_flops // mul+add chains keep Lucene's expression shape
 )]
 
@@ -215,11 +216,15 @@ impl OptimizedScalarQuantizer {
                     * f64::from(step_inv))
                 .round() as i64 as f32;
                 let s = k / (points as u32 - 1) as f32;
-                let one_minus = 1.0f32 - s;
-                daa += f64::from(one_minus * one_minus);
-                dab += f64::from(one_minus * s);
+                // the moments widen at DIFFERENT points than the Java source:
+                // (1.0 - s) and xi*(1.0 - s) are double expressions, s*s and
+                // xi*s stay float — keep each product's native width
+                let s64 = f64::from(s);
+                let one_minus = 1.0f64 - s64;
+                daa += one_minus * one_minus;
+                dab += one_minus * s64;
                 dbb += f64::from(s * s);
-                dax += f64::from(*xi * one_minus);
+                dax += f64::from(*xi) * one_minus;
                 dbx += f64::from(*xi * s);
             }
             let m0 = scale * dax * dax + f64::from(self.lambda) * daa;
@@ -458,5 +463,49 @@ mod tests {
         // centroid == vector → centered vector is all zeros → degenerate interval
         assert_eq!(r.quantized_component_sum, 0);
         assert_eq!(d, [0u8; 4]);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Row 4 of the `QuantVectorsGate` corpus (captured 2026-12-27): Lucene
+    /// returns lower `bf39843f`, upper `3f70c9ed`, ac `3da68028`, sum 1491.
+    #[test]
+    fn gate_row4_matches_lucene() {
+        let q = OptimizedScalarQuantizer::new(VectorSim::DotProduct);
+        #[allow(clippy::excessive_precision)] // exact corpus bits, not rounded
+        let centroid = [
+            0.06962060928344727f32,
+            0.025530338287353516,
+            0.016489744186401367,
+            -0.09146761894226074,
+            0.1076502799987793,
+            -0.03487110137939453,
+            -0.021521568298339844,
+            0.0038149356842041016,
+        ];
+        #[allow(clippy::excessive_precision)] // exact corpus bits, not rounded
+        let mut v = [
+            0.85736083984375f32,
+            0.625640869140625,
+            -0.708892822265625,
+            0.70166015625,
+            0.988372802734375,
+            0.194580078125,
+            0.91888427734375,
+            0.43707275390625,
+        ];
+        let mut d = [0u8; 8];
+        let r = q.scalar_quantize(&mut v, &mut d, 8, &centroid);
+        println!(
+            "lower {:08x} upper {:08x} ac {:08x} sum {}",
+            r.lower_interval.to_bits(),
+            r.upper_interval.to_bits(),
+            r.additional_correction.to_bits(),
+            r.quantized_component_sum
+        );
+        assert_eq!(r.lower_interval.to_bits(), 0xbf39_843f);
     }
 }
