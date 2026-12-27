@@ -593,7 +593,14 @@ impl IndexSearcher {
                 'walk: while d != NO_MORE_DOCS {
                     for s in &mut subs {
                         if s.doc_id() < d {
-                            let got = s.advance(d);
+                            // short hops walk forward (sequential decode beats
+                            // the block-skip machinery); long hops skip
+                            let gap = i64::from(d) - i64::from(s.doc_id());
+                            let got = if gap <= 64 {
+                                s.advance_sequential(d)
+                            } else {
+                                s.advance(d)
+                            };
                             if got > d {
                                 d = lead.advance(got);
                                 continue 'walk;

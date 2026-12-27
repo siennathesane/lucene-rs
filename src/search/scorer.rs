@@ -26,6 +26,18 @@ pub trait Scorer {
     fn next_doc(&mut self) -> i32;
     /// First match at or after `target` (`target` > current doc).
     fn advance(&mut self, target: i32) -> i32;
+    /// First match at or after `target`, walking forward — for short hops the
+    /// sequential decode beats the block-skip machinery.
+    fn advance_sequential(&mut self, target: i32) -> i32 {
+        let mut d = self.doc_id();
+        while d < target {
+            d = self.next_doc();
+            if d == NO_MORE_DOCS {
+                return NO_MORE_DOCS;
+            }
+        }
+        d
+    }
     fn score(&mut self) -> f32;
     fn cost(&self) -> i64;
 }
