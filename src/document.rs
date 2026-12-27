@@ -77,6 +77,9 @@ pub struct FieldType {
     /// The field carries a dense knn vector of this dimension with this similarity
     /// (Lucene's `KnnFloatVectorField`).
     pub vector: Option<(u32, VectorSim)>,
+    /// The knn vectors are scalar-quantized
+    /// (`Lucene104ScalarQuantizedVectorsFormat`) instead of the default HNSW format.
+    pub vector_quantized: bool,
     /// Per-position payloads ride the postings (Lucene's `FieldInfo.storePayloads`).
     pub payloads: bool,
 }
@@ -91,6 +94,7 @@ impl FieldType {
         omit_norms: false,
         point_kind: None,
         vector: None,
+        vector_quantized: false,
         payloads: false,
     };
     /// Lucene's `StringField.TYPE_NOT_STORED`: the exact value as a single token, docs only.
@@ -102,6 +106,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         vector: None,
+        vector_quantized: false,
         payloads: false,
     };
     /// Lucene's `StoredField.TYPE`: stored, not indexed.
@@ -113,6 +118,7 @@ impl FieldType {
         omit_norms: true,
         point_kind: None,
         vector: None,
+        vector_quantized: false,
         payloads: false,
     };
 
@@ -305,6 +311,7 @@ impl Field {
                 omit_norms: true,
                 point_kind: None,
                 vector: Some((dim, sim)),
+                vector_quantized: false,
                 payloads: false,
             },
             payloads: Vec::new(),

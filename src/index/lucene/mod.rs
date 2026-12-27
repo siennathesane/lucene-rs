@@ -520,7 +520,11 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         if f.vector.is_some() {
             attributes.push((
                 "PerFieldKnnVectorsFormat.format".to_string(),
-                VECTORS_FORMAT.to_string(),
+                if f.vector_quantized {
+                    crate::index::lucene::quantized::QUANT_FORMAT.to_string()
+                } else {
+                    VECTORS_FORMAT.to_string()
+                },
             ));
             attributes.push((
                 "PerFieldKnnVectorsFormat.suffix".to_string(),
@@ -764,6 +768,7 @@ mod tests {
                 dv_multi: false,
                 soft_deletes: false,
                 store_payloads: false,
+                vector_quantized: false,
             })
             .unwrap();
         let fnm = fnm_image(&id, &infos).unwrap();

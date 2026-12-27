@@ -18,6 +18,9 @@ pub struct FieldInfo {
     pub point_kind: Option<DocValuesType>,
     /// The field carries a dense knn vector: dimension and similarity.
     pub vector: Option<(u32, VectorSim)>,
+    /// The knn vectors are scalar-quantized (`Lucene104ScalarQuantizedVectorsFormat`)
+    /// instead of the default HNSW format.
+    pub vector_quantized: bool,
     /// Some document of the field carries more than one doc value (Lucene's
     /// `SORTED_NUMERIC`/`SORTED_SET` against `NUMERIC`/`SORTED`/`BINARY`). Fixed
     /// for the whole index once any segment was written.
@@ -98,6 +101,7 @@ impl FieldInfos {
             has_norms: ft.is_indexed() && !ft.omit_norms,
             point_kind: ft.point_kind,
             vector: ft.vector,
+            vector_quantized: ft.vector_quantized,
             dv_multi: false,
             soft_deletes: false,
             store_payloads: ft.payloads && ft.index_options.has_positions(),

@@ -14,7 +14,7 @@
 )]
 
 use super::*;
-use crate::document::{DocValuesType, IndexOptions};
+use crate::document::{DocValuesType, IndexOptions, VectorSim};
 use crate::index::doc_values::{Columns, SortValue};
 use crate::index::field_infos::FieldInfos;
 use crate::index::points::PointFields;
@@ -509,20 +509,94 @@ fn vector_files(
     if dense.is_empty() {
         return Ok(Vec::new());
     }
-    let suffix = vectors_suffix(0);
-    let mut writer = LuceneVectorsWriter::new(id, &suffix);
-    for (number, rows) in dense {
-        let (dim, sim) = schema
-            .by_number(*number)
-            .and_then(|info| info.vector)
-            .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
-        writer.add_field(*number, sim, dim, max_doc, rows)?;
+    // per-field knn format dispatch: quantized fields form their own group (suffix 1)
+    // with the Lucene104 quantized writer, the rest stay in the HNSW group (suffix 0)
+    let mut files = Vec::new();
+    let hnsw: Vec<(&u32, &Vec<f32>)> = dense
+        .iter()
+        .copied()
+        .filter(|(number, _)| {
+            schema
+                .by_number(**number)
+                .is_none_or(|info| !info.vector_quantized)
+        })
+        .collect();
+    if !hnsw.is_empty() {
+        let suffix = vectors_suffix(0);
+        let mut writer = LuceneVectorsWriter::new(id, &suffix);
+        for (number, rows) in &hnsw {
+            let (dim, sim) = schema
+                .by_number(**number)
+                .and_then(|info| info.vector)
+                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+            writer.add_field(**number, sim, dim, max_doc, rows)?;
+        }
+        files.extend(
+            writer
+                .finish()
+                .into_iter()
+                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
+        );
     }
-    Ok(writer
-        .finish()
-        .into_iter()
-        .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes))
-        .collect())
+    let mut quantized: Vec<(&u32, Vec<f32>)> = dense
+        .iter()
+        .copied()
+        .filter(|(number, _)| {
+            schema
+                .by_number(**number)
+                .is_some_and(|info| info.vector_quantized)
+        })
+        .map(|(number, rows)| (number, rows.clone()))
+        .collect();
+    if !quantized.is_empty() {
+        // the group suffix embeds the format name; Lucene numbers suffixes per
+        // format name, so the quantized group starts at 0 like the HNSW group
+        let suffix = format!("{}_0", crate::index::lucene::quantized::QUANT_FORMAT);
+        let mut writer = crate::index::lucene::quantized::QuantizedVectorsWriter::new(id, &suffix);
+        for (number, rows) in &mut quantized {
+            let info = schema
+                .by_number(**number)
+                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+            let (dim, sim) = info
+                .vector
+                .ok_or_else(|| Error::IllegalArgument(format!("unknown vector field {number}")))?;
+            // centroid = per-dimension mean (Lucene's flush); COSINE vectors are
+            // normalized by the caller, so the mean is over unit rows
+            let dim_us = usize::try_from(dim).unwrap_or(usize::MAX);
+            let count = rows.len() / dim_us.max(1);
+            let mut centroid = vec![0f32; dim_us];
+            if count > 0 {
+                for row in rows.chunks(dim_us) {
+                    for (slot, value) in centroid.iter_mut().zip(row) {
+                        *slot += *value;
+                    }
+                }
+                for slot in &mut centroid {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        *slot /= count as f32;
+                    }
+                }
+                if sim == VectorSim::Cosine {
+                    let norm = centroid.iter().map(|c| c * c).sum::<f32>().sqrt();
+                    if norm > 0.0 {
+                        for slot in &mut centroid {
+                            *slot /= norm;
+                        }
+                    }
+                }
+            }
+            let docs: Vec<u32> = (0..u32::try_from(count).unwrap_or(u32::MAX)).collect();
+            writer.add_field(**number, sim, dim, rows, &centroid, &docs)?;
+        }
+        files.extend(
+            writer
+                .finish()
+                .into_iter()
+                .map(|(ext, bytes)| (format!("_{suffix}{ext}"), bytes)),
+        );
+    }
+    Ok(files)
 }
 
 fn tag_to_lucene(tag: u8) -> Result<u8> {

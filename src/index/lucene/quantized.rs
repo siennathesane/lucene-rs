@@ -25,7 +25,9 @@
 
 use super::quantizer::{OptimizedScalarQuantizer, QuantizationResult};
 use super::{LuceneOut, footer, index_header};
+use crate::codec::store::In;
 use crate::document::VectorSim;
+use crate::error::Result;
 
 pub(crate) const QUANT_DATA_CODEC: &str = "Lucene104ScalarQuantizedVectorsFormatData";
 pub(crate) const QUANT_META_CODEC: &str = "Lucene104ScalarQuantizedVectorsFormatMeta";
@@ -172,20 +174,19 @@ impl QuantizedVectorsWriter {
     }
 
     /// `finish`: the end-of-fields marker, then both footers. Returns the file
-    /// payloads in `[data, meta]` order.
-    pub(crate) fn finish(mut self) -> [Vec<u8>; 2] {
+    /// payloads in `[data, meta]` order keyed by extension (the caller applies
+    /// the `_{suffix}` prefix).
+    pub(crate) fn finish(mut self) -> [(&'static str, Vec<u8>); 2] {
         self.vemq
             .write_int(u32::try_from(-1i64).unwrap_or(u32::MAX));
         footer(&mut self.vemq);
         footer(&mut self.veq);
-        let data = self.veq.buf().to_vec();
-        let meta = self.vemq.buf().to_vec();
-        [data, meta]
+        [
+            (".veq", self.veq.buf().to_vec()),
+            (".vemq", self.vemq.buf().to_vec()),
+        ]
     }
 }
-
-use crate::codec::store::In;
-use crate::error::Result;
 
 #[cfg(test)]
 mod tests {
@@ -213,7 +214,7 @@ mod tests {
             &[0, 1, 2, 3],
         )
         .unwrap();
-        let [data, meta] = w.finish();
+        let [(_, data), (_, meta)] = w.finish();
 
         // data: aligned to 4, then 4 vectors x (4 bytes + 16 bytes corrections)
         assert_eq!(data.len() % 4, 0);
@@ -451,7 +452,7 @@ mod reader_tests {
         let c2 = [0.125f32, 0.0, 0.75, 1.875];
         w.add_field(5, VectorSim::DotProduct, 4, &mut v2, &c2, &[0, 1])
             .unwrap();
-        let [data, meta] = w.finish();
+        let [(_, data), (_, meta)] = w.finish();
 
         let fields = parse_quantized_files(&meta, &data).unwrap();
         assert_eq!(fields.len(), 2);
