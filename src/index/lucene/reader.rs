@@ -113,9 +113,25 @@ impl SegmentFiles {
     pub fn mmap(&self, part: &str) -> Result<Mmap> {
         match self {
             Self::Plain { dir, .. } => {
-                let f = std::fs::File::open(dir.join(format!("{}{}", self.name(), part)))?;
+                let path = dir.join(format!("{}{}", self.name(), part));
+                // the OS error names the segment file: a map failure on Windows
+                // (e.g. a zero-length file) is meaningless without it
+                let f = std::fs::File::open(&path).map_err(|e| {
+                    crate::error::Error::Corrupt(format!(
+                        "{}{}: open failed: {e}",
+                        self.name(),
+                        part
+                    ))
+                })?;
                 // SAFETY: index files are written once and never modified in place.
-                Ok(unsafe { Mmap::map(&f)? })
+                // SAFETY: index files are written once and never modified in place.
+                unsafe { Mmap::map(&f) }.map_err(|e| {
+                    crate::error::Error::Corrupt(format!(
+                        "{}{}: map failed: {e}",
+                        self.name(),
+                        part
+                    ))
+                })
             }
             Self::Compound { cfs, entries, .. } => {
                 let Some(&(offset, len)) = entries.get(part) else {
@@ -142,10 +158,20 @@ impl SegmentFiles {
             Self::Plain { dir, .. } => {
                 match std::fs::File::open(dir.join(format!("{}{}", self.name(), part))) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(crate::error::Error::Corrupt(format!(
+                        "{}{}: open failed: {e}",
+                        self.name(),
+                        part
+                    ))),
                     Ok(f) => {
                         // SAFETY: index files are written once and never modified in place.
-                        Ok(Some(unsafe { Mmap::map(&f)? }))
+                        unsafe { Mmap::map(&f) }.map(Some).map_err(|e| {
+                            crate::error::Error::Corrupt(format!(
+                                "{}{}: map failed: {e}",
+                                self.name(),
+                                part
+                            ))
+                        })
                     }
                 }
             }
