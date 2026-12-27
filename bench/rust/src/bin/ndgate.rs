@@ -69,15 +69,22 @@ fn main() -> Result<(), String> {
 
 const GEO_DOCS: u64 = 200;
 
-fn splitmix64_geo(x: u64) -> u64 {
+const fn splitmix64_geo(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
 
+/// (wired into the geo gate; the float shape mirrors LatLonGate.java literally)
 #[must_use]
-pub fn geo_lat(i: u64) -> f64 {
+#[allow(
+    clippy::const_is_empty,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops
+)]
+pub const fn geo_lat(i: u64) -> f64 {
     if i == 7 {
         return 89.0;
     }
@@ -88,7 +95,13 @@ pub fn geo_lat(i: u64) -> f64 {
 }
 
 #[must_use]
-pub fn geo_lon(i: u64) -> f64 {
+#[allow(
+    clippy::const_is_empty,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops
+)]
+pub const fn geo_lon(i: u64) -> f64 {
     if i == 9 {
         return 179.999_999_9;
     }
