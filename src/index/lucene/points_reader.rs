@@ -17,6 +17,7 @@
 use super::*;
 use crate::codec::store::In;
 use crate::error::{Result, corrupt};
+use crate::index::doc_values::sortable_i64;
 use std::ops::Bound;
 
 fn read_int_le(i: &mut In<'_>) -> u32 {
@@ -104,9 +105,106 @@ const fn in_bounds(value: u64, lower: &Bound<u64>, upper: &Bound<u64>) -> bool {
     low_ok && high_ok
 }
 
+/// One decoded leaf's cell: the packed min/max bounds and the row range inside
+/// the field's N-dim points vector. Whole cells inside a query box count their
+/// documents without decoding values (the per-dimension whole-leaf shortcut).
+#[derive(Clone, Debug)]
+pub struct LeafCell {
+    pub min: Vec<u8>,
+    pub max: Vec<u8>,
+    pub rows: std::ops::Range<usize>,
+}
+
+/// One N-dimensional field's decoded points: packed sortable byte rows (dims ×
+/// bytes per dim) plus the leaf cells for whole-cell counting.
+pub struct NdPointsField {
+    pub count: u64,
+    pub num_docs: u32,
+    pub num_dims: u32,
+    pub bytes_per_dim: usize,
+    pub min_packed: Vec<u8>,
+    pub max_packed: Vec<u8>,
+    pub points: Vec<(Vec<u8>, u32)>,
+    pub cells: Vec<LeafCell>,
+}
+
+impl NdPointsField {
+    fn packed_len(&self) -> usize {
+        usize::try_from(self.num_dims).unwrap_or(0) * self.bytes_per_dim
+    }
+
+    /// Segment-local ids of documents with ANY point inside the box, ascending
+    /// and deduplicated. Whole cells inside the box contribute their documents
+    /// without per-value filtering (the per-dimension whole-leaf shortcut);
+    /// boundary cells filter per point.
+    #[must_use]
+    pub fn box_docs(&self, lower: &[i64], upper: &[i64]) -> Vec<u32> {
+        let dims = usize::try_from(self.num_dims).unwrap_or(0);
+        let bytes_per_dim = self.bytes_per_dim;
+        // value-space bounds to sortable big-endian byte slices for the
+        // packed-byte comparisons
+        let mut lower_bytes = Vec::with_capacity(lower.len() * bytes_per_dim);
+        let mut upper_bytes = Vec::with_capacity(upper.len() * bytes_per_dim);
+        for (lo, hi) in lower.iter().zip(upper.iter()) {
+            let lo_bytes = sortable_i64(*lo).to_be_bytes();
+            let hi_bytes = sortable_i64(*hi).to_be_bytes();
+            lower_bytes.extend_from_slice(&lo_bytes[8 - bytes_per_dim..]);
+            upper_bytes.extend_from_slice(&hi_bytes[8 - bytes_per_dim..]);
+        }
+        let cell_inside = |cell: &LeafCell| {
+            (0..dims).all(|d| {
+                let off = d * bytes_per_dim;
+                let end = off + bytes_per_dim;
+                cell.min[off..end] >= lower_bytes[off..end]
+                    && cell.max[off..end] <= upper_bytes[off..end]
+            })
+        };
+        let point_in_box = |packed: &[u8]| {
+            (0..dims).all(|d| {
+                let off = d * bytes_per_dim;
+                let end = off + bytes_per_dim;
+                let v = &packed[off..end];
+                v >= &lower_bytes[off..end] && v <= &upper_bytes[off..end]
+            })
+        };
+        let mut docs: Vec<u32> = Vec::new();
+        for cell in &self.cells {
+            if cell_inside(cell) {
+                // whole-leaf counting: every row in the cell, no value decode
+                docs.extend(self.points[cell.rows.clone()].iter().map(|(_, doc)| *doc));
+            } else {
+                docs.extend(
+                    self.points[cell.rows.clone()]
+                        .iter()
+                        .filter(|(packed, _)| point_in_box(packed))
+                        .map(|(_, doc)| *doc),
+                );
+            }
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        docs
+    }
+
+    /// Per-document packed rows (row index = document ordinal) for merges.
+    #[must_use]
+    pub fn rows_by_doc(&self, max_doc: u32) -> Vec<Vec<Vec<u8>>> {
+        let mut by_doc: Vec<Vec<Vec<u8>>> = vec![Vec::new(); usize::try_from(max_doc).unwrap_or(0)];
+        for (packed, doc) in &self.points {
+            let slot = usize::try_from(*doc).unwrap_or(0);
+            if slot < by_doc.len() {
+                by_doc[slot].push(packed.clone());
+            }
+        }
+        by_doc
+    }
+}
+
 /// The segment's BKD fields, decoded at open.
 pub struct LucenePointsReader {
     pub fields: std::collections::HashMap<u32, PointsField>,
+    /// N-dimensional fields, keyed by field number.
+    pub nd_fields: std::collections::HashMap<u32, NdPointsField>,
 }
 
 impl LucenePointsReader {
@@ -115,6 +213,7 @@ impl LucenePointsReader {
     ///
     /// # Errors
     /// On malformed files.
+    #[allow(clippy::too_many_lines)] // walks the meta entries then the leaves
     pub fn open(files: &super::reader::SegmentFiles, id: &[u8; 16]) -> Result<Option<Self>> {
         // points carry no per-format infix: `_0.kdm`, `_0.kdd`
         let Some(kdm) = files.mmap_opt(".kdm")? else {
@@ -132,6 +231,7 @@ impl LucenePointsReader {
         }
         let kdd_view: &[u8] = &kdd;
         let mut fields = std::collections::HashMap::new();
+        let mut fields_nd = std::collections::HashMap::new();
         let mut meta = In::new(&kdm, at);
         loop {
             let number = read_int_le(&mut meta);
@@ -153,25 +253,56 @@ impl LucenePointsReader {
             }
             let num_dims = meta.read_vint();
             let num_index_dims = meta.read_vint();
-            if num_dims != 1 || num_index_dims != 1 {
-                return Err(corrupt(".kdm: only 1-D points are readable"));
+            if num_dims != num_index_dims {
+                return Err(corrupt(format!(
+                    ".kdm: index dims {num_index_dims} != dims {num_dims}"
+                )));
             }
             let _max_points_in_leaf = meta.read_vint();
             let bytes_per_dim = meta.read_vint() as usize;
             if bytes_per_dim != super::points::BKD_BYTES_PER_DIM {
                 return Err(corrupt(".kdm: unexpected bytes per dimension"));
             }
+            let packed_len = usize::try_from(num_dims).unwrap_or(0) * bytes_per_dim;
             let num_leaves = meta.read_vint() as usize;
-            let min = be_value(take_bytes(&mut meta, bytes_per_dim)?, bytes_per_dim)?;
-            let max = be_value(take_bytes(&mut meta, bytes_per_dim)?, bytes_per_dim)?;
+            let min_packed = take_bytes(&mut meta, packed_len)?.to_vec();
+            let max_packed = take_bytes(&mut meta, packed_len)?.to_vec();
             let count = meta.read_vlong();
             let num_docs = meta.read_vint();
             let _index_len = meta.read_vint();
             let data_start = meta.read_long() as usize;
             let _index_out_len = meta.read_long();
             // leaf blocks decode in sequence; each is self-delimiting
-            let mut points = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             let mut input = In::new(kdd_view, data_start);
+            if num_dims > 1 {
+                let mut points = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+                let mut cells = Vec::with_capacity(num_leaves);
+                for _ in 0..num_leaves {
+                    cells.push(decode_leaf_nd(
+                        &mut input,
+                        usize::try_from(num_dims).unwrap_or(1),
+                        bytes_per_dim,
+                        &mut points,
+                    )?);
+                }
+                fields_nd.insert(
+                    number,
+                    NdPointsField {
+                        count,
+                        num_docs,
+                        num_dims,
+                        bytes_per_dim,
+                        min_packed,
+                        max_packed,
+                        points,
+                        cells,
+                    },
+                );
+                continue;
+            }
+            let min = be_value(&min_packed, bytes_per_dim)?;
+            let max = be_value(&max_packed, bytes_per_dim)?;
+            let mut points = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             for _ in 0..num_leaves {
                 decode_leaf(&mut input, bytes_per_dim, &mut points)?;
             }
@@ -186,7 +317,16 @@ impl LucenePointsReader {
                 },
             );
         }
-        Ok(Some(Self { fields }))
+        Ok(Some(Self {
+            fields,
+            nd_fields: fields_nd,
+        }))
+    }
+
+    /// The N-dimensional field's points, if the segment carries any.
+    #[must_use]
+    pub fn nd_field(&self, number: u32) -> Option<&NdPointsField> {
+        self.nd_fields.get(&number)
     }
 
     /// The field's points, if the segment carries any.
@@ -244,6 +384,110 @@ fn decode_leaf(
         points.push((value, doc));
     }
     Ok(())
+}
+
+/// Decodes one N-dimensional leaf block: point count, doc ids, per-dimension
+/// common prefixes, the per-dimension actual bounds (index dims > 1), then the
+/// coded values — `0xFF` all-equal, `0xFE` low-cardinality runs, or the sort
+/// dimension's high-cardinality run groups. Returns the leaf's packed bounds.
+pub fn decode_leaf_nd(
+    input: &mut In<'_>,
+    num_dims: usize,
+    bytes_per_dim: usize,
+    points: &mut Vec<(Vec<u8>, u32)>,
+) -> Result<LeafCell> {
+    let packed_len = num_dims * bytes_per_dim;
+    let count = input.read_vint() as usize;
+    let docs = decode_doc_ids(input, count)?;
+    let mut prefixes = vec![0usize; num_dims];
+    let mut prefix_bytes = vec![Vec::new(); num_dims];
+    for (dim, prefix) in prefixes.iter_mut().enumerate() {
+        *prefix = input.read_vint() as usize;
+        prefix_bytes[dim] = take_bytes(input, *prefix)?.to_vec();
+    }
+    let tag = input.read_byte();
+    // the low/high cardinality paths write per-dimension actual bounds right
+    // after the tag: per dimension with a suffix, min suffix bytes then max
+    let skip_bounds = |input: &mut In<'_>| -> Result<()> {
+        for prefix in &prefixes {
+            let suffix = bytes_per_dim - prefix;
+            if suffix > 0 {
+                let _min = take_bytes(input, suffix)?;
+                let _max = take_bytes(input, suffix)?;
+            }
+        }
+        Ok(())
+    };
+    let mut values: Vec<Vec<u8>> = Vec::with_capacity(count);
+    let prefix_len_sum: usize = prefixes.iter().sum();
+    match tag {
+        0xFF if prefix_len_sum == packed_len => {
+            // every byte is a shared prefix: one value, count times
+            let mut value = Vec::with_capacity(packed_len);
+            for bytes in &prefix_bytes {
+                value.extend_from_slice(bytes);
+            }
+            values.resize(count, value);
+        }
+        0xFE => {
+            // low cardinality: actual bounds, then vInt run length +
+            // per-dimension suffix bytes per distinct value
+            skip_bounds(input)?;
+            while values.len() < count {
+                let run = input.read_vint() as usize;
+                // per distinct value: each dimension's prefix bytes then its
+                // suffix bytes — prefix bytes occupy the FRONT of each slice
+                let mut value = Vec::with_capacity(packed_len);
+                for (dim, prefix) in prefixes.iter().enumerate() {
+                    value.extend_from_slice(&prefix_bytes[dim][..*prefix]);
+                    value.extend_from_slice(take_bytes(input, bytes_per_dim - prefix)?);
+                }
+                let run = run.min(count - values.len());
+                values.resize(values.len() + run, value);
+            }
+        }
+        sorted_dim if (sorted_dim as usize) < num_dims => {
+            // high cardinality: (group byte, run length) pairs on the sort
+            // dimension's first non-prefix byte; per point the per-dimension
+            // suffixes with the sort dimension's group byte re-inserted after
+            // its (unshifted) prefix bytes
+            let sd = sorted_dim as usize;
+            let mut cpl = prefixes.clone();
+            cpl[sd] += 1;
+            skip_bounds(input)?;
+            while values.len() < count {
+                let group = input.read_byte();
+                let run = usize::from(input.read_byte()).min(count - values.len());
+                for _ in 0..run {
+                    // each dimension: prefix bytes, then (sort dimension) the
+                    // group byte, then the suffix bytes after it
+                    let mut value = Vec::with_capacity(packed_len);
+                    for dim in 0..num_dims {
+                        value.extend_from_slice(&prefix_bytes[dim][..prefixes[dim]]);
+                        if dim == sd {
+                            value.push(group);
+                        }
+                        value.extend_from_slice(take_bytes(input, bytes_per_dim - cpl[dim])?);
+                    }
+                    values.push(value);
+                }
+            }
+        }
+        other => return Err(corrupt(format!(".kdd: leaf value tag {other}"))),
+    }
+    for (value, doc) in values.into_iter().zip(docs) {
+        points.push((value, doc));
+    }
+    let min = points
+        .get(points.len() - count)
+        .map(|(v, _)| v.clone())
+        .unwrap_or_default();
+    let max = points.last().map(|(v, _)| v.clone()).unwrap_or_default();
+    Ok(LeafCell {
+        min,
+        max,
+        rows: points.len() - count..points.len(),
+    })
 }
 
 fn be_value(bytes: &[u8], bytes_per_dim: usize) -> Result<u64> {
@@ -373,4 +617,149 @@ fn decode_doc_ids(input: &mut In<'_>, count: usize) -> Result<Vec<u32>> {
         return Err(corrupt(".kdd: doc id count mismatch"));
     }
     Ok(docs)
+}
+
+#[cfg(test)]
+mod nd_tests {
+    use crate::analysis::WhitespaceAnalyzer;
+    use crate::index::OpenMode;
+    use crate::{Document, Field, IndexWriter, IndexWriterConfig};
+
+    const DOCS: u64 = 600;
+
+    fn point_of(i: u64) -> [i64; 2] {
+        [
+            i64::try_from((i * 7) % 5000).unwrap_or(0),
+            i64::try_from((i * 13) % 5000).unwrap_or(0),
+        ]
+    }
+
+    fn build(dir: &std::path::Path, segments: usize) {
+        let w = IndexWriter::open(
+            dir,
+            IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::Create),
+        )
+        .unwrap();
+        for i in 0..DOCS {
+            let mut doc = Document::new().with(Field::point_i64_nd("pt", &point_of(i)));
+            if i % 10 == 0 {
+                // multi-valued: the swapped pair
+                doc = doc.with(Field::point_i64_nd("pt", &[point_of(i)[1], point_of(i)[0]]));
+            }
+            w.add_document(&doc).unwrap();
+            if (i + 1) % (DOCS / u64::try_from(segments).unwrap_or(1)) == 0 {
+                w.commit().unwrap();
+            }
+        }
+        w.commit().unwrap();
+        w.close().unwrap();
+    }
+
+    fn expected_in_box(lo: [i64; 2], hi: [i64; 2]) -> Vec<u32> {
+        let mut docs = Vec::new();
+        for i in 0..DOCS {
+            let mut pts = vec![point_of(i)];
+            if i % 10 == 0 {
+                pts.push([point_of(i)[1], point_of(i)[0]]);
+            }
+            if pts
+                .iter()
+                .any(|p| p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1])
+            {
+                docs.push(u32::try_from(i).unwrap_or(u32::MAX));
+            }
+        }
+        docs
+    }
+
+    #[test]
+    fn nd_points_reopen_decode_and_box_count() {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path(), 3);
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        assert_eq!(r.segments().len(), 3);
+        let mut total_points = 0u64;
+        let mut total_docs = 0u32;
+        for seg in r.segments() {
+            let points = seg.points_nd_for_test();
+            let field = points.values().next().expect("the nd field decodes");
+            assert_eq!(field.num_dims, 2);
+            assert_eq!(field.bytes_per_dim, 8);
+            assert_eq!(field.cells.len(), field.points.len().div_ceil(512));
+            total_points += field.count;
+            total_docs += field.num_docs;
+            // the packed min/max are the PER-DIMENSION componentwise bounds
+            // (Lucene's semantics), not rows: verify each dimension's slice
+            let bpd = field.bytes_per_dim;
+            let dims = usize::try_from(field.num_dims).unwrap_or(0);
+            for d in 0..dims {
+                let off = d * bpd;
+                let end = off + bpd;
+                let min_slice = field
+                    .points
+                    .iter()
+                    .map(|(v, _)| &v[off..end])
+                    .min()
+                    .unwrap();
+                let max_slice = field
+                    .points
+                    .iter()
+                    .map(|(v, _)| &v[off..end])
+                    .max()
+                    .unwrap();
+                assert_eq!(min_slice, &field.min_packed[off..end], "dim {d} min");
+                assert_eq!(max_slice, &field.max_packed[off..end], "dim {d} max");
+            }
+        }
+        assert_eq!(total_points, DOCS + DOCS / 10);
+        assert_eq!(total_docs, u32::try_from(DOCS).unwrap_or(u32::MAX));
+
+        // box queries against the first segment's field: exact sets including
+        // whole-cell shortcuts and multi-valued documents
+        let seg = r.segments().first().unwrap().clone();
+        let points = seg.points_nd_for_test();
+        let field = points.values().next().unwrap();
+        for (lo, hi) in [
+            ([0i64, 0], [1000, 1000]),
+            ([2000, 3000], [2500, 3500]),
+            ([4990, 4990], [5000, 5000]),
+            ([0, 0], [4999, 4999]),
+            ([900, 900], [999, 999]),
+        ] {
+            let want = expected_in_box(lo, hi)
+                .into_iter()
+                .filter(|&d| d < seg.max_doc())
+                .collect::<Vec<_>>();
+            let got = field.box_docs(&[lo[0], lo[1]], &[hi[0], hi[1]]);
+            assert_eq!(got, want, "box {lo:?}..{hi:?}");
+        }
+    }
+
+    /// Merges re-partition the packed rows: after a forced merge the single
+    /// segment answers the same boxes with the same document ids.
+    #[test]
+    fn nd_points_merge_preserves_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path(), 3);
+        let w = IndexWriter::open(
+            dir.path(),
+            IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::CreateOrAppend),
+        )
+        .unwrap();
+        w.force_merge(1).unwrap();
+        w.commit().unwrap();
+        w.close().unwrap();
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        assert_eq!(r.segments().len(), 1);
+        let seg = r.segments().first().unwrap().clone();
+        let points = seg.points_nd_for_test();
+        let field = points.values().next().unwrap();
+        assert_eq!(field.count, DOCS + DOCS / 10);
+        assert_eq!(field.num_docs, u32::try_from(DOCS).unwrap_or(u32::MAX));
+        for (lo, hi) in [([0i64, 0], [1000, 1000]), ([2000, 3000], [2500, 3500])] {
+            let got = field.box_docs(&[lo[0], lo[1]], &[hi[0], hi[1]]);
+            let want = expected_in_box(lo, hi);
+            assert_eq!(got, want, "box {lo:?}..{hi:?} after merge");
+        }
+    }
 }
