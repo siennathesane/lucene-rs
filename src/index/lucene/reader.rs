@@ -760,28 +760,38 @@ fn validate_per_field_formats(attributes: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// The field's point value kind: 8-byte points are i64 unless the attribute map
-/// restores the crate's f64 distinction (the on-disk bytes are the same domain).
+/// The field's point value kind and dimension count: 8-byte points are i64
+/// unless the attribute map restores the crate's f64 distinction (the on-disk
+/// bytes are the same domain).
 ///
 /// # Errors
 fn read_point_kind(
     i: &mut In<'_>,
     attributes: &[(String, String)],
-) -> Result<Option<DocValuesType>> {
-    if i.read_vint() == 0 {
-        return Ok(None);
+) -> Result<(Option<DocValuesType>, u32)> {
+    let dims = i.read_vint();
+    if dims == 0 {
+        return Ok((None, 0));
     }
-    let _index_dims = i.read_vint();
+    let index_dims = i.read_vint();
+    if index_dims != dims {
+        return Err(corrupt(format!(
+            ".fnm: point index dims {index_dims} != dims {dims}"
+        )));
+    }
     match i.read_vint() {
         8 => {
             let f64_points = attributes
                 .iter()
                 .any(|(k, v)| k == "lucene-rs.point" && v == "f64");
-            Ok(Some(if f64_points {
-                DocValuesType::F64
-            } else {
-                DocValuesType::I64
-            }))
+            Ok((
+                Some(if f64_points {
+                    DocValuesType::F64
+                } else {
+                    DocValuesType::I64
+                }),
+                dims,
+            ))
         }
         v => Err(corrupt(format!(".fnm: bad point num bytes {v}"))),
     }
@@ -837,7 +847,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
         let vector_quantized = attributes.iter().any(|(k, v)| {
             k == "PerFieldKnnVectorsFormat.format" && v == "Lucene104ScalarQuantizedVectorsFormat"
         });
-        let point_kind = read_point_kind(&mut i, &attributes)?;
+        let (point_kind, point_dims) = read_point_kind(&mut i, &attributes)?;
         let vector_dim = i.read_vint();
         // encoding and similarity follow unconditionally (Lucene's reader reads
         // them even for dimension 0)
@@ -866,6 +876,7 @@ pub fn read_fnm(data: &[u8]) -> Result<FieldInfos> {
             index_options,
             has_norms,
             point_kind,
+            point_dims,
             vector,
             vector_quantized,
             dv_multi,

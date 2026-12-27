@@ -33,6 +33,9 @@ impl SegmentSink {
     pub fn set_points(&mut self, points: PointFields) {
         self.writer.set_points(points);
     }
+    pub fn set_points_nd(&mut self, points_nd: crate::index::points::NdPointFields) {
+        self.writer.set_points_nd(points_nd);
+    }
     pub fn set_vectors(&mut self, vectors: std::collections::BTreeMap<u32, Vec<f32>>) {
         self.writer.set_vectors(vectors);
     }
