@@ -595,7 +595,7 @@ impl IndexSearcher {
                         if s.doc_id() < d {
                             // short hops walk forward (sequential decode beats
                             // the block-skip machinery); long hops skip
-                            let gap = i64::from(d) - i64::from(s.doc_id());
+                            let gap = i64::from(d).saturating_sub(i64::from(s.doc_id()));
                             let got = if gap <= 64 {
                                 s.advance_sequential(d)
                             } else {
