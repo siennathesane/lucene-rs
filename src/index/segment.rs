@@ -425,6 +425,45 @@ impl SegmentReader {
         Some(points.box_docs(lower, upper))
     }
 
+    /// Documents with ANY geo point of `field` within the radius (meters) of
+    /// the coordinate, by Lucene's clobbered haversin sort key.
+    pub(crate) fn points_geo_distance_docs(
+        &self,
+        field: &str,
+        latitude: f64,
+        longitude: f64,
+        radius_meters: f64,
+    ) -> Option<Vec<u32>> {
+        let data = self.data.as_lucene();
+        let info = self.info.fields.get(field)?;
+        let points = data.points.as_ref()?.nd_field(info.number)?;
+        let sort_key = crate::index::points::distance_query_sort_key(radius_meters);
+        let mut docs: Vec<u32> = points
+            .points
+            .iter()
+            .filter(|(packed, _)| {
+                crate::index::points::geo_distance_matches(packed, latitude, longitude, sort_key)
+            })
+            .map(|(_, doc)| *doc)
+            .collect();
+        docs.sort_unstable();
+        docs.dedup();
+        Some(docs)
+    }
+
+    /// Distinct documents with a geo point of `field` within the radius.
+    #[allow(dead_code)] // wired through the count fast path in search
+    pub(crate) fn points_geo_distance_count(
+        &self,
+        field: &str,
+        latitude: f64,
+        longitude: f64,
+        radius_meters: f64,
+    ) -> Option<u64> {
+        let docs = self.points_geo_distance_docs(field, latitude, longitude, radius_meters)?;
+        Some(u64::try_from(docs.len()).unwrap_or(u64::MAX))
+    }
+
     /// Distinct documents with a point of `field` inside the box.
     pub(crate) fn points_box_count(
         &self,

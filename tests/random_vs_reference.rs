@@ -147,6 +147,7 @@ impl Reference {
             .unwrap_or(0)
     }
     /// Score of one query on one doc, `None` if it does not match.
+    #[allow(clippy::too_many_lines)] // one arm per query shape
     fn score(&self, q: &Query, d: &RefDoc, boost: f32) -> Option<f64> {
         match q {
             // This reference corpus contains text fields plus doc-value columns and
@@ -155,6 +156,7 @@ impl Reference {
             Query::F64Range { .. }
             | Query::PointBox { .. }
             | Query::LatLonBox { .. }
+            | Query::LatLonDistance { .. }
             | Query::MatchNone
             | Query::SoftDeleted => None,
             Query::I64Range {

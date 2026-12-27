@@ -111,6 +111,14 @@ pub(super) enum Weight {
         upper: Vec<i64>,
         score: f32,
     },
+    /// Geo distance (Lucene's `LatLonPoint.newDistanceQuery`), constant score.
+    LatLonDistance {
+        field: String,
+        latitude: f64,
+        longitude: f64,
+        radius_meters: f64,
+        score: f32,
+    },
     /// Documents with at least one doc value for the field.
     Exists {
         field: String,
@@ -322,7 +330,8 @@ impl IndexSearcher {
             | Query::F64Range { .. }
             | Query::FieldExists { .. }
             | Query::PointBox { .. }
-            | Query::LatLonBox { .. } => create_column_weight(q, boost),
+            | Query::LatLonBox { .. }
+            | Query::LatLonDistance { .. } => create_column_weight(q, boost),
             Query::Wildcard { field, pattern } => Weight::MultiTerm {
                 field: field.clone(),
                 automaton: crate::automaton::wildcard_to_automaton(pattern.as_bytes()),
@@ -765,6 +774,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
 }
 
 /// Column-backed weights (numeric ranges and doc-value existence).
+#[allow(clippy::too_many_lines)] // one arm per query shape
 fn create_column_weight(q: &Query, boost: f32) -> Weight {
     match q {
         Query::I64Range {
@@ -799,6 +809,18 @@ fn create_column_weight(q: &Query, boost: f32) -> Weight {
             field: field.clone(),
             lower: lower.clone(),
             upper: upper.clone(),
+            score: boost,
+        },
+        Query::LatLonDistance {
+            field,
+            latitude,
+            longitude,
+            radius_meters,
+        } => Weight::LatLonDistance {
+            field: field.clone(),
+            latitude: *latitude,
+            longitude: *longitude,
+            radius_meters: *radius_meters,
             score: boost,
         },
         Query::LatLonBox {
@@ -1002,6 +1024,17 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             score,
         } => seg
             .points_box_docs(field, lower, upper)
+            .map(|docs| -> BoxScorer {
+                Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
+            }),
+        Weight::LatLonDistance {
+            field,
+            latitude,
+            longitude,
+            radius_meters,
+            score,
+        } => seg
+            .points_geo_distance_docs(field, *latitude, *longitude, *radius_meters)
             .map(|docs| -> BoxScorer {
                 Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
             }),
