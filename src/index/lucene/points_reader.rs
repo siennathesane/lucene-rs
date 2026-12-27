@@ -860,6 +860,76 @@ mod nd_tests {
         assert_eq!(got, Vec::<u32>::new(), "pole minimum");
     }
 
+    /// Distance queries over the geo corpus: result sets computed by the same
+    /// quantized haversin predicate Lucene applies (the Java gate then verifies
+    /// those sets against real Lucene's newDistanceQuery).
+    #[test]
+    fn lat_lon_distance_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = crate::IndexWriter::open(
+            dir.path(),
+            crate::IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::Create),
+        )
+        .unwrap();
+        // reuse the gate corpus shapes: deterministic spread + extremes
+        let samples: [(f64, f64); 12] = [
+            (0.0, 0.0),
+            (41.8919, 12.5113),
+            (-33.8688, 151.2093),
+            (35.6762, 139.6503),
+            (55.7558, 37.6173),
+            (-22.9068, -43.1729),
+            (64.1466, -21.9426),
+            (89.999_999_9, 179.999_999_9),
+            (-89.0, -179.5),
+            (10.0, 179.0),
+            (-10.0, -179.0),
+            (45.0, 90.0),
+        ];
+        for (lat, lon) in &samples {
+            w.add_document(&crate::Document::new().with(crate::Field::lat_lon("loc", *lat, *lon)))
+                .unwrap();
+        }
+        w.commit().unwrap();
+        w.close().unwrap();
+        let r = crate::DirectoryReader::open(dir.path()).unwrap();
+        let s = crate::IndexSearcher::new(r);
+
+        // Rome-centered: 1000 km reaches nothing else (Geneva is ~700km away —
+        // none indexed); 8000 km reaches Moscow, Reykjavik, the zero point
+        let near = s
+            .count(&crate::Query::lat_lon_distance(
+                "loc",
+                41.8919,
+                12.5113,
+                1_000_000.0,
+            ))
+            .unwrap();
+        assert_eq!(near, 1, "1km radius around Rome");
+        let mid = s
+            .search(
+                &crate::Query::lat_lon_distance("loc", 41.8919, 12.5113, 8_000_000.0),
+                100,
+            )
+            .unwrap();
+        let mut docs: Vec<u32> = mid.score_docs.iter().map(|h| h.doc).collect();
+        docs.sort_unstable();
+        // the 8000km ring around Rome: Rome itself, the zero point (~1180 km),
+        // Moscow (~2370 km), Reykjavik (~3260 km), (45, 90) (~4100 km), and
+        // (89N, 180E) (~4700 km); Tokyo (~9870 km) and Sydney stay outside
+        assert_eq!(docs, vec![0, 1, 4, 6, 7, 11], "8000km ring around Rome");
+        // antipodal sanity: a huge radius reaches everything
+        let all = s
+            .count(&crate::Query::lat_lon_distance(
+                "loc",
+                0.0,
+                0.0,
+                20_016_000.0,
+            ))
+            .unwrap();
+        assert_eq!(all, 12);
+    }
+
     /// Merges re-partition the packed rows: after a forced merge the single
     /// segment answers the same boxes with the same document ids.
     #[test]

@@ -1,5 +1,19 @@
 //! Indexed numeric points (Lucene's BKD points, 1-dimensional): the value types the
-//! buffer collects and merges carry; the segment writer encodes them.
+//! buffer collects and merges carry; the segment writer encodes them. The geo
+//! section ports Lucene's encoding and distance math 1:1 (arithmetic shape and
+//! raw-bit searches mirror Java, so the numeric lints are relaxed here).
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::suboptimal_flops,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    // a corrupt 4-byte slice panics; it never reads out of bounds
+    clippy::indexing_slicing,
+    // the exact float comparisons are Lucene's (same double, not nearly)
+    clippy::float_cmp
+)]
 
 use crate::document::{DocValuesType, FieldValue};
 use crate::index::doc_values::{sortable_f64_bits, sortable_i64};
@@ -135,6 +149,96 @@ pub fn encode_longitude_ceil(longitude: f64) -> i32 {
 const LAT_SCALE: f64 = 4_294_967_296.0 / 180.0;
 #[allow(dead_code)] // wired into the LatLon field in the final #29 slice
 const LON_SCALE: f64 = 4_294_967_296.0 / 360.0;
+
+// ---- distance math (SloppyMath / GeoUtils, mirrored 1:1) ----
+
+/// `SloppyMath.TO_METERS`: the equatorial radius used for haversine meters.
+const TO_METERS: f64 = 6_371_008.771_4;
+
+/// `SloppyMath.haversinSortKey`: the squared-chord distance with the low bits
+/// clobbered so subsequent rounding cannot create ties.
+#[must_use]
+#[allow(clippy::suboptimal_flops)] // mul+add chains keep Lucene's expression shape
+pub fn haversin_sort_key(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let x1 = lat1.to_radians();
+    let x2 = lat2.to_radians();
+    let h1 = 1.0 - (x1 - x2).cos();
+    let h2 = 1.0 - (lon1 - lon2).to_radians().cos();
+    let h = h1 + x1.cos() * x2.cos() * h2;
+    f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8)
+}
+
+/// `SloppyMath.haversinMeters(sortKey)`.
+#[must_use]
+#[allow(clippy::suboptimal_flops)]
+pub fn haversin_meters(sort_key: f64) -> f64 {
+    TO_METERS * 2.0 * f64::min(1.0, (sort_key * 0.5).sqrt()).asin()
+}
+
+/// `GeoUtils.distanceQuerySortKey(radius)`: the smallest sort key whose
+/// haversine distance reaches `radius` (bit-wise binary search, then the
+/// ceiling — an arbitrary radius is rarely hit exactly).
+#[must_use]
+#[allow(clippy::as_conversions)] // raw-bits search mirrors the Java loop
+pub fn distance_query_sort_key(radius: f64) -> f64 {
+    let max_key = haversin_meters(f64::MAX);
+    if radius >= max_key {
+        return max_key;
+    }
+    let mut lo = 0u64;
+    let mut hi = f64::MAX.to_bits();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let key = f64::from_bits(mid);
+        let mid_radius = haversin_meters(key);
+        if mid_radius == radius {
+            return key;
+        } else if mid_radius > radius {
+            hi = mid.saturating_sub(1);
+        } else {
+            lo = mid + 1;
+        }
+    }
+    f64::from_bits(lo)
+}
+
+/// `GeoEncodingUtils.decodeLatitude(encoded)`.
+#[must_use]
+pub fn decode_latitude_encoded(encoded: i32) -> f64 {
+    f64::from(encoded) / LAT_SCALE
+}
+
+/// `GeoEncodingUtils.decodeLongitude(encoded)`.
+#[must_use]
+pub fn decode_longitude_encoded(encoded: i32) -> f64 {
+    f64::from(encoded) / LON_SCALE
+}
+
+/// The raw (non-sortable) quantized int stored in a 4-byte geo dimension.
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+pub const fn sortable_bytes_to_i32(bytes: &[u8]) -> i32 {
+    let sortable = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    (sortable ^ 0x8000_0000) as i32
+}
+
+/// The point-in-distance predicate over packed geo bytes: the quantized
+/// coordinates decode, then the clobbered haversin sort key compares against
+/// `GeoUtils.distanceQuerySortKey(radius)` — Lucene's final acceptance check
+/// (the Grid cell cache is a performance layer around this).
+#[must_use]
+#[allow(clippy::cast_sign_loss)]
+pub fn geo_distance_matches(packed: &[u8], query_lat: f64, query_lon: f64, sort_key: f64) -> bool {
+    let lat = sortable_bytes_to_i32(&packed[..4]);
+    let lon = sortable_bytes_to_i32(&packed[4..8]);
+    let dlat = decode_latitude_encoded(lat);
+    let dlon = decode_longitude_encoded(lon);
+    haversin_sort_key(dlat, dlon, query_lat, query_lon) <= sort_key
+}
 
 #[cfg(test)]
 mod geo_encode_tests {

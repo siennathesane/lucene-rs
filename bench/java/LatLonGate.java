@@ -82,6 +82,7 @@ public class LatLonGate {
     switch (args[0]) {
       case "dump-java" -> dumpJava(Paths.get(args[1]), Paths.get(args[2]));
       case "read" -> read(Paths.get(args[1]));
+      case "distance-dump" -> distanceDump(Paths.get(args[1]));
       default -> throw new AssertionError("unknown mode " + args[0]);
     }
   }
@@ -110,6 +111,37 @@ public class LatLonGate {
     System.out.println("dumped masked geo points files to " + outDir);
   }
 
+  static final double[][] CIRCLES = {
+    {41.8919, 12.5113, 1_000_000.0},
+    {41.8919, 12.5113, 8_000_000.0},
+    {0.0, 0.0, 1_000_000.0},
+    {35.6762, 139.6503, 12_000_000.0},
+    {0.0, 0.0, 20_016_000.0},
+  };
+
+  /** Dumps "index<TAB>docIds" per circle for cross-engine diffing. */
+  static void distanceDump(Path indexDir) throws Exception {
+    try (IndexReader reader = DirectoryReader.open(FSDirectory.open(indexDir))) {
+      IndexSearcher searcher = new IndexSearcher(reader);
+      searcher.setQueryCache(null);
+      for (int c = 0; c < CIRCLES.length; c++) {
+        ScoreDoc[] hits =
+            searcher
+                .search(
+                    LatLonPoint.newDistanceQuery(
+                        "loc", CIRCLES[c][0], CIRCLES[c][1], CIRCLES[c][2]),
+                    Integer.MAX_VALUE)
+                .scoreDocs;
+        List<Integer> ids = new ArrayList<>();
+        for (ScoreDoc sd : hits) {
+          ids.add(sd.doc);
+        }
+        java.util.Collections.sort(ids);
+        System.out.println(c + "\t" + ids);
+      }
+    }
+  }
+
   static void check(String what, List<Integer> want, int[] got) {
     if (want.size() != got.length) {
       throw new AssertionError(what + ": hits " + got.length + " expected " + want.size());
@@ -120,6 +152,25 @@ public class LatLonGate {
             what + ": hit " + i + " is doc " + got[i] + " expected " + want.get(i));
       }
     }
+  }
+
+  /** Documents whose QUANTIZED coordinates sit within the radius — the same
+   * acceptance predicate the distance query applies to encoded points. */
+  static List<Integer> expectedDistance(double qlat, double qlon, double radiusMeters) {
+    TreeSet<Integer> docs = new TreeSet<>();
+    double sortKey = org.apache.lucene.util.SloppyMath.haversinMeters(Double.MAX_VALUE) <= radiusMeters
+        ? org.apache.lucene.util.SloppyMath.haversinMeters(Double.MAX_VALUE)
+        : org.apache.lucene.geo.GeoUtils.distanceQuerySortKey(radiusMeters);
+    for (int i = 0; i < NUM_DOCS; i++) {
+      double lat = org.apache.lucene.geo.GeoEncodingUtils.decodeLatitude(
+          org.apache.lucene.geo.GeoEncodingUtils.encodeLatitude(latOf(i)));
+      double lon = org.apache.lucene.geo.GeoEncodingUtils.decodeLongitude(
+          org.apache.lucene.geo.GeoEncodingUtils.encodeLongitude(lonOf(i)));
+      if (org.apache.lucene.util.SloppyMath.haversinSortKey(lat, lon, qlat, qlon) <= sortKey) {
+        docs.add(i);
+      }
+    }
+    return new ArrayList<>(docs);
   }
 
   static void read(Path indexDir) throws Exception {
@@ -149,6 +200,24 @@ public class LatLonGate {
         }
         Arrays.sort(got);
         check("box " + Arrays.toString(box), want, got);
+      }
+      // distance queries: the expected sets use the SAME quantized predicate
+      // Lucene applies (encode -> decode per doc coordinate, then the clobbered
+      // haversin sort key against distanceQuerySortKey)
+      for (double[] c : CIRCLES) {
+        List<Integer> want = expectedDistance(c[0], c[1], c[2]);
+        ScoreDoc[] hits =
+            searcher
+                .search(
+                    LatLonPoint.newDistanceQuery("loc", c[0], c[1], c[2]),
+                    Integer.MAX_VALUE)
+                .scoreDocs;
+        int[] got = new int[hits.length];
+        for (int i = 0; i < hits.length; i++) {
+          got[i] = hits[i].doc;
+        }
+        Arrays.sort(got);
+        check("distance " + Arrays.toString(c), want, got);
       }
       System.out.println("LatLonGate OK");
     }

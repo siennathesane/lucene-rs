@@ -37,6 +37,15 @@ pub enum Query {
         lower: Vec<i64>,
         upper: Vec<i64>,
     },
+    /// Geo distance (Lucene's `LatLonPoint.newDistanceQuery`): documents with
+    /// ANY point whose quantized coordinates sit within `radius_meters` of
+    /// (latitude, longitude), by the clobbered haversin sort key.
+    LatLonDistance {
+        field: String,
+        latitude: f64,
+        longitude: f64,
+        radius_meters: f64,
+    },
     /// Geo bounding box (Lucene's `LatLonPoint.newBoxQuery`): the double
     /// bounds quantize to the 4-byte dimensions (ceil for the minimum, floor
     /// for the maximum); a box crossing the date line rewrites to the OR of
@@ -245,6 +254,25 @@ impl Query {
                 },
             ) => fa == fb && al == bl && au == bu,
             (
+                Self::LatLonDistance {
+                    field: fa,
+                    latitude: ala,
+                    longitude: alo,
+                    radius_meters: ar,
+                },
+                Self::LatLonDistance {
+                    field: fb,
+                    latitude: bla,
+                    longitude: blo,
+                    radius_meters: br,
+                },
+            ) => {
+                fa == fb
+                    && ala.to_bits() == bla.to_bits()
+                    && alo.to_bits() == blo.to_bits()
+                    && ar.to_bits() == br.to_bits()
+            }
+            (
                 Self::LatLonBox {
                     field: fa,
                     min_latitude: ala,
@@ -329,6 +357,21 @@ impl Query {
         Self::Prefix {
             field: field.into(),
             prefix: prefix.as_ref().to_string(),
+        }
+    }
+
+    /// Geo distance (Lucene's `LatLonPoint.newDistanceQuery`).
+    pub fn lat_lon_distance(
+        field: impl Into<String>,
+        latitude: f64,
+        longitude: f64,
+        radius_meters: f64,
+    ) -> Self {
+        Self::LatLonDistance {
+            field: field.into(),
+            latitude,
+            longitude,
+            radius_meters,
         }
     }
 
