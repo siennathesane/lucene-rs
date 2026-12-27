@@ -220,7 +220,8 @@ fn tiered_natural_merging_terminates_with_retained_marks() {
     }
     // soft-delete most of the corpus
     for i in 0..16 {
-        w.delete_documents(&Term::new("id", &i.to_string()));
+        let id = i.to_string();
+        w.delete_documents(&Term::new("id", &id));
     }
     w.commit().unwrap();
     w.close().unwrap();
