@@ -25,3 +25,24 @@ pub const fn point_bits(kind: DocValuesType, v: &FieldValue) -> Option<u64> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_bits_sorts_integers_and_rejects_bad_values() {
+        // sortable_i64 keeps ascending order across the sign boundary
+        let neg = point_bits(DocValuesType::I64, &FieldValue::I64(-1)).unwrap();
+        let pos = point_bits(DocValuesType::I64, &FieldValue::I64(1)).unwrap();
+        assert!(neg < pos);
+        assert!(point_bits(DocValuesType::I64, &FieldValue::F64(1.0)).is_none());
+        assert!(point_bits(DocValuesType::I64, &FieldValue::Bytes(vec![])).is_none());
+        // finite doubles encode; NaN/inf doubles are rejected
+        let f = point_bits(DocValuesType::F64, &FieldValue::F64(1.5)).unwrap();
+        assert!(f > 0);
+        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::NAN)).is_none());
+        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::INFINITY)).is_none());
+        assert!(point_bits(DocValuesType::F64, &FieldValue::I64(1)).is_none());
+    }
+}
