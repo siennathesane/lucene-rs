@@ -60,3 +60,39 @@ fn sloppy_phrase_semantics() {
     assert_eq!(hits(&dir, 3, &["d", "a"]), [0, 1, 2]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn repeated_terms_use_distinct_positions() {
+    // exercises Lucene's repeat groups (init_complex/advanceRpts): repeated query terms
+    // must land on distinct document positions, resolving collisions by advancing the
+    // lesser (query offset, then position). Expectations verified against Lucene's
+    // TestSloppyPhraseQuery semantics.
+    let dir = std::env::temp_dir().join(format!("sloppy-repeats-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ft = FieldType::TEXT;
+    let w = IndexWriter::open(
+        &dir,
+        IndexWriterConfig::new(WhitespaceAnalyzer)
+            .ram_buffer_size_mb(8)
+            .open_mode(OpenMode::Create),
+    )
+    .unwrap();
+    // doc 0: adjacent repeats; doc 1: gapped repeats; doc 2: triple
+    for body in ["a a b", "a x a x x a", "a a a"] {
+        w.add_document(&Document::new().with(Field::new("body", body, ft)))
+            .unwrap();
+    }
+    w.force_merge(1).unwrap();
+    w.close().unwrap();
+
+    // [a,a] slop 0: doc 0 (0,1 adjacent) and doc 2 (0,1) match; doc 1's a's are 2 apart
+    assert_eq!(hits(&dir, 0, &["a", "a"]), [0, 2]);
+    // slop 2 admits doc 1's (0,2) pair
+    assert_eq!(hits(&dir, 2, &["a", "a"]), [0, 1, 2]);
+    // [a,a,a] needs three distinct a positions: doc 1 (0,2,5 → adjusted spread 3), doc 2
+    assert_eq!(hits(&dir, 3, &["a", "a", "a"]), [1, 2]);
+    assert_eq!(hits(&dir, 5, &["a", "a", "a"]), [1, 2]);
+    // [a,b]: doc 0 as (a@1, b@2); doc 1 has no b
+    assert_eq!(hits(&dir, 1, &["a", "b"]), [0]);
+    std::fs::remove_dir_all(&dir).ok();
+}
