@@ -47,12 +47,69 @@ const fn num_docs() -> u64 {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [index_dir, dump_dir] = args.as_slice() else {
-        return Err("usage: ndgate <index-dir> <dump-dir>".to_string());
+    // `ndgate latlon <index-dir> <dump-dir>` writes the geo corpus instead
+    let (mode, rest): (&str, &[String]) = match args.first().map(String::as_str) {
+        Some("latlon") => ("latlon", &args[1..]),
+        _ => ("nd", &args[..]),
     };
-    write_index(Path::new(index_dir))?;
+    let [index_dir, dump_dir] = rest else {
+        return Err("usage: ndgate [latlon] <index-dir> <dump-dir>".to_string());
+    };
+    if mode == "latlon" {
+        write_geo_index(Path::new(index_dir))?;
+    } else {
+        write_index(Path::new(index_dir))?;
+    }
     dump_points_files(Path::new(index_dir), Path::new(dump_dir))?;
     println!("dumped masked points files to {dump_dir}");
+    Ok(())
+}
+
+// ---- the LatLon corpus (mirrors LatLonGate.java) ----
+
+const GEO_DOCS: u64 = 200;
+
+fn splitmix64_geo(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[must_use]
+pub fn geo_lat(i: u64) -> f64 {
+    if i == 7 {
+        return 89.0;
+    }
+    if i == 13 {
+        return -89.0;
+    }
+    ((splitmix64_geo(i * 2 + 1) & 0x1F_FFFF) as f64 / 2_097_151.0) * 160.0 - 80.0
+}
+
+#[must_use]
+pub fn geo_lon(i: u64) -> f64 {
+    if i == 9 {
+        return 179.999_999_9;
+    }
+    if i == 11 {
+        return -179.999_999_9;
+    }
+    ((splitmix64_geo(i * 2) & 0x3F_FFFF) as f64 / 4_194_303.0) * 360.0 - 180.0
+}
+
+fn write_geo_index(dir: &Path) -> Result<(), String> {
+    let w = IndexWriter::open(
+        dir,
+        IndexWriterConfig::new(WhitespaceAnalyzer).open_mode(OpenMode::Create),
+    )
+    .map_err(|e| e.to_string())?;
+    for i in 0..GEO_DOCS {
+        let doc = Document::new().with(Field::lat_lon("loc", geo_lat(i), geo_lon(i)));
+        w.add_document(&doc).map_err(|e| e.to_string())?;
+    }
+    w.commit().map_err(|e| e.to_string())?;
+    w.close().map_err(|e| e.to_string())?;
     Ok(())
 }
 
