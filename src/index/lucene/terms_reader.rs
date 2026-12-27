@@ -108,8 +108,9 @@ impl LuceneTermsReader {
             .any(|f| f.index_options != crate::document::IndexOptions::None);
         if !any_indexed {
             let empty = || -> Result<Mmap> {
-                // an anonymous zero-length map has no memory semantics
-                Ok(MmapOptions::new().len(0).map_anon()?.make_read_only()?)
+                // a placeholder nobody reads through (the field map is empty):
+                // one byte, because Windows rejects zero-length mappings
+                Ok(MmapOptions::new().len(1).map_anon()?.make_read_only()?)
             };
             return Ok(Self {
                 tim: empty()?,
