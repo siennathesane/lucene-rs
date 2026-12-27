@@ -554,6 +554,56 @@ impl IndexSearcher {
                 total = total.saturating_add(u64::try_from(n).unwrap_or(0));
                 continue;
             }
+            // Filter(term) + Filter(points-backed range): count through the
+            // contiguous value-sorted slice and the term's sequential postings
+            // — the chase's per-doc advances never touch these documents
+            if let Weight::Boolean {
+                clauses,
+                min_should_match: 0,
+            } = &weight
+                && clauses.len() == 2
+                && clauses
+                    .iter()
+                    .all(|(_, o)| matches!(o, Occur::Must | Occur::Filter))
+            {
+                // the guard above guarantees exactly two clauses
+                #[allow(clippy::indexing_slicing)]
+                let (a, b) = (&clauses[0].0, &clauses[1].0);
+                let pair = match (a, b) {
+                    (
+                        Weight::Term { term, .. },
+                        Weight::Range {
+                            field,
+                            lower,
+                            upper,
+                            ..
+                        },
+                    )
+                    | (
+                        Weight::Range {
+                            field,
+                            lower,
+                            upper,
+                            ..
+                        },
+                        Weight::Term { term, .. },
+                    ) => Some((term, field, lower, upper)),
+                    _ => None,
+                };
+                if let Some((term, field, lower, upper)) = pair {
+                    let scored = seg.count_term_points_conjunction(
+                        &term.field,
+                        &term.bytes,
+                        field,
+                        lower,
+                        upper,
+                    );
+                    if let Some(n) = scored {
+                        total = total.saturating_add(n);
+                        continue;
+                    }
+                }
+            }
             // Pure-conjunction fast path (every clause MUST or FILTER, no scoring): lead
             // with the cheapest sub-scorer and chase it with the others — the generic
             // ConjunctionScorer pays a min/argmin re-scan over all subs per candidate.
@@ -593,10 +643,10 @@ impl IndexSearcher {
                 'walk: while d != NO_MORE_DOCS {
                     for s in &mut subs {
                         if s.doc_id() < d {
-                            // short hops walk forward (sequential decode beats
-                            // the block-skip machinery); long hops skip
+                            // very short hops walk forward (sequential decode
+                            // beats the block-skip machinery); longer hops skip
                             let gap = i64::from(d).saturating_sub(i64::from(s.doc_id()));
-                            let got = if gap <= 64 {
+                            let got = if gap <= 8 {
                                 s.advance_sequential(d)
                             } else {
                                 s.advance(d)

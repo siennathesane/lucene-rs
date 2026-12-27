@@ -72,12 +72,9 @@ impl PointsField {
         if bounds_cover_field(lower, upper, self.min, self.max) {
             return u64::from(self.num_docs);
         }
+        let (lo, hi) = self.matching_slice(lower, upper);
         // points are value-sorted, so the matching slice is contiguous: binary
         // search its ends, then count distinct documents over it with a bitset
-        let lo = self
-            .points
-            .partition_point(|(value, _)| !in_lower_bound(*value, lower));
-        let hi = lo + self.points[lo..].partition_point(|(value, _)| in_upper_bound(*value, upper));
         let slice = &self.points[lo..hi];
         // the bitset is indexed by doc id, which can exceed the distinct-doc
         // count on sparse fields: size it from the slice's largest id
@@ -93,6 +90,18 @@ impl PointsField {
             }
         }
         distinct
+    }
+
+    /// The value-sorted `[start, end)` slice of points inside the bounds: the
+    /// matching values are contiguous, so conjunction counting needs no scan of
+    /// the other points.
+    #[must_use]
+    pub(crate) fn matching_slice(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> (usize, usize) {
+        let lo = self
+            .points
+            .partition_point(|(value, _)| !in_lower_bound(*value, lower));
+        let hi = lo + self.points[lo..].partition_point(|(value, _)| in_upper_bound(*value, upper));
+        (lo, hi)
     }
 
     /// Per-document values, ascending per doc, for merges.
