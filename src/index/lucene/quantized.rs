@@ -39,6 +39,14 @@ pub(crate) const DIRECT_MONOTONIC_BLOCK_SHIFT: u8 = 16;
 /// The SPI name Lucene's per-field knn dispatch records in the `.fnm` attributes.
 pub const QUANT_FORMAT: &str = "Lucene104ScalarQuantizedVectorsFormat";
 
+/// The per-field suffix of the quantized group's files in segment `group`
+/// (`Lucene104ScalarQuantizedVectorsFormat_0` — Lucene numbers per-field
+/// suffixes per format name).
+#[must_use]
+pub fn quantized_suffix(group: u32) -> String {
+    format!("{QUANT_FORMAT}_{group}")
+}
+
 /// `ScalarEncoding.UNSIGNED_BYTE` — the default (and only) encoding this writer emits.
 pub(crate) const ENCODING_WIRE: u32 = 0;
 pub(crate) const ENCODING_BITS: u8 = 8;

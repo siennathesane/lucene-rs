@@ -210,7 +210,9 @@ impl TopKCollector {
             return true;
         }
         match self.heap.first() {
-            Some(&(worst, _)) if score > worst => {
+            Some(&(worst, worst_node))
+                if score > worst || (score == worst && node < worst_node) =>
+            {
                 self.heap[0] = (score, node);
                 self.sift_down(0);
                 true
@@ -219,12 +221,18 @@ impl TopKCollector {
         }
     }
 
+    /// Less competitive than `b` (lower score; on ties the higher node id loses,
+    /// so equal-score ties keep the lowest document, like Lucene's `ScoreDoc`).
+    fn worse(a: (f32, u32), b: (f32, u32)) -> bool {
+        a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+    }
+
     fn push(&mut self, score: f32, node: u32) {
         self.heap.push((score, node));
         let mut i = self.heap.len() - 1;
         while i > 0 {
             let parent = (i - 1) / 2;
-            if self.heap[parent].0 <= self.heap[i].0 {
+            if !Self::worse(self.heap[i], self.heap[parent]) {
                 break;
             }
             self.heap.swap(parent, i);
@@ -236,10 +244,10 @@ impl TopKCollector {
         loop {
             let (l, r) = (i * 2 + 1, i * 2 + 2);
             let mut smallest = i;
-            if l < self.heap.len() && self.heap[l].0 < self.heap[smallest].0 {
+            if l < self.heap.len() && Self::worse(self.heap[l], self.heap[smallest]) {
                 smallest = l;
             }
-            if r < self.heap.len() && self.heap[r].0 < self.heap[smallest].0 {
+            if r < self.heap.len() && Self::worse(self.heap[r], self.heap[smallest]) {
                 smallest = r;
             }
             if smallest == i {
@@ -252,7 +260,8 @@ impl TopKCollector {
 
     /// Results sorted by descending score.
     fn into_vec(mut self) -> Vec<(u32, f32)> {
-        self.heap.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.heap
+            .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         self.heap.into_iter().map(|(s, n)| (n, s)).collect()
     }
 }
