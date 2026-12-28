@@ -465,9 +465,9 @@ impl SegmentReader {
 
     /// Count of documents matching BOTH a term and a points-backed contiguous
     /// range: the range's matching points form a value-sorted slice, so the
-    /// intersection builds the smaller side's doc bitset and walks the other's
-    /// postings sequentially — no per-document advances and no materialized
-    /// doc list (the wall the conjunction chase hit).
+    /// intersection is one sequential postings pass over a slice-built bitset —
+    /// no per-document advances and no materialized doc list (the wall the
+    /// conjunction chase hit).
     #[allow(
         clippy::arithmetic_side_effects,
         clippy::as_conversions,
@@ -504,55 +504,30 @@ impl SegmentReader {
         let mut postings = self.postings(term_info, &meta, false, false);
         let live = self.live_docs();
 
-        // use this path when the term's postings walk is cheap relative to the
-        // chase (whose lead first materializes the range's document list — a
-        // full scan of the field's points): roughly doc_freq under ~50k. The
-        // shape depends on which side is smaller:
-        // - df <= slice: a bitset over the slice's docs, tested per posting
-        // - df > slice: a bitset over the term's docs (grown during one
-        //   postings walk), tested per slice entry
-        let df = usize::try_from(meta.doc_freq).unwrap_or(usize::MAX);
-        if df > 50_000 {
-            return None;
-        }
-        if df <= slice.len() {
-            let highest = slice.last().map_or(0, |(_, doc)| *doc);
-            let mut in_range = vec![0u64; highest as usize / 64 + 1];
-            for (_, doc) in slice {
-                in_range[(*doc as usize) / 64] |= 1u64 << (*doc as usize % 64);
-            }
-            let mut n = 0u64;
-            let mut d = postings.next_doc();
-            while d != NO_MORE_DOCS {
-                let doc = u32::try_from(d).unwrap_or(u32::MAX);
-                if in_range[doc as usize / 64] & (1u64 << (doc as usize % 64)) != 0
-                    && live.is_none_or(|l| l.get(doc))
-                {
-                    n += 1;
-                }
-                d = postings.next_doc();
-            }
-            return Some(n);
-        }
-        let mut has_term: Vec<u64> = Vec::new();
-        let mut d = postings.next_doc();
-        while d != NO_MORE_DOCS {
-            let doc = d as usize;
-            if doc / 64 >= has_term.len() {
-                has_term.resize(doc / 64 + 1, 0);
-            }
-            has_term[doc / 64] |= 1u64 << (doc % 64);
-            d = postings.next_doc();
+        // the chase's lead materializes the range's document list — a full scan
+        // of the field's points plus a sort — so counting here always wins over
+        // the chase regardless of doc_freq. The range bitset builds straight
+        // from the value-sorted slice (no doc list, no sort), and the cost is
+        // one sequential postings pass testing the bitset per doc either way.
+        let highest = slice.last().map_or(0, |(_, doc)| *doc);
+        let mut in_range = vec![0u64; highest as usize / 64 + 1];
+        for (_, doc) in slice {
+            in_range[(*doc as usize) / 64] |= 1u64 << (*doc as usize % 64);
         }
         let mut n = 0u64;
-        for (_, doc) in slice {
-            let word = *doc as usize / 64;
-            if word < has_term.len()
-                && has_term[word] & (1u64 << (*doc as usize % 64)) != 0
-                && live.is_none_or(|l| l.get(*doc))
+        let mut d = postings.next_doc();
+        while d != NO_MORE_DOCS {
+            let doc = u32::try_from(d).unwrap_or(u32::MAX);
+            // postings reach documents above the slice's highest id: the
+            // bitset covers only the slice's doc-id range, so test the bound
+            // first (such docs cannot be in the range side anyway)
+            if doc <= highest
+                && in_range[doc as usize / 64] & (1u64 << (doc as usize % 64)) != 0
+                && live.is_none_or(|l| l.get(doc))
             {
                 n += 1;
             }
+            d = postings.next_doc();
         }
         Some(n)
     }

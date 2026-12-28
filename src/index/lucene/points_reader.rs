@@ -50,14 +50,11 @@ impl PointsField {
     /// Segment-local ids of documents with a point inside the bounds.
     #[must_use]
     pub fn range_docs(&self, lower: &Bound<u64>, upper: &Bound<u64>) -> Vec<u32> {
-        // multi-valued documents appear once per in-range value: the pairs sit
-        // value-sorted, so the doc ids dedup only after the sort
-        let mut docs: Vec<u32> = self
-            .points
-            .iter()
-            .filter(|(value, _)| in_bounds(*value, lower, upper))
-            .map(|(_, doc)| *doc)
-            .collect();
+        // the matching values are a contiguous slice of the value-sorted points —
+        // binary-search its ends instead of filtering the whole field; docs appear
+        // once per in-range value, so the ids dedup only after the sort
+        let (lo, hi) = self.matching_slice(lower, upper);
+        let mut docs: Vec<u32> = self.points[lo..hi].iter().map(|(_, doc)| *doc).collect();
         docs.sort_unstable();
         docs.dedup();
         docs
