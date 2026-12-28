@@ -411,6 +411,50 @@ impl SegmentReader {
         Some(points.count_range(&Self::to_bits_bound(lower)?, &Self::to_bits_bound(upper)?))
     }
 
+    /// The competitive doc set for a points-backed sort: docs whose point
+    /// value still competes against the heap's `bottom` key (ascending: value
+    /// <= bottom; descending: value >= bottom). `None` when the field has no
+    /// usable 1-D points for the key type or docs lack values.
+    pub(crate) fn points_competitive_docs(
+        &self,
+        field: &str,
+        bottom: &crate::index::doc_values::DvKey<'_>,
+        asc: bool,
+    ) -> Option<Vec<u32>> {
+        let bound = match bottom {
+            crate::index::doc_values::DvKey::I64(v) => SortValue::I64(*v),
+            crate::index::doc_values::DvKey::F64(v) => SortValue::F64(*v),
+            crate::index::doc_values::DvKey::Bytes(_) => return None,
+        };
+        let bits = Self::to_bits_bound(&std::ops::Bound::Included(bound))?;
+        let (lo, up) = if asc {
+            (std::ops::Bound::Unbounded, bits)
+        } else {
+            (bits, std::ops::Bound::Unbounded)
+        };
+        self.points_value_docs(field, &lo, &up)
+    }
+
+    /// Sorted segment-local docs with a 1-D point of `field` inside the value
+    /// bounds (sortable bits): the competitive doc set for points-backed sorted
+    /// search. `None` when the field carries no points or when any document
+    /// lacks one — missing values need the plain scan path, since a missing
+    /// value may still compete under some missing-value policies.
+    pub(crate) fn points_value_docs(
+        &self,
+        field: &str,
+        lower: &std::ops::Bound<u64>,
+        upper: &std::ops::Bound<u64>,
+    ) -> Option<Vec<u32>> {
+        let data = self.data.as_lucene();
+        let info = self.info.fields.get(field)?;
+        let points = data.points.as_ref()?.field(info.number)?;
+        if u64::from(points.num_docs) != u64::from(self.max_doc()) {
+            return None;
+        }
+        Some(points.range_docs(lower, upper))
+    }
+
     /// Documents with ANY N-dimensional point of `field` inside the box.
     pub(crate) fn points_box_docs(
         &self,

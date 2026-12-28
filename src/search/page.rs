@@ -382,6 +382,7 @@ struct WalkContext<'a> {
 
 /// One segment's local top-`size` as owned [`FieldDoc`]s; keys stay borrowed so dictionary
 /// terms are compared in the mapped file without materializing them.
+#[allow(clippy::too_many_lines)] // one cohesive collection loop; splitting hides the flow
 fn collect_segment(
     weight: &Weight,
     seg: &crate::index::segment::SegmentReader,
@@ -397,15 +398,65 @@ fn collect_segment(
     };
     // Early termination applies here too: same queried order, keys non-decreasing.
     let sorted_by_query = seg.info.index_sort() == Some(ctx.fields);
+    // Points-backed competitive iteration (Lucene's PointsCompetitiveDISIBuilder):
+    // once the heap fills, docs outside the competitive value window cannot beat
+    // the bottom; the sort field's 1-D points enumerate competitive docs without
+    // touching doc values, and the scorer only advances through them. Over- and
+    // multi-valued selectors make the window a superset of the competitive docs,
+    // which is safe: extra docs are scanned, none are missed.
+    let sort_field: Option<(&str, bool)> = match (&ctx.sort, ctx.fields) {
+        (Sort::Fields(_), [field]) => Some((field.field.as_str(), field.order == SortOrder::Desc)),
+        _ => None,
+    };
+    let scorer_cost = scorer.cost();
+    let mut competitive: Option<Vec<u32>> = None;
+    let mut competitive_dead = false;
+    let mut comp_idx = 0usize;
+    let mut visited: i32 = -1;
     let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
+    // engage the points-backed competitive window: the heap's worst element is
+    // the bottom; docs outside the window cannot compete any more
+    let try_engage = |heap: &BinaryHeap<SegHit<'_>>| -> Option<Vec<u32>> {
+        let (field, desc) = sort_field?;
+        let bottom = heap.peek()?.keys.as_slice().first()?.as_ref()?;
+        let list = seg.points_competitive_docs(field, bottom, !desc)?;
+        (i64::try_from(list.len()).is_ok_and(|len| len.saturating_mul(8) < scorer_cost))
+            .then_some(list)
+    };
     // field sorts never read scores (compare_parts ranks by keys, ties by doc
     // id): skip BM25 entirely and carry NaN like Lucene's sorted searches
     let scoring = matches!(ctx.sort, Sort::Score);
     loop {
-        let doc = scorer.next_doc();
-        if doc == NO_MORE_DOCS {
-            break;
-        }
+        let doc = if let Some(list) = &competitive {
+            // walk the competitive list; the scorer skips (jump-advances) to
+            // each competitive doc, so non-competitive docs never decode a
+            // doc value — docs already visited are skipped by the watermark
+            let mut found = NO_MORE_DOCS;
+            while let Some(&target) = list.get(comp_idx) {
+                comp_idx = comp_idx.saturating_add(1);
+                let target = i32::try_from(target).unwrap_or(i32::MAX);
+                if target <= visited {
+                    continue;
+                }
+                let d = scorer.advance(target);
+                visited = visited.max(d);
+                if d == target {
+                    found = d;
+                    break;
+                }
+            }
+            if found == NO_MORE_DOCS {
+                break;
+            }
+            found
+        } else {
+            let d = scorer.next_doc();
+            if d == NO_MORE_DOCS {
+                break;
+            }
+            visited = d;
+            d
+        };
         if !is_live(seg.live_docs(), doc) {
             continue;
         }
@@ -459,9 +510,29 @@ fn collect_segment(
         }
         if heap.len() < ctx.size {
             heap.push(hit);
+            // the heap just filled: its worst element is the first bottom
+            if heap.len() == ctx.size && competitive.is_none() && !competitive_dead {
+                match try_engage(&heap) {
+                    Some(list) => {
+                        competitive = Some(list);
+                        comp_idx = 0;
+                    }
+                    None => competitive_dead = true,
+                }
+            }
         } else if heap.peek().is_some_and(|worst| hit < *worst) {
             heap.pop();
             heap.push(hit);
+            // the bottom improved: try the points-backed competitive window once
+            if competitive.is_none() && !competitive_dead {
+                match try_engage(&heap) {
+                    Some(list) => {
+                        competitive = Some(list);
+                        comp_idx = 0;
+                    }
+                    None => competitive_dead = true,
+                }
+            }
         } else if sorted_by_query {
             break;
         }
