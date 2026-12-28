@@ -435,6 +435,30 @@ impl SegmentReader {
         self.points_value_docs(field, &lo, &up)
     }
 
+    /// The competitive doc set for a points-backed sort when the bottom is
+    /// already a sortable-bits key: ascending sorts window `[MIN, bottom]`,
+    /// descending `[bottom, MAX]`. Same contract as
+    /// [`Self::points_competitive_docs`].
+    pub(crate) fn points_competitive_docs_bits(
+        &self,
+        field: &str,
+        bottom_bits: u64,
+        asc: bool,
+    ) -> Option<Vec<u32>> {
+        let (lo, up) = if asc {
+            (
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Included(bottom_bits),
+            )
+        } else {
+            (
+                std::ops::Bound::Included(bottom_bits),
+                std::ops::Bound::Unbounded,
+            )
+        };
+        self.points_value_docs(field, &lo, &up)
+    }
+
     /// Sorted segment-local docs with a 1-D point of `field` inside the value
     /// bounds (sortable bits): the competitive doc set for points-backed sorted
     /// search. `None` when the field carries no points or when any document

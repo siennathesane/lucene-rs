@@ -403,7 +403,208 @@ fn refresh_bottom<'a>(bottom: &mut Option<(DvKey<'a>, u32)>, heap: &BinaryHeap<S
     });
 }
 
-/// One segment's local top-`size` as owned [`FieldDoc`]s; keys stay borrowed so dictionary
+/// A rank transform for single-numeric sorts: `(missing flag, order bits)` such
+/// that tuple ordering equals the sort order under both directions and both
+/// missing-value policies (`compare_keys` places missing values by policy
+/// regardless of direction, and inverts only the value compare).
+const fn numeric_rank(bits: u64, asc: bool) -> u64 {
+    if asc { bits } else { !bits }
+}
+
+/// Single-numeric-field sorts run a flat `(missing flag, order bits, doc)`
+/// heap: three machine words per element, tuple sift compares instead of
+/// `compare_parts`, one doc-value read per document. Documents come from the
+/// query's scorer, and once the heap fills the points-backed competitive
+/// window narrows the stream the same way the generic collector does. The
+/// output re-reads values through the ordinary conversion, so results match
+/// the generic path bit for bit. `None` when the sort is not a single numeric
+/// field (the caller falls back to the generic collector).
+#[allow(clippy::too_many_lines)] // the collection loop mirrors collect_segment's shape
+fn collect_segment_single_numeric(
+    weight: &Weight,
+    seg: &crate::index::segment::SegmentReader,
+    base: u32,
+    ctx: &WalkContext<'_>,
+) -> Option<Result<Vec<FieldDoc>>> {
+    let (Sort::Fields(_), [f]) = (&ctx.sort, ctx.fields) else {
+        return None;
+    };
+    let field = f;
+    let keys = seg.column_keys(&field.field)?;
+    let crate::index::doc_values::ColumnKeys::Ram(column) = keys;
+    // numeric only: the first present value's variant decides for the column
+    // (a field's doc-values type is fixed for the whole segment)
+    let numeric = column
+        .iter()
+        .find_map(|v| v.first())
+        .is_some_and(|v| matches!(v, SortValue::I64(_) | SortValue::F64(_)));
+    if !numeric {
+        return None;
+    }
+    let asc = field.order == SortOrder::Asc;
+    let want_max = field.selector == Selector::Max;
+    let missing_first = field.missing == MissingValue::First;
+    // (missing flag, order bits): missing-First ranks before present values in
+    // both directions, missing-Last after them
+    let present_flag = u8::from(missing_first);
+    let missing_flag = u8::from(!missing_first);
+    let missing_tuple = (missing_flag, 0u64);
+
+    let rank_of = |value: &SortValue| -> Option<(u8, u64)> {
+        let bits = match value {
+            SortValue::I64(v) => crate::index::doc_values::sortable_i64(*v),
+            SortValue::F64(v) => crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+            SortValue::Keyword(_) | SortValue::Binary(_) => return None,
+        };
+        Some((present_flag, numeric_rank(bits, asc)))
+    };
+    let after_tuple = ctx.after_keys.first().map_or(
+        Some((missing_flag, 0u64)), // no boundary keys: nothing to compare
+        |key| match key {
+            None => Some((missing_flag, 0u64)),
+            Some(DvKey::I64(v)) => Some((
+                present_flag,
+                numeric_rank(crate::index::doc_values::sortable_i64(*v), asc),
+            )),
+            Some(DvKey::F64(v)) => Some((
+                present_flag,
+                numeric_rank(
+                    crate::index::doc_values::sortable_f64_bits(v.to_bits()),
+                    asc,
+                ),
+            )),
+            Some(DvKey::Bytes(_)) => None, // keyword boundary: fall back
+        },
+    );
+    if ctx.after.is_some()
+        && ctx
+            .after_keys
+            .first()
+            .is_some_and(|k| matches!(k, Some(DvKey::Bytes(_))))
+    {
+        return None; // a keyword boundary against a numeric sort: fall back
+    }
+
+    let Ok(Some(mut scorer)) = scorer(weight, seg) else {
+        // a failed scorer build falls back to the generic path's error handling
+        return None;
+    };
+    let scorer_cost = scorer.cost();
+    let sort_field_bits = (field.field.as_str(), asc);
+    let mut heap: std::collections::BinaryHeap<(u8, u64, u32)> =
+        std::collections::BinaryHeap::new();
+    let mut competitive: Option<Vec<u32>> = None;
+    let mut competitive_dead = false;
+    let mut comp_idx = 0usize;
+    let mut visited: i32 = -1;
+    let live = seg.live_docs();
+    loop {
+        let doc = if let Some(list) = &competitive {
+            let mut found = NO_MORE_DOCS;
+            while let Some(&target) = list.get(comp_idx) {
+                comp_idx = comp_idx.saturating_add(1);
+                let target = i32::try_from(target).unwrap_or(i32::MAX);
+                if target <= visited {
+                    continue;
+                }
+                let d = scorer.advance(target);
+                visited = visited.max(d);
+                if d == target {
+                    found = d;
+                    break;
+                }
+            }
+            if found == NO_MORE_DOCS {
+                break;
+            }
+            found
+        } else {
+            let d = scorer.next_doc();
+            if d == NO_MORE_DOCS {
+                break;
+            }
+            visited = d;
+            d
+        };
+        if !is_live(live, doc) {
+            continue;
+        }
+        let Some(local) = u32::try_from(doc).ok() else {
+            return Some(Err(invalid("negative doc ID")));
+        };
+        let rank = match column
+            .get(usize::try_from(local).unwrap_or(usize::MAX))
+            .and_then(|v| if want_max { v.last() } else { v.first() })
+        {
+            Some(value) => rank_of(value)?,
+            None => missing_tuple,
+        };
+        // the tuple carries the global doc id: the after-boundary compares
+        // across segments, so the doc tiebreak must not clamp at the base
+        let tuple = (rank.0, rank.1, base.saturating_add(local));
+        if let (Some(after), Some(after_bits)) = (ctx.after, after_tuple) {
+            // collect only what ranks after the boundary (keys, then doc id)
+            let past = (tuple.0, tuple.1) > after_bits
+                || ((tuple.0, tuple.1) == after_bits && tuple.2 > after.doc);
+            if !past {
+                continue;
+            }
+        }
+        if heap.len() < ctx.size {
+            heap.push(tuple);
+            // the heap just filled: its worst element is the first bottom
+            if heap.len() == ctx.size && competitive.is_none() && !competitive_dead {
+                match engage_numeric(seg, &sort_field_bits, &heap, scorer_cost) {
+                    Some(list) => {
+                        competitive = Some(list);
+                        comp_idx = 0;
+                    }
+                    None => competitive_dead = true,
+                }
+            }
+        } else if heap.peek().is_some_and(|worst| *worst > tuple) {
+            heap.pop();
+            heap.push(tuple);
+            // the bottom improved: try the points-backed competitive window once
+            if competitive.is_none() && !competitive_dead {
+                match engage_numeric(seg, &sort_field_bits, &heap, scorer_cost) {
+                    Some(list) => {
+                        competitive = Some(list);
+                        comp_idx = 0;
+                    }
+                    None => competitive_dead = true,
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(heap.len());
+    for (_, _, doc) in heap.into_sorted_vec() {
+        let local = doc.saturating_sub(base);
+        out.push(FieldDoc {
+            doc,
+            score: f32::NAN,
+            sort_values: vec![keys.selector_value(local, want_max)],
+        });
+    }
+    Some(Ok(out))
+}
+
+/// The points-backed competitive window for the flat numeric heap: the heap's
+/// peak carries the bottom's DESC-transformed bits, so the raw sortable bits
+/// come back by inverting the transform.
+fn engage_numeric(
+    seg: &crate::index::segment::SegmentReader,
+    (field, asc): &(&str, bool),
+    heap: &std::collections::BinaryHeap<(u8, u64, u32)>,
+    scorer_cost: i64,
+) -> Option<Vec<u32>> {
+    let (_, bottom_bits, _) = heap.peek()?;
+    let raw = if *asc { *bottom_bits } else { !*bottom_bits };
+    let list = seg.points_competitive_docs_bits(field, raw, *asc)?;
+    (i64::try_from(list.len()).is_ok_and(|len| len.saturating_mul(8) < scorer_cost)).then_some(list)
+}
+
+/// One segment's local top-`size` as owned [`FieldDoc`]s;/// One segment's local top-`size` as owned [`FieldDoc`]s; keys stay borrowed so dictionary
 /// terms are compared in the mapped file without materializing them.
 #[allow(clippy::too_many_lines)] // one cohesive collection loop; splitting hides the flow
 fn collect_segment(
@@ -412,6 +613,9 @@ fn collect_segment(
     base: u32,
     ctx: &WalkContext<'_>,
 ) -> Result<Vec<FieldDoc>> {
+    if let Some(result) = collect_segment_single_numeric(weight, seg, base, ctx) {
+        return result;
+    }
     let Some(mut scorer) = scorer(weight, seg)? else {
         return Ok(Vec::new());
     };
