@@ -38,6 +38,9 @@ pub struct StoredFieldsWriter {
     /// order. Chunks are only cut in `finish`, so `set_order` can permute documents
     /// before anything is laid out.
     records: Vec<Vec<u8>>,
+    /// Cached sum of the records' heap capacities — the per-document ram check
+    /// reads this; recomputing the sum per call was O(documents²) per flush cycle.
+    records_ram: usize,
     data: Out,
     /// Uncompressed bytes of the chunk being accumulated.
     current: Out,
@@ -51,24 +54,21 @@ impl StoredFieldsWriter {
         write_header(&mut data, FDT_CODEC, VERSION);
         Self {
             records: Vec::new(),
+            records_ram: 0,
             data,
             current: Out::new(),
             locations: Vec::new(),
         }
     }
 
+    #[allow(clippy::missing_const_for_fn)] // the cached sum reads runtime-mutated state
     pub fn ram_bytes(&self) -> usize {
         self.data
             .buf
             .capacity()
             .saturating_add(self.current.buf.capacity())
-            .saturating_add(
-                self.records
-                    .iter()
-                    .map(Vec::capacity)
-                    .sum::<usize>()
-                    .saturating_add(self.locations.capacity().saturating_mul(8)),
-            )
+            .saturating_add(self.records_ram)
+            .saturating_add(self.locations.capacity().saturating_mul(8))
     }
 
     pub fn add_document<'a>(
@@ -104,6 +104,7 @@ impl StoredFieldsWriter {
         let mut full = Out::new();
         full.write_vint(count);
         full.write_bytes(&record.buf);
+        self.records_ram += full.buf.capacity();
         self.records.push(full.buf);
         Ok(())
     }
@@ -117,6 +118,7 @@ impl StoredFieldsWriter {
     /// Appends an already-encoded record (used by merges); the record carries its
     /// leading field-count vInt.
     pub fn add_raw(&mut self, record: &[u8]) {
+        self.records_ram += record.len();
         self.records.push(record.to_vec());
     }
 
@@ -128,6 +130,8 @@ impl StoredFieldsWriter {
             .iter()
             .map(|&o| old[usize::try_from(o).unwrap_or(usize::MAX)].clone())
             .collect();
+        // once per flush cycle: re-sum the reordered records' capacities
+        self.records_ram = self.records.iter().map(Vec::capacity).sum();
     }
 }
 

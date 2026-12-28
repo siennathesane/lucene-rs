@@ -73,12 +73,24 @@ fn push_lowercase(out: &mut String, c: char) {
 }
 
 /// `Character.isWhitespace`: Unicode space separators except no-break spaces, plus controls.
+/// The two identical `false` arms document the no-break exceptions verbatim.
 #[must_use]
+#[allow(clippy::match_same_arms)]
 pub const fn java_is_whitespace(c: char) -> bool {
     match c {
         '\u{00A0}' | '\u{2007}' | '\u{202F}' => false,
         '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{001C}'..='\u{001F}' => true,
-        _ => c.is_whitespace(),
+        // the Unicode White_Space ranges minus the no-break exclusions above
+        // (exactly what `char::is_whitespace` answered, without the tables)
+        '\u{0085}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{2006}'
+        | '\u{2008}'..='\u{200A}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{205F}'
+        | '\u{3000}' => true,
+        _ => false,
     }
 }
 
@@ -209,30 +221,77 @@ impl Analyzer for WhitespaceAnalyzer {
     }
 }
 
-/// Splits on [`java_is_whitespace`], yielding each token's byte start and text.
+/// ASCII whitespace bytes per [`java_is_whitespace`] (every Unicode
+/// whitespace character's UTF-8 bytes are all >= 0x80, so the byte table
+/// answers exactly the ASCII subset inline).
+const fn is_ascii_java_ws(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | 0x1C..=0x1F | b' ')
+}
+
+/// Splits on [`java_is_whitespace`], yielding each token's byte start and
+/// text. Scans bytes: ASCII bytes resolve from the table inline (this is the
+/// overwhelming majority even inside Unicode text — UTF-8 encodes every
+/// whitespace character above U+007F with all bytes >= 0x80), and only a
+/// non-ASCII lead byte decodes the actual character against
+/// [`java_is_whitespace`]. Correct for every corpus.
 fn split_java_ws(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut start = None;
-    text.char_indices()
-        .map(|(i, c)| (i, Some(c)))
-        .chain([(text.len(), None)])
-        .filter_map(move |(i, c)| {
-            let ws = c.is_none_or(java_is_whitespace);
-            match (start, ws) {
-                (None, false) => {
-                    start = Some(i);
-                    None
+    ByteSplit {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    }
+}
+
+struct ByteSplit<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for ByteSplit<'a> {
+    type Item = (usize, &'a str);
+    #[allow(clippy::indexing_slicing)] // every read is bounds-checked by the loop condition
+    fn next(&mut self) -> Option<Self::Item> {
+        // skip one whitespace run
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if !is_ascii_java_ws(b) {
+                    break;
                 }
-                (None, true) => None,
-                (Some(s), false) => {
-                    start = Some(s);
-                    None
+                self.pos += 1;
+            } else {
+                // decode the character; a valid &str slice never yields an
+                // undecodable byte
+                let c = self.text[self.pos..].chars().next()?;
+                if !java_is_whitespace(c) {
+                    break;
                 }
-                (Some(s), true) => {
-                    start = None;
-                    Some((s, &text[s..i]))
-                }
+                self.pos += c.len_utf8();
             }
-        })
+        }
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        // take one non-whitespace run
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b < 0x80 {
+                if is_ascii_java_ws(b) {
+                    break;
+                }
+                self.pos += 1;
+            } else {
+                let c = self.text[self.pos..].chars().next()?;
+                if java_is_whitespace(c) {
+                    break; // leave pos on the boundary for the next skip run
+                }
+                self.pos += c.len_utf8();
+            }
+        }
+        Some((start, &self.text[start..self.pos]))
+    }
 }
 
 /// Lucene's `SimpleAnalyzer`: maximal runs of letters, lowercased.
@@ -398,6 +457,26 @@ mod tests {
             [255, 255, 90]
         );
         assert_eq!(t.iter().map(|x| x.1).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    /// The byte-scanning splitter must treat Unicode whitespace (all UTF-8
+    /// bytes >= 0x80) as boundaries and keep multi-byte non-whitespace
+    /// characters inside tokens — one path for every corpus.
+    #[test]
+    fn whitespace_splitter_is_unicode_correct() {
+        let t: Vec<String> = terms(
+            &WhitespaceAnalyzer,
+            "déjà\u{2003}vu\u{00A0}kept 東京\tتقرير\u{202F}x\u{1680}y\u{0009}\u{85}\u{3000}z",
+        )
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+        // U+202F and U+00A0 are no-break (NOT java whitespace, tokens glue);
+        // U+1680, U+3000 and U+0085 ARE boundaries
+        assert_eq!(
+            t,
+            ["déjà", "vu\u{00A0}kept", "東京", "تقرير\u{202F}x", "y", "z"]
+        );
     }
 
     #[test]
