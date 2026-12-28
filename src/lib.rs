@@ -74,6 +74,7 @@ pub mod ml;
 mod num;
 mod pool;
 pub mod queryparser;
+pub mod reorder;
 pub mod search;
 pub mod sim;
 
