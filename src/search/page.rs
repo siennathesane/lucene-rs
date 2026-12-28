@@ -115,6 +115,11 @@ fn compare_parts(
 /// or two fields; deeper sorts fall back to an owned `Vec`.
 const INLINE_KEYS: usize = 4;
 
+/// Pre-tested documents per pass-rate window: the pre-test retires when most
+/// documents in a window are competitive (the bottom moves with the scan), and
+/// the window spans the early creep phase so the steady phase decides.
+const PRETEST_WINDOW: u32 = 4096;
+
 /// A hit's sort keys: an inline array (no per-document allocation) when the
 /// sort fits, otherwise an owned vector. The keys borrow the segment's column
 /// data.
@@ -126,8 +131,10 @@ enum HitKeys<'a> {
     Owned(Vec<Option<DvKey<'a>>>),
 }
 
-impl HitKeys<'_> {
-    fn as_slice(&self) -> &[Option<DvKey<'_>>] {
+impl<'a> HitKeys<'a> {
+    /// The keys carry the segment's column data (lifetime `'a`), so the slice
+    /// may outlive the `HitKeys` borrow that produced it.
+    fn as_slice(&self) -> &[Option<DvKey<'a>>] {
         match self {
             // `n <= INLINE_KEYS` is the constructor's contract
             #[allow(clippy::indexing_slicing)]
@@ -380,6 +387,22 @@ struct WalkContext<'a> {
     size: usize,
 }
 
+/// The heap's worst element as `(first key, doc)`: the pre-test's bottom. The
+/// keys carry the segment's column data, so the copy is lifetime-safe.
+fn refresh_bottom<'a>(bottom: &mut Option<(DvKey<'a>, u32)>, heap: &BinaryHeap<SegHit<'a>>) {
+    *bottom = heap.peek().and_then(|worst| {
+        let key = worst.keys.as_slice().first()?.as_ref()?;
+        Some((
+            match key {
+                DvKey::I64(v) => DvKey::I64(*v),
+                DvKey::F64(v) => DvKey::F64(*v),
+                DvKey::Bytes(b) => DvKey::Bytes(b),
+            },
+            worst.doc,
+        ))
+    });
+}
+
 /// One segment's local top-`size` as owned [`FieldDoc`]s; keys stay borrowed so dictionary
 /// terms are compared in the mapped file without materializing them.
 #[allow(clippy::too_many_lines)] // one cohesive collection loop; splitting hides the flow
@@ -413,6 +436,23 @@ fn collect_segment(
     let mut competitive_dead = false;
     let mut comp_idx = 0usize;
     let mut visited: i32 = -1;
+    // The heap's worst element, cached as (first key, doc): most documents lose
+    // to it, and the pre-test below compares one key before building any hit.
+    // The pre-test applies to single-field sorts only — it must mirror
+    // compare_parts exactly (direction, missing placement, doc tiebreak).
+    let single_field = matches!(&ctx.sort, Sort::Fields(fields) if fields.len() == 1);
+    // the pre-test retires when it stops paying: over a window of pre-tested
+    // documents, a high pass rate means the bottom moves with the scan (the
+    // numeric DESC creep — every document competitive) and the test just
+    // doubles the work, while a low pass rate (the tag sorts: the bottom
+    // creeps one step per thousand docs, and the early creep phase must not
+    // decide) means it skips nearly everything. The window spans the initial
+    // creep so the steady-phase rate decides.
+    let mut pretest_seen: u32 = 0;
+    let mut pretest_pass: u32 = 0;
+    let mut pretest_dead = false;
+    let mut bottom: Option<(DvKey<'_>, u32)> = None;
+    #[allow(clippy::redundant_closure_for_method_calls)]
     let mut heap: BinaryHeap<SegHit<'_>> = BinaryHeap::new();
     // engage the points-backed competitive window: the heap's worst element is
     // the bottom; docs outside the window cannot compete any more
@@ -461,6 +501,53 @@ fn collect_segment(
             continue;
         }
         let local = u32::try_from(doc).map_err(|_| invalid("negative doc ID"))?;
+        // pre-test: a single-field sort decides competitiveness with one key —
+        // most documents lose to the cached bottom, so the hit is never built
+        if single_field
+            && competitive.is_none()
+            && !pretest_dead
+            && heap.len() >= ctx.size
+            && let (Some((bottom_key, bottom_doc)), Some(column)) =
+                (bottom.as_ref(), keys.first().and_then(|k| k.as_ref()))
+        {
+            #[allow(clippy::indexing_slicing)] // single_field guarantees one field
+            let field = &ctx.fields[0];
+            let want_max = field.selector == Selector::Max;
+            let key = column.selector_key(local, want_max);
+            let ord = match (key.as_ref(), bottom_key) {
+                // the cached bottom always carries a key: a missing bottom key
+                // would have made the pre-test ineligible via the scan path
+                (None, _) => {
+                    if field.missing == MissingValue::First {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (Some(k), b) => {
+                    if field.order == SortOrder::Asc {
+                        k.compare(b)
+                    } else {
+                        b.compare(k)
+                    }
+                }
+            };
+            let competitive = ord.then(local.cmp(bottom_doc)).is_le();
+            pretest_seen = pretest_seen.saturating_add(1);
+            pretest_pass = pretest_pass.saturating_add(u32::from(competitive));
+            if pretest_seen >= PRETEST_WINDOW {
+                // retire only when the test stops skipping: a mostly-competitive
+                // stream is cheaper to collect the plain way
+                if pretest_pass.saturating_mul(2) >= PRETEST_WINDOW {
+                    pretest_dead = true;
+                }
+                pretest_seen = 0;
+                pretest_pass = 0;
+            }
+            if !competitive {
+                continue;
+            }
+        }
         let keys = if ctx.fields.len() <= INLINE_KEYS {
             let mut inline = [None; INLINE_KEYS];
             for (v, (f, k)) in inline.iter_mut().zip(ctx.fields.iter().zip(&keys)) {
@@ -510,6 +597,7 @@ fn collect_segment(
         }
         if heap.len() < ctx.size {
             heap.push(hit);
+            refresh_bottom(&mut bottom, &heap);
             // the heap just filled: its worst element is the first bottom
             if heap.len() == ctx.size && competitive.is_none() && !competitive_dead {
                 match try_engage(&heap) {
@@ -523,6 +611,7 @@ fn collect_segment(
         } else if heap.peek().is_some_and(|worst| hit < *worst) {
             heap.pop();
             heap.push(hit);
+            refresh_bottom(&mut bottom, &heap);
             // the bottom improved: try the points-backed competitive window once
             if competitive.is_none() && !competitive_dead {
                 match try_engage(&heap) {
