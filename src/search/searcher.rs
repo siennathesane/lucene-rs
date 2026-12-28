@@ -151,6 +151,19 @@ pub(super) enum Weight {
         sim: Option<SimWeight>,
         slop: u32,
     },
+    /// Function-score: the inner query's matches scored by a value source.
+    FunctionScore {
+        inner: Box<Self>,
+        source: crate::search::function::DoubleValuesSource,
+        boost: f32,
+    },
+    /// Function-range: documents whose source value is inside the bounds.
+    FunctionRange {
+        source: crate::search::function::DoubleValuesSource,
+        lower: Bound<f64>,
+        upper: Bound<f64>,
+        score: f32,
+    },
     /// Interval queries: constant-score matches over the combinator rules.
     Intervals {
         field: String,
@@ -330,6 +343,7 @@ impl IndexSearcher {
             .and_then(|norms| norms.get(usize::try_from(local).ok()?).copied())
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per query shape
     pub(super) fn create_weight(&self, q: &Query, boost: f32) -> Weight {
         match q {
             Query::I64Range { .. }
@@ -407,6 +421,17 @@ impl IndexSearcher {
                 field: field.clone(),
                 source: source.clone(),
                 score: boost,
+            },
+            Query::FunctionScore(fs) => Weight::FunctionScore {
+                inner: Box::new(self.create_weight(&fs.inner, boost * fs.boost)),
+                source: fs.source.clone(),
+                boost: fs.boost,
+            },
+            Query::FunctionRange(fr) => Weight::FunctionRange {
+                source: fr.source.clone(),
+                lower: fr.lower,
+                upper: fr.upper,
+                score: boost * fr.score,
             },
             Query::Span { field, query } => Weight::Span {
                 field: field.clone(),
@@ -524,6 +549,32 @@ impl IndexSearcher {
         for seg in self.reader.segments() {
             // Fast path: whole-leaf counting for point ranges (O(leaves), no decoding of
             // matching documents).
+            if let Weight::FunctionScore { inner, .. } = &weight {
+                // the score source does not change the match set: count the
+                // inner query's docs on this segment
+                let Some(mut inner_scorer) = scorer(inner, seg)? else {
+                    continue;
+                };
+                let mut n = 0u64;
+                let mut d = inner_scorer.doc_id();
+                while d != NO_MORE_DOCS {
+                    n = n.saturating_add(1);
+                    d = inner_scorer.next_doc();
+                }
+                total = total.saturating_add(n);
+                continue;
+            }
+            if let Weight::FunctionRange {
+                source,
+                lower,
+                upper,
+                ..
+            } = &weight
+            {
+                let docs = crate::search::function::function_range_docs(seg, source, lower, upper);
+                total = total.saturating_add(u64::try_from(docs.len()).unwrap_or(u64::MAX));
+                continue;
+            }
             let fast = match &weight {
                 Weight::Range {
                     field,
@@ -1165,6 +1216,29 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             .map(|s| -> BoxScorer { Box::new(s) }),
         Weight::Span { field, query, sim } => {
             span_scorer(seg, field, query, sim.as_ref())?.map(|s| -> BoxScorer { Box::new(s) })
+        }
+        Weight::FunctionScore {
+            inner,
+            source,
+            boost,
+        } => scorer(inner, seg)?.map(|s| -> BoxScorer {
+            Box::new(crate::search::function::FunctionScorer::new(
+                s,
+                source.clone(),
+                seg,
+                *boost,
+            ))
+        }),
+        Weight::FunctionRange {
+            source,
+            lower,
+            upper,
+            score,
+        } => {
+            let docs = crate::search::function::function_range_docs(seg, source, lower, upper);
+            (!docs.is_empty()).then(|| -> BoxScorer {
+                Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
+            })
         }
         Weight::Intervals {
             field,

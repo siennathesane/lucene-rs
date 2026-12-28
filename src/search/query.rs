@@ -96,6 +96,12 @@ pub enum Query {
     Boolean(BooleanQuery),
     /// Documents containing the terms at the given relative positions (exact phrase).
     Phrase(PhraseQuery),
+    /// Function-score queries (see [`crate::search::function::FunctionScoreQuery`]):
+    /// the inner query's matches scored by a value source.
+    FunctionScore(Box<crate::search::function::FunctionScoreQuery>),
+    /// Function-range queries (see [`crate::search::function::FunctionRangeQuery`]):
+    /// documents whose source value is inside the bounds, constant score.
+    FunctionRange(Box<crate::search::function::FunctionRangeQuery>),
     /// Interval queries over the positions tier (see
     /// [`crate::search::intervals::IntervalsSource`]): constant-score matches
     /// whose position intervals satisfy the source's combinator rules.
@@ -169,6 +175,8 @@ impl Query {
         match (self, other) {
             (Self::FieldExists { field: a }, Self::FieldExists { field: b }) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
+            (Self::FunctionScore(a), Self::FunctionScore(b)) => a == b,
+            (Self::FunctionRange(a), Self::FunctionRange(b)) => a == b,
             (
                 Self::Intervals {
                     field: fa,

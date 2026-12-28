@@ -158,6 +158,8 @@ impl Reference {
             | Query::LatLonBox { .. }
             | Query::LatLonDistance { .. }
             | Query::Intervals { .. }
+            | Query::FunctionScore(_)
+            | Query::FunctionRange(_)
             | Query::MatchNone
             | Query::SoftDeleted => None,
             Query::I64Range {
