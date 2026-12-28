@@ -422,6 +422,18 @@ impl Query {
     pub fn boost(self, boost: f32) -> Self {
         Self::Boost(Box::new(self), boost)
     }
+
+    /// Set the slop of a phrase query. A single-token phrase (a term) is
+    /// returned unchanged — slop has no effect without positions to relax.
+    /// Set the slop of a phrase query. A single-token phrase (a term) is
+    /// returned unchanged — slop has no effect without positions to relax.
+    #[must_use]
+    pub const fn slop(mut self, slop: u32) -> Self {
+        if let Self::Phrase(phrase) = &mut self {
+            phrase.slop = slop;
+        }
+        self
+    }
     #[must_use]
     pub fn constant_score(self) -> Self {
         Self::ConstantScore(Box::new(self))
