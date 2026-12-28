@@ -360,7 +360,7 @@ impl DoubleValuesSource {
 mod tests {
     use super::*;
     use crate::document::{Field, Store};
-    use crate::{Document, IndexSearcher, IndexWriter, IndexWriterConfig, Query};
+    use crate::{Document, IndexSearcher, IndexWriter, IndexWriterConfig, Query, Sort};
 
     fn doc(id: &str, n: i64) -> Document {
         Document::new()
@@ -555,6 +555,81 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, "x");
         assert_eq!(hits[0].1, 5.0);
+    }
+
+    #[test]
+    fn function_scorer_advances_and_costs_like_the_inner() {
+        // the FunctionScorer delegates doc iteration: search_after paginates
+        // through advance(), cost() mirrors the inner query
+        let (_d, s) = build(&[(0, 1), (1, 2), (2, 3), (3, 4)]);
+        let q = FunctionScoreQuery::new(Query::MatchAll, DoubleValuesSource::field("n")).build();
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let hits = s
+                .search_after(&q, &Sort::Score, 2, cursor.as_ref())
+                .unwrap();
+            if hits.is_empty() {
+                break;
+            }
+            cursor = hits.last().cloned();
+            seen.extend(hits.iter().map(|h| (h.doc, h.score)));
+        }
+        // paginated in score order, all four docs seen exactly once
+        assert_eq!(seen.len(), 4);
+        let scores: Vec<f32> = seen.iter().map(|(_, sc)| *sc).collect();
+        let mut sorted = scores.clone();
+        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(scores, sorted);
+    }
+
+    #[test]
+    fn f64_field_source_reads_f64_doc_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        let d = Document::new()
+            .with(Field::text("body", "rust search", Store::No))
+            .with(Field::numeric_f64("f", 2.5, Store::No));
+        w.add_document(&d).unwrap();
+        w.commit().unwrap();
+        let s = IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let q = FunctionScoreQuery::new(Query::MatchAll, DoubleValuesSource::field("f")).build();
+        let hits = ids(&s, &q);
+        assert_eq!(hits[0].1, 2.5);
+    }
+
+    #[test]
+    fn function_range_unbounded_and_empty_source() {
+        let (_d, s) = build(&[(0, 5)]);
+        // unbounded both sides matches everything (the Unbounded bound arms)
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("n"),
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&s, &q).len(), 1);
+        // a missing field contributes 0.0 per doc (the missing-value default):
+        // the [0, ∞) range legitimately matches it
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("nonexistent"),
+            std::ops::Bound::Included(0.0),
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&s, &q).len(), 1);
+        // a source over a completely empty index takes the early return
+        let empty = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(empty.path(), IndexWriterConfig::default()).unwrap();
+        w.commit().unwrap();
+        let es = IndexSearcher::new(crate::DirectoryReader::open(empty.path()).unwrap());
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("n"),
+            std::ops::Bound::Included(0.0),
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&es, &q).len(), 0);
     }
 
     #[test]

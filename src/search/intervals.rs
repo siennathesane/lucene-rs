@@ -560,14 +560,18 @@ const fn list_len(lists: &[Vec<Interval>]) -> usize {
     lists.len()
 }
 
-/// Drop intervals strictly contained by another returned interval.
+/// Minimize per anchor: for each start position keep only the smallest chain
+/// end. Intervals at DIFFERENT starts are distinct matches (a later anchor can
+/// yield a not-containing / non-overlapping result the earlier anchor would
+/// not), so collapsing across starts would change combinator semantics — the
+/// ordered brute force enumerates per-anchor chains.
 fn prune_covered(mut out: Vec<Interval>) -> Vec<Interval> {
     out.sort_unstable();
     let mut kept: Vec<Interval> = Vec::new();
     for interval in out {
         if !kept
             .iter()
-            .any(|k| k.start <= interval.start && interval.end <= k.end)
+            .any(|k| k.start == interval.start && k.end <= interval.end)
         {
             kept.push(interval);
         }
@@ -984,16 +988,38 @@ mod tests {
         let reader = crate::DirectoryReader::open(dir.path()).unwrap();
         let seg = reader.segments().first().cloned().unwrap();
         let ev = IntervalEval::new(&seg, "body");
+        // every combinator: the eval layer must agree with the brute force on
+        // match/not-match for all of them, per document
         for (doc_id, text) in docs.iter().enumerate() {
             for source in [
                 s("the"),
+                s("missing"),
                 IntervalsSource::phrase(["quick", "brown"]),
+                IntervalsSource::phrase(["alpha", "beta"]),
                 IntervalsSource::ordered(vec![s("the"), s("dog")]),
+                IntervalsSource::ordered(vec![s("x"), s("y"), s("z")]),
                 IntervalsSource::unordered(vec![s("x"), s("z")]),
+                IntervalsSource::unordered_no_overlaps(vec![s("x"), s("z")]),
                 IntervalsSource::containing(
                     IntervalsSource::ordered(vec![s("the"), s("dog")]),
                     s("quick"),
                 ),
+                IntervalsSource::contained_by(s("quick"), s("brown")),
+                IntervalsSource::not_containing(
+                    IntervalsSource::ordered(vec![s("the"), s("dog")]),
+                    s("quick"),
+                ),
+                IntervalsSource::not_contained_by(s("the"), s("lazy")),
+                IntervalsSource::overlapping(
+                    IntervalsSource::ordered(vec![s("quick"), s("fox")]),
+                    s("brown"),
+                ),
+                IntervalsSource::non_overlapping(
+                    IntervalsSource::ordered(vec![s("quick"), s("fox")]),
+                    s("brown"),
+                ),
+                IntervalsSource::max_gaps(0, s("the")),
+                IntervalsSource::max_width(3, IntervalsSource::ordered(vec![s("x"), s("z")])),
             ] {
                 let mut out = Vec::new();
                 let has = ev.eval(&source, doc_id as i32, &mut out);
@@ -1001,6 +1027,135 @@ mod tests {
                 assert_eq!(has && !out.is_empty(), want, "{source:?} doc {doc_id}");
             }
         }
+    }
+
+    #[test]
+    fn leaf_terms_collect_distinct_leaves() {
+        let source = IntervalsSource::containing(
+            IntervalsSource::ordered(vec![s("the"), s("lazy")]),
+            s("quick"),
+        );
+        assert_eq!(
+            source.leaf_terms(),
+            vec![b"the".to_vec(), b"lazy".to_vec(), b"quick".to_vec()]
+        );
+    }
+
+    #[test]
+    fn builders_construct_every_variant() {
+        // every builder fn: the enum round-trips to the right variant
+        let a = s("a");
+        let b = s("b");
+        assert!(matches!(
+            IntervalsSource::max_gaps(2, a.clone()),
+            IntervalsSource::MaxGaps { max_gaps: 2, .. }
+        ));
+        assert!(matches!(
+            IntervalsSource::max_width(3, a.clone()),
+            IntervalsSource::MaxWidth { max_width: 3, .. }
+        ));
+        assert!(matches!(
+            IntervalsSource::containing(a.clone(), b.clone()),
+            IntervalsSource::Containing(..)
+        ));
+        assert!(matches!(
+            IntervalsSource::contained_by(a.clone(), b.clone()),
+            IntervalsSource::ContainedBy(..)
+        ));
+        assert!(matches!(
+            IntervalsSource::not_containing(a.clone(), b.clone()),
+            IntervalsSource::NotContaining(..)
+        ));
+        assert!(matches!(
+            IntervalsSource::not_contained_by(a.clone(), b.clone()),
+            IntervalsSource::NotContainedBy(..)
+        ));
+        assert!(matches!(
+            IntervalsSource::overlapping(a.clone(), b.clone()),
+            IntervalsSource::Overlapping(..)
+        ));
+        assert!(matches!(
+            IntervalsSource::non_overlapping(a.clone(), b),
+            IntervalsSource::NonOverlapping(..)
+        ));
+    }
+
+    #[test]
+    fn absent_sub_terms_take_the_fallthroughs() {
+        // the let-else fallthroughs fire when a sub-source has no intervals in
+        // the doc — the combinators must return no match, not panic
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        // the full sentence: 'the' at positions 0 and 6 gives the subtractive
+        // combinators multiple outer intervals and a gap to work over
+        w.add_document(&doc("the quick brown fox jumps over the lazy dog"))
+            .unwrap();
+        w.commit().unwrap();
+        let reader = crate::DirectoryReader::open(dir.path()).unwrap();
+        let seg = reader.segments().first().cloned().unwrap();
+        let ev = IntervalEval::new(&seg, "body");
+        let missing = s("wombat");
+        for source in [
+            IntervalsSource::containing(s("the"), missing.clone()),
+            IntervalsSource::contained_by(missing.clone(), s("the")),
+            IntervalsSource::not_contained_by(missing.clone(), s("the")),
+            IntervalsSource::overlapping(s("the"), missing.clone()),
+            IntervalsSource::ordered(vec![s("the"), missing.clone()]),
+            IntervalsSource::unordered(vec![s("the"), missing.clone()]),
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                !ev.eval(&source, 0, &mut out) || out.is_empty(),
+                "{source:?}"
+            );
+        }
+        // with an absent inner/other side, the subtractive combinators match
+        // every outer interval (and nonOverlapping the gaps too)
+        let mut out = Vec::new();
+        assert!(ev.eval(
+            &IntervalsSource::not_containing(s("the"), missing.clone()),
+            0,
+            &mut out
+        ));
+        assert_eq!(out.len(), 2); // both the-intervals contain no wombat
+        let mut out = Vec::new();
+        assert!(ev.eval(
+            &IntervalsSource::non_overlapping(s("the"), missing),
+            0,
+            &mut out
+        ));
+        // both the-intervals plus the gap between them
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn non_overlapping_yields_gaps_between_intervals() {
+        // a = the∪dog (two intervals), b = quick: the gap 1..6 qualifies
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        w.add_document(&doc("the quick brown fox jumps over the lazy dog"))
+            .unwrap();
+        w.commit().unwrap();
+        let reader = crate::DirectoryReader::open(dir.path()).unwrap();
+        let seg = reader.segments().first().cloned().unwrap();
+        let ev = IntervalEval::new(&seg, "body");
+        let mut out = Vec::new();
+        let has = ev.eval(
+            &IntervalsSource::non_overlapping(
+                IntervalsSource::term("the"),
+                IntervalsSource::term("quick"),
+            ),
+            0,
+            &mut out,
+        );
+        // the(0,1) and the(6,7) don't overlap quick(1,2) — wait, (0,1) vs (1,2):
+        // end-exclusive, so (0,1) does not overlap (1,2) ✓ both kept; the gap
+        // (1,6) overlaps quick(1,2) → dropped
+        assert!(has);
+        assert_eq!(
+            out,
+            vec![Interval { start: 0, end: 1 }, Interval { start: 6, end: 7 }]
+        );
     }
 
     #[test]
