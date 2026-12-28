@@ -484,7 +484,6 @@ impl SegmentReader {
         lower: &std::ops::Bound<SortValue>,
         upper: &std::ops::Bound<SortValue>,
     ) -> Option<u64> {
-        use crate::codec::postings_reader::NO_MORE_DOCS;
         let data = self.data.as_lucene();
         let range_info = self.info.fields.get(range_field)?;
         let points = data.points.as_ref()?.field(range_info.number)?;
@@ -514,22 +513,12 @@ impl SegmentReader {
         for (_, doc) in slice {
             in_range[(*doc as usize) / 64] |= 1u64 << (*doc as usize % 64);
         }
-        let mut n = 0u64;
-        let mut d = postings.next_doc();
-        while d != NO_MORE_DOCS {
-            let doc = u32::try_from(d).unwrap_or(u32::MAX);
-            // postings reach documents above the slice's highest id: the
-            // bitset covers only the slice's doc-id range, so test the bound
-            // first (such docs cannot be in the range side anyway)
-            if doc <= highest
-                && in_range[doc as usize / 64] & (1u64 << (doc as usize % 64)) != 0
-                && live.is_none_or(|l| l.get(doc))
-            {
-                n += 1;
-            }
-            d = postings.next_doc();
-        }
-        Some(n)
+        // the block walk ANDs the term's doc blocks against the range (and
+        // live) bitsets — no per-document iterator stepping
+        Some(postings.count_intersect(
+            &in_range,
+            live.map(crate::index::live_docs::LiveDocs::words),
+        ))
     }
 
     /// Distinct documents with a point of `field` inside the box.
