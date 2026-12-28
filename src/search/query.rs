@@ -96,6 +96,13 @@ pub enum Query {
     Boolean(BooleanQuery),
     /// Documents containing the terms at the given relative positions (exact phrase).
     Phrase(PhraseQuery),
+    /// Interval queries over the positions tier (see
+    /// [`crate::search::intervals::IntervalsSource`]): constant-score matches
+    /// whose position intervals satisfy the source's combinator rules.
+    Intervals {
+        field: String,
+        source: crate::search::intervals::IntervalsSource,
+    },
     /// Span queries over the positions tier (see [`crate::search::span::SpanQuery`]):
     /// near with slop and ordering constraints, or, first.
     Span {
@@ -162,6 +169,16 @@ impl Query {
         match (self, other) {
             (Self::FieldExists { field: a }, Self::FieldExists { field: b }) => a == b,
             (Self::Term(a), Self::Term(b)) => a == b,
+            (
+                Self::Intervals {
+                    field: fa,
+                    source: sa,
+                },
+                Self::Intervals {
+                    field: fb,
+                    source: sb,
+                },
+            ) => fa == fb && sa == sb,
             (
                 Self::Wildcard {
                     field: fa,
