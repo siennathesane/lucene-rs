@@ -132,6 +132,15 @@ impl Automaton {
         self.accept.get(state).copied().unwrap_or(false)
     }
 
+    /// The transitions leaving `state`, ascending by byte range (Lucene's
+    /// `CompiledAutomaton` transition iteration for the intersect walk).
+    pub(crate) fn state_transitions(&self, state: usize) -> &[Transition] {
+        let lo = usize::try_from(self.starts.get(state).copied().unwrap_or(0)).unwrap_or(0);
+        let hi = usize::try_from(self.starts.get(state + 1).copied().unwrap_or(0))
+            .unwrap_or(self.trans.len());
+        self.trans.get(lo..hi).unwrap_or(&[])
+    }
+
     fn walk(&self, prefix: &[u8]) -> Option<usize> {
         let mut state = 0usize;
         for &b in prefix {
@@ -1218,31 +1227,30 @@ mod tests {
 /// live); a universal state bulk-accepts its whole range through the prefix
 /// docFreq sum — the arc-level pruning that keeps scattered fuzzy counts off
 /// the per-term walk (#39).
+/// Ranges at or below this size finish with the exact per-term walk: near the
+/// leaves the search machinery costs more than stepping the terms.
+const SEQUENTIAL_MAX: usize = 32;
+
 struct SortedWalk<'a> {
     terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
     aut: &'a Automaton,
-    /// prefix docFreq sums: `psum[i] = Σ doc_freq of terms[..i]`
-    psum: Vec<u64>,
 }
 
 impl<'a> SortedWalk<'a> {
-    fn new(
+    const fn new(
         terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
         aut: &'a Automaton,
     ) -> Self {
-        let mut psum = Vec::with_capacity(terms.len() + 1);
-        psum.push(0u64);
-        for (_, meta) in terms {
-            let last = psum[psum.len() - 1];
-            psum.push(last.saturating_add(u64::from(meta.doc_freq)));
-        }
-        Self { terms, aut, psum }
+        // the prefix docFreq sums build lazily: scattered patterns (fuzzy at
+        // edit distance 1) never produce a universal subtree, and pre-building
+        // a 2M-entry table per count() call was the whole query's cost
+        Self { terms, aut }
     }
 
-    /// First index >= `from` whose term does NOT start with `prefix`.
-    fn range_end(&self, from: usize, prefix: &[u8]) -> usize {
+    /// First index in `[from, to)` whose term does NOT start with `prefix`.
+    fn range_end_bounded(&self, from: usize, to: usize, prefix: &[u8]) -> usize {
         let mut lo = from;
-        let mut hi = self.terms.len();
+        let mut hi = to;
         while lo < hi {
             let mid = usize::midpoint(lo, hi);
             if self.terms[mid].0.starts_with(prefix) {
@@ -1258,59 +1266,194 @@ impl<'a> SortedWalk<'a> {
     /// per bulk-accepted universal subtree (already inclusive of every term in it).
     /// Returns the set as (matched indices, bulk ranges) so count and collect share
     /// one traversal.
+    ///
+    /// The traversal is a depth-first descent over the sorted dictionary guided by
+    /// the automaton's transition ranges: every byte of a transition's `lo..=hi`
+    /// shares one destination state, so an entire byte-class sub-range descends
+    /// with a single state step, and byte classes the automaton rejects skip
+    /// their whole subtree without visiting a single term (Lucene's
+    /// `IntersectTermsEnum` shape, over the materialized dictionary instead of
+    /// the on-disk block tree). A per-term sequential scan degenerates for
+    /// scattered patterns — a fuzzy match at edit distance 1 keeps every term
+    /// shorter than the target alive, and the walk visited ~90k of 2M terms per
+    /// query before this.
     fn walk(&self) -> (Vec<usize>, Vec<(usize, usize)>) {
         let mut matches = Vec::new();
         let mut ranges = Vec::new();
-        if self.terms.is_empty() {
-            return (matches, ranges);
+        if !self.terms.is_empty() {
+            self.descend(0, self.terms.len(), 0, 0, &mut matches, &mut ranges);
         }
-        // `states[d]` = automaton state after consuming the first `d` bytes of the
-        // current term's prefix context (states[0] = start)
-        let mut states: Vec<usize> = vec![0];
+        (matches, ranges)
+    }
+
+    /// One true-byte node: every term in `lo..hi` starts with the node's prefix
+    /// (exactly `depth` bytes), `state` is the automaton state after consuming
+    /// it, and the node's own term — the one string equal to the prefix — sorts
+    /// first, when it exists.
+    fn descend(
+        &self,
+        lo: usize,
+        hi: usize,
+        depth: usize,
+        state: usize,
+        matches: &mut Vec<usize>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) {
+        if hi - lo <= SEQUENTIAL_MAX {
+            // near the leaves the ranges are tiny: per-term stepping is exact
+            // and cheaper than the search machinery
+            self.sequential(lo, hi, depth, state, matches, ranges);
+            return;
+        }
+        let mut lo = lo;
+        if self.terms[lo].0.len() == depth {
+            if self.aut.accepts(state) {
+                matches.push(lo);
+            }
+            lo += 1;
+        }
+        if lo >= hi {
+            return;
+        }
+        if self.aut.is_universal_state(state) {
+            // every continuation from here is accepted: the whole subtree
+            // bulk-adds through the prefix docFreq sum
+            ranges.push((lo, hi));
+            return;
+        }
+        for t in self.aut.state_transitions(state) {
+            // the class bounds binary-searches compare only the byte at
+            // `depth`; length-`depth` terms have no such byte and sort as
+            // "less", so they never enter a child range. Bytes outside every
+            // transition are dead and sit in contiguous byte-ordered runs.
+            let from = self.child_floor(lo, hi, depth, t.lo);
+            if from >= hi {
+                break; // transitions ascend: later classes start even higher
+            }
+            let to = self.child_ceiling(from, hi, depth, t.hi);
+            // the class's bytes share one destination state, and terms ending
+            // inside the class interleave with longer terms by byte order, so
+            // the node splits by distinct byte — each byte's group descends
+            // with the class's state, and group ends come from galloped
+            // single-byte compares (no memcmp, no per-byte binary search)
+            let mut cur = from;
+            while cur < to {
+                let b = self.terms[cur].0[depth];
+                let end = self.group_end(cur, to, depth, b);
+                self.descend(
+                    cur,
+                    end,
+                    depth + 1,
+                    usize::try_from(t.dest).unwrap_or(usize::MAX),
+                    matches,
+                    ranges,
+                );
+                cur = end;
+            }
+        }
+    }
+
+    /// End of the run of terms whose byte at `depth` is `b`, starting at
+    /// `from`: galloped probes with single-byte compares, then a bisect over
+    /// the last window — every compare reads one byte, never a memcmp.
+    fn group_end(&self, from: usize, to: usize, depth: usize, b: u8) -> usize {
+        let byte_at = |i: usize| self.terms[i].0[depth];
+        if byte_at(from) != b {
+            return from;
+        }
+        let mut lo = from + 1;
+        let mut step = 1usize;
+        while lo + step < to && byte_at(lo + step - 1) == b {
+            lo += step;
+            step *= 2;
+        }
+        // bisect [lo, min(lo + step, to)) for the first byte != b
+        let mut hi = to.min(lo + step);
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            if byte_at(mid) == b {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The per-term walk, bounded to a small node range: steps each term's
+    /// remaining bytes from the node's entry `state`, skips dead prefix groups
+    /// (bounded to the node) and bulk-adds universal subtrees. Terms in the
+    /// range share the node's first `depth` bytes, which the entry state
+    /// already consumed.
+    fn sequential(
+        &self,
+        lo: usize,
+        hi: usize,
+        depth: usize,
+        state: usize,
+        matches: &mut Vec<usize>,
+        ranges: &mut Vec<(usize, usize)>,
+    ) {
+        // states[d] = the automaton state after the node's `depth` bytes plus
+        // `d` more bytes of the current term's tail context
+        let mut states: Vec<usize> = vec![state];
         let mut prev: Vec<u8> = Vec::new();
-        let mut i = 0usize;
-        while i < self.terms.len() {
+        let mut i = lo;
+        while i < hi {
             let term = self.terms[i].0.as_slice();
             let common = prev
                 .iter()
                 .zip(term.iter())
                 .take_while(|(x, y)| x == y)
-                .count();
-            states.truncate(common + 1);
-            let mut state = states[common];
+                .count()
+                .max(depth);
+            states.truncate(common - depth + 1);
             let mut dead_at = None;
-            for (d, &b) in term.iter().enumerate().skip(common) {
-                if let Some(next) = self.aut.step(state, b) {
+            for (k, &b) in term.iter().enumerate().skip(common) {
+                if let Some(next) = self.aut.step(states[states.len() - 1], b) {
                     states.push(next);
-                    state = next;
                 } else {
-                    dead_at = Some(d);
+                    dead_at = Some(k);
                     break;
                 }
             }
-            if let Some(d) = dead_at {
-                // nothing under term[..=d] can be live: skip the whole prefix range
-                i = self.range_end(i, &term[..=d]);
-                prev = term[..=d].to_vec();
+            let last = states[states.len() - 1];
+            if let Some(k) = dead_at {
+                // nothing under term[..=k] can be live: skip the whole group,
+                // bounded to this node's range
+                let end = self.range_end_bounded(i, hi, &term[..=k]).max(i + 1);
+                i = end;
+                prev.clear();
+                prev.extend_from_slice(&term[..=k]);
                 continue;
             }
-            if self.aut.is_universal_state(state) {
-                // every continuation from here is accepted: the whole subtree bulk-adds
-                let end = self.range_end(i, term);
+            if self.aut.is_universal_state(last) {
+                let end = self.range_end_bounded(i, hi, term).max(i + 1);
                 ranges.push((i, end));
                 i = end;
                 prev.clear();
                 prev.extend_from_slice(term);
                 continue;
             }
-            if self.aut.accepts(state) {
+            if self.aut.accepts(last) {
                 matches.push(i);
             }
             i += 1;
             prev.clear();
             prev.extend_from_slice(term);
         }
-        (matches, ranges)
+    }
+
+    /// First index in `[lo, hi)` whose term's byte at `depth` is >= `b`; terms
+    /// without such a byte (they end at `depth`) sort as "less".
+    fn child_floor(&self, lo: usize, hi: usize, depth: usize, b: u8) -> usize {
+        lo + self.terms[lo..hi].partition_point(|(t, _)| t.get(depth).is_none_or(|x| *x < b))
+    }
+
+    /// First index in `[lo, hi)` whose term's byte at `depth` is > `b`; terms
+    /// without such a byte sort as "not greater" and never enter child ranges.
+    fn child_ceiling(&self, lo: usize, hi: usize, depth: usize, b: u8) -> usize {
+        lo + self.terms[lo..hi].partition_point(|(t, _)| t.get(depth).is_none_or(|x| *x <= b))
     }
 
     /// Total docFreq over every accepted term.
@@ -1322,7 +1465,16 @@ impl<'a> SortedWalk<'a> {
             total = total.saturating_add(u64::from(self.terms[i].1.doc_freq));
         }
         for (from, end) in ranges {
-            total = total.saturating_add(self.psum[end].saturating_sub(self.psum[from]));
+            // bulk ranges cover exactly the terms inside them, and their total
+            // size is bounded by the walk's visited terms: sum directly rather
+            // than maintaining a whole-dictionary prefix table (a prefix query
+            // hits one universal subtree per count — the table cost the entire
+            // query, the direct sum costs the range)
+            let sum = self.terms[from..end]
+                .iter()
+                .map(|(_, meta)| u64::from(meta.doc_freq))
+                .sum::<u64>();
+            total = total.saturating_add(sum);
         }
         total
     }
@@ -1422,6 +1574,11 @@ mod walk_tests {
     }
 
     fn check(aut: &Automaton, terms: &[(Vec<u8>, TermMeta)]) {
+        // the descent reads the dictionary as the segment writer produces it:
+        // sorted; the naive comparators are order-agnostic
+        let mut terms = terms.to_vec();
+        terms.sort_by(|a, b| a.0.cmp(&b.0));
+        let terms = terms.as_slice();
         let walk = SortedWalk::new(terms, aut);
         assert_eq!(
             walk.doc_freq_sum(),
