@@ -328,6 +328,18 @@ impl<'a> PostingsEnum<'a> {
             }
             self.b.doc_cumulative_word_pop_counts[num_longs - 1] = BLOCK;
             self.encoding = Encoding::Unary;
+            // blocks hold BLOCK docs but doc ids spread past the base when the
+            // block has gaps: the last doc is the bitset's highest set bit.
+            // doc_buffer is untouched by this branch — reading it here would
+            // leave stale state feeding the next block's decode
+            let mut last = 0usize;
+            for w in (0..num_longs).rev() {
+                if self.b.doc_bitset[w] != 0 {
+                    last = w * 64 + (63 - self.b.doc_bitset[w].leading_zeros() as usize);
+                    break;
+                }
+            }
+            self.prev_doc_id = self.doc_bitset_base + i32::try_from(last).unwrap_or(i32::MAX);
         }
         if self.index_has_freq {
             self.freq_fp = input.pos;
@@ -335,7 +347,9 @@ impl<'a> PostingsEnum<'a> {
         }
         self.pos = input.pos;
         self.doc_count_left -= BLOCK;
-        self.prev_doc_id = self.b.doc_buffer[BLOCK_SIZE - 1];
+        if self.encoding == Encoding::Packed {
+            self.prev_doc_id = self.b.doc_buffer[BLOCK_SIZE - 1];
+        }
         self.doc_buffer_upto = 0;
         self.pos_doc_buffer_upto = 0;
     }
@@ -371,7 +385,11 @@ impl<'a> PostingsEnum<'a> {
             self.doc_buffer_size = n;
             self.doc_count_left = 0;
         }
-        self.prev_doc_id = self.b.doc_buffer[BLOCK_SIZE - 1];
+        if self.doc_buffer_size > 0 {
+            // a re-refill past the term's end leaves nothing decoded: keep the
+            // previous block's last doc
+            self.prev_doc_id = self.b.doc_buffer[self.doc_buffer_size - 1];
+        }
         self.doc_buffer_upto = 0;
         self.pos_doc_buffer_upto = 0;
         self.encoding = Encoding::Packed;
@@ -654,6 +672,67 @@ impl<'a> PostingsEnum<'a> {
                 self.doc_buffer_size,
             )
         }
+    }
+
+    /// Count postings whose doc id is set in `wanted` (a doc-0-based bitset;
+    /// docs beyond its length count as unwanted) and, when `live_words` is
+    /// given, also in the live-docs bitset. Walks whole doc blocks — bitset
+    /// blocks are AND+popcounted word-wise, packed blocks test the decoded doc
+    /// ids — so a dense term costs no per-document iterator stepping.
+    /// Consumes the enum.
+    #[must_use]
+    pub fn count_intersect(&mut self, wanted: &[u64], live_words: Option<&[u64]>) -> u64 {
+        let mut total = 0u64;
+        while self.doc_count_left > 0 {
+            if self.doc_count_left >= BLOCK {
+                self.do_move_to_next_level0_block();
+            } else {
+                self.refill_remainder();
+            }
+            match self.encoding {
+                Encoding::Unary => {
+                    // the writer may drop trailing zero words and the pooled
+                    // buffer keeps stale words past them — the cumulative
+                    // popcounts mark the live prefix (its last entry is BLOCK)
+                    let base = self.doc_bitset_base;
+                    let block_mark = BLOCK;
+                    let mut num_words = 1usize;
+                    while num_words < self.b.doc_cumulative_word_pop_counts.len()
+                        && self.b.doc_cumulative_word_pop_counts[num_words - 1] != block_mark
+                    {
+                        num_words += 1;
+                    }
+                    for w in 0..num_words {
+                        let block_word = self.b.doc_bitset[w];
+                        if block_word == 0 {
+                            continue;
+                        }
+                        let doc0 = base + i32::try_from(w * 64).unwrap_or(i32::MAX);
+                        let j = usize::try_from(doc0 / 64).unwrap_or(usize::MAX);
+                        let s = (doc0 & 63) as u32;
+                        let mut m = block_word & shift_pair(wanted, j, s);
+                        if let Some(lw) = live_words {
+                            m &= shift_pair(lw, j, s);
+                        }
+                        total += u64::from(m.count_ones());
+                    }
+                }
+                Encoding::Packed => {
+                    for i in 0..self.doc_buffer_size {
+                        let d = usize::try_from(self.b.doc_buffer[i]).unwrap_or(usize::MAX);
+                        let word = d / 64;
+                        let bit = 1u64 << (d % 64);
+                        let wanted_ok = wanted.get(word).is_some_and(|w| w & bit != 0);
+                        let live_ok =
+                            live_words.is_none_or(|w| w.get(word).is_some_and(|x| x & bit != 0));
+                        if wanted_ok && live_ok {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+        }
+        total
     }
 
     /// Docs (and freqs as floats) of the current block that are < `up_to`, then advances to
@@ -965,6 +1044,19 @@ fn prefix_sum(src: &[u32; BLOCK_SIZE], dst: &mut [i32; BLOCK_SIZE + 1], base: i3
     }
 }
 
+/// The 64 bits of a doc-0-based bitset covering docs `[doc0, doc0 + 64)`: a
+/// block bitset word aligns to its block base, the wanted bitset does not.
+#[inline]
+fn shift_pair(words: &[u64], j: usize, s: u32) -> u64 {
+    let lo = words.get(j).copied().unwrap_or(0) >> s;
+    let hi = if s == 0 {
+        0
+    } else {
+        words.get(j + 1).copied().unwrap_or(0) << (64 - s)
+    };
+    lo | hi
+}
+
 /// VectorUtil#findNextGEQ: first index in [from, to) with buffer[i] >= target, else `to`.
 /// Scans 16-wide chunks (a SIMD compare + movemask) for the next 64 entries, the common case,
 /// then falls back to a branchless binary search for far targets.
@@ -1065,5 +1157,106 @@ mod tests {
             acc += src[i] as i32;
             assert_eq!(dst[i], acc, "at {i}");
         }
+    }
+
+    pub fn enum_over<'a>(doc_image: &'a [u8], meta: &'a TermMeta) -> Box<PostingsEnum<'a>> {
+        let features = IndexedFeatures {
+            freqs: false,
+            positions: false,
+            offsets: false,
+            payloads: false,
+        };
+        PostingsEnum::new(doc_image, &[], &[], meta, features, false, false)
+    }
+
+    pub fn write_docs_term(docs: &[u32]) -> (Vec<u8>, TermMeta) {
+        use crate::index::lucene::postings::{FieldModes, LucenePostingsWriter};
+        let mut w = LucenePostingsWriter::new(&[7u8; 16], "");
+        w.set_field(FieldModes {
+            freqs: false,
+            positions: false,
+            offsets: false,
+            payloads: false,
+            norms: false,
+        });
+        w.start_term();
+        for &d in docs {
+            w.write_doc(d, 1, 1);
+        }
+        let wmeta = w.finish_term(
+            u32::try_from(docs.len()).unwrap_or(u32::MAX),
+            u64::try_from(docs.len()).unwrap_or(u64::MAX),
+        );
+        let image = w
+            .finish()
+            .into_iter()
+            .find(|(ext, _)| ext == ".doc")
+            .unwrap()
+            .1;
+        let meta = TermMeta {
+            doc_freq: u32::try_from(docs.len()).unwrap_or(u32::MAX),
+            total_term_freq: 0,
+            doc_start_fp: wmeta.doc_start_fp,
+            pos_start_fp: 0,
+            pay_start_fp: 0,
+            last_pos_block_offset: -1,
+            singleton_doc_id: -1,
+        };
+        (image, meta)
+    }
+
+    pub fn want(docs: impl IntoIterator<Item = u32>) -> Vec<u64> {
+        let mut words = vec![0u64; 4096];
+        for d in docs {
+            words[d as usize / 64] |= 1u64 << (d % 64);
+        }
+        words
+    }
+
+    #[test]
+    fn count_intersect_walks_bitset_and_packed_blocks() {
+        // 300 consecutive docs: two full (bitset-encoded) blocks plus a 44-doc
+        // vInt remainder
+        let docs: Vec<u32> = (0..300).collect();
+        let (image, meta) = write_docs_term(&docs);
+        let wanted = want((0..300u32).step_by(2));
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 150);
+
+        // all docs wanted: the count is the doc freq
+        let wanted = want(0..300u32);
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 300);
+        // nothing wanted past the term's docs: zero
+        let wanted = want((1_000..1_300u32).collect::<Vec<u32>>());
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 0);
+    }
+
+    #[test]
+    fn count_intersect_walks_packed_full_blocks() {
+        // spread docs take the packed FOR encoding for every full block
+        let docs: Vec<u32> = (0..256u32).map(|k| k * 16).collect();
+        let (image, meta) = write_docs_term(&docs);
+        let wanted = want(docs.iter().copied().filter(|d| d % 32 == 0));
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 128);
+    }
+
+    #[test]
+    fn count_intersect_singleton_and_live_filter() {
+        let (image, mut meta) = write_docs_term(&[42]);
+        meta.singleton_doc_id = 42;
+        let mut e = enum_over(&image, &meta);
+        assert_eq!(e.count_intersect(&want([42]), None), 1);
+        assert_eq!(e.count_intersect(&want([41]), None), 0);
+
+        // the live-docs bitset removes deleted documents from the count
+        let docs: Vec<u32> = (0..300).collect();
+        let (image, meta) = write_docs_term(&docs);
+        let mut live = vec![u64::MAX; 5];
+        live[0] &= !(1u64 << 5); // doc 5 is deleted
+        let wanted = want(0..300u32);
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 300);
+        assert_eq!(
+            enum_over(&image, &meta).count_intersect(&wanted, Some(&live)),
+            299
+        );
     }
 }
