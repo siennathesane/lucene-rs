@@ -157,6 +157,7 @@ impl Reference {
             | Query::PointBox { .. }
             | Query::LatLonBox { .. }
             | Query::LatLonDistance { .. }
+            | Query::Intervals { .. }
             | Query::MatchNone
             | Query::SoftDeleted => None,
             Query::I64Range {

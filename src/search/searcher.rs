@@ -151,6 +151,12 @@ pub(super) enum Weight {
         sim: Option<SimWeight>,
         slop: u32,
     },
+    /// Interval queries: constant-score matches over the combinator rules.
+    Intervals {
+        field: String,
+        source: crate::search::intervals::IntervalsSource,
+        score: f32,
+    },
     /// Span queries (near/or/first) over the positions tier.
     Span {
         field: String,
@@ -397,6 +403,11 @@ impl IndexSearcher {
                     slop: p.slop,
                 }
             }
+            Query::Intervals { field, source } => Weight::Intervals {
+                field: field.clone(),
+                source: source.clone(),
+                score: boost,
+            },
             Query::Span { field, query } => Weight::Span {
                 field: field.clone(),
                 query: query.clone(),
@@ -964,6 +975,27 @@ pub(super) fn is_live(live: Option<&LiveDocs>, doc: i32) -> bool {
     u32::try_from(doc).is_ok_and(|d| live.is_none_or(|l| l.get(d)))
 }
 
+/// The documents whose position intervals satisfy the source, at a constant
+/// score (Lucene's `IntervalQuery` scores constantly).
+fn intervals_scorer(
+    seg: &SegmentReader,
+    field: &str,
+    source: &crate::search::intervals::IntervalsSource,
+) -> Option<Vec<u32>> {
+    let ev = crate::search::intervals::IntervalEval::new(seg, field);
+    let mut docs = Vec::new();
+    let mut scratch = Vec::new();
+    for doc in 0..i32::try_from(seg.max_doc()).unwrap_or(i32::MAX) {
+        if !is_live(seg.live_docs(), doc) {
+            continue;
+        }
+        if ev.eval(source, doc, &mut scratch) && !scratch.is_empty() {
+            docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
+        }
+    }
+    (!docs.is_empty()).then_some(docs)
+}
+
 /// Lucene's `FuzzyQuery` automaton (default settings): the full term within Damerau-
 /// Levenshtein distance `max_edits` with transpositions; no prefix anchoring.
 fn fuzzy_automaton(bytes: &[u8], max_edits: usize) -> crate::automaton::Automaton {
@@ -1134,6 +1166,13 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
         Weight::Span { field, query, sim } => {
             span_scorer(seg, field, query, sim.as_ref())?.map(|s| -> BoxScorer { Box::new(s) })
         }
+        Weight::Intervals {
+            field,
+            source,
+            score,
+        } => intervals_scorer(seg, field, source).map(|docs| -> BoxScorer {
+            Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
+        }),
         Weight::Boolean {
             clauses,
             min_should_match,

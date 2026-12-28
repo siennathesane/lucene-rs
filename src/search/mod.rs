@@ -5,6 +5,7 @@ mod collector;
 mod page;
 pub use page::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};
 pub mod highlight;
+pub mod intervals;
 pub mod query;
 mod scorer;
 mod searcher;
