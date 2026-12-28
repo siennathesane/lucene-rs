@@ -1,18 +1,11 @@
 # lucene-rs
 
-[![CI](https://github.com/pc-style/lucene-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/pc-style/lucene-rs/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/lucene-rs.svg)](https://github.com/pc-style/lucene-rs)
-[![docs.rs](https://img.shields.io/docsrs/lucene-rs)](https://docs.rs/lucene-rs)
+A Rust implementation of the core of [Apache Lucene](https://lucene.apache.org/) 10.6.1:
+the Lucene104 postings format, BM25 scoring, block-max top-k, segment-based indexing with
+deletes and merges, analyzers, and the classic query parser.
 
-**Lucene's search core. Native Rust.**
-
-A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6.1: the Lucene104
-postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based indexing
-with deletes and merges, analyzers and the classic query parser.
-
-The index format is Apache Lucene's own. Indexes written here open in Apache Lucene — and
-pass its `CheckIndex` verification — and indexes written by Apache Lucene open here, down to
-per-field codec dispatch. The two implementations are interchangeable at the file level.
+The on-disk format is Apache Lucene 10.6.1's own: indexes written here open in Apache
+Lucene and pass `CheckIndex`, and indexes written by Apache Lucene open here.
 
 ## The API
 
@@ -53,6 +46,7 @@ fn main() -> lucene_rs::Result<()> {
 The same queries as typed values, without the parser:
 
 ```rust
+use std::ops::Bound;
 use lucene_rs::{BooleanQuery, PhraseQuery, Query};
 
 let q = BooleanQuery::new()
@@ -64,8 +58,8 @@ let q = BooleanQuery::new()
 let fuzzy = Query::fuzzy("body", "lucena", 1)?;     // also: prefix, wildcard, regexp
 let recent = Query::I64Range {                      // BKD-style point range
     field: "year".into(),
-    lower: std::ops::Bound::Included(2020),
-    upper: std::ops::Bound::Unbounded,
+    lower: Bound::Included(2020),
+    upper: Bound::Unbounded,
 };
 let near = Query::lat_lon_distance("loc", 41.9, 12.5, 100_000.0);  // geo distance
 ```
@@ -264,9 +258,12 @@ algorithms, verified against them. What differs:
   scores are bit-identical.
 - **Quantized vector search.** `Lucene104ScalarQuantizedVectorsFormat` fields are written
   and read byte-identically and are searchable: `Query::knn` scans the raw float delegate
-  exhaustively, so results are exact nearest neighbors. Lucene's approximate quantized
-  scoring (asymmetric query path with corrections) and the HNSW-over-quantized combination
-  (`Lucene104HnswScalarQuantizedVectorsFormat`) are not implemented.
+  exhaustively, so results are exact nearest neighbors. Lucene's approximate scoring over
+  the quantized bytes (`ScalarQuantizedVectorSimilarity`: corrected dot products plus
+  rescoring against the raw floats) and the HNSW-over-quantized format
+  (`Lucene104HnswScalarQuantizedVectorsFormat`, graph traversal over quantized bytes) are
+  not ported yet — both sit on top of the quantizer and correction math that this crate
+  already carries, and are the next vector-search work item.
 - **In-place doc-values updates** in Lucene-written segments are applied for soft deletes
   only; other fields keep their base values.
 - **Sparse vectors** are not implemented. Lucene 10.6.1's core has no sparse vector format
