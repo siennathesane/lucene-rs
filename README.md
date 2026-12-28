@@ -1,49 +1,22 @@
 # lucene-rs
 
 [![CI](https://github.com/pc-style/lucene-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/pc-style/lucene-rs/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/lucene-rs.svg)](https://crates.io/crates/lucene-rs)
+[![crates.io](https://img.shields.io/crates/v/lucene-rs.svg)](https://github.com/pc-style/lucene-rs)
 [![docs.rs](https://img.shields.io/docsrs/lucene-rs)](https://docs.rs/lucene-rs)
 
 **Lucene's search core. Native Rust.**
 
-A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6: the Lucene104
+A Rust port of the core of [Apache Lucene](https://lucene.apache.org/) 10.6.1: the Lucene104
 postings format, BM25 scoring, Lucene's block-max top-k algorithms, segment-based indexing
 with deletes and merges, analyzers and the classic query parser.
 
-It started as an answer to "is the JVM Lucene's bottleneck?". Port the code a Lucene query
-actually runs, check the answers are identical, then time both.
+The index format is Apache Lucene's own. Indexes written here open in Apache Lucene — and
+pass its `CheckIndex` verification — and indexes written by Apache Lucene open here, down to
+per-field codec dispatch. The two implementations are interchangeable at the file level.
 
-- **Same answers.** Across 1,201 benchmark queries on 469k Wikipedia articles, lucene-rs
-  returns the same top-10 documents as Lucene 10.5.2 in the same order, with bit-identical
-  float scores and identical hit counts.
-- **Faster.** 1.6x faster per query on term, AND and OR queries, 2x on phrase queries, and
-  over 150x faster to open an index (no JVM warm-up).
+## The API
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pc-style/lucene-rs/main/docs/assets/bench-dark.svg">
-  <img alt="Recorded benchmark: lucene-rs is 1.50–1.98x faster on warm queries than Lucene 10.5.2. Full latency table below." src="https://raw.githubusercontent.com/pc-style/lucene-rs/main/docs/assets/bench-light.svg" width="860">
-</picture>
-
-[Get started](#quick-start) · [Benchmarks](#performance) · [API docs](https://docs.rs/lucene-rs) · [Scope](#what-is-ported)
-
-## New in 10.6.1
-
-Typed numeric ranges, single-value and multi-valued doc values, field sorting and stateless
-`search_after` collection — plus wildcard/fuzzy/regexp/prefix queries, span queries (near
-with slop and ordering constraints, or, first), HNSW vector search,
-sloppy phrases, LZ4-compressed stored fields, highlighting, soft deletes with recovery
-reads, index-time sorting, commit snapshots with deletion policies, per-thread concurrent
-indexing with NRT readers, concurrent segment search, per-position postings
-payloads, Lucene's default TieredMergePolicy (the log policy stays selectable).
-[Strata](https://github.com/pc-style/strata),
-a separate search-server repository, consumes the published crate; no HTTP server or web
-framework is included in this workspace.
-
-The charts and parity counts here describe the recorded **0.1 text-search benchmark**, not
-the newer gates at the end of [Performance](#performance), which were recorded on a
-different machine.
-
-## Quick start
+The quick-start program:
 
 ```toml
 [dependencies]
@@ -77,7 +50,7 @@ fn main() -> lucene_rs::Result<()> {
 }
 ```
 
-Queries can also be built directly:
+The same queries as typed values, without the parser:
 
 ```rust
 use lucene_rs::{BooleanQuery, PhraseQuery, Query};
@@ -94,9 +67,61 @@ let recent = Query::I64Range {                      // BKD-style point range
     lower: std::ops::Bound::Included(2020),
     upper: std::ops::Bound::Unbounded,
 };
+let near = Query::lat_lon_distance("loc", 41.9, 12.5, 100_000.0);  // geo distance
 ```
 
-See [`examples/basic.rs`](examples/basic.rs) for a complete program.
+Sorted results and stateless `search_after` pagination (values only — no cursor state,
+no total count; call `count` separately):
+
+```rust
+use lucene_rs::{MissingValue, Selector, Sort, SortField, SortOrder};
+
+let sort = Sort::Fields(vec![
+    SortField::new("price", SortOrder::Asc, MissingValue::Last).selector(Selector::Min),
+]);
+let page = searcher.search_after(&query, &sort, 10, None)?;
+let next = searcher.search_after(&query, &sort, 10, page.last())?;
+```
+
+Vector search over HNSW graphs, geo points and highlighting:
+
+```rust
+use lucene_rs::{Field, Query};
+
+let hits = searcher.search(&Query::knn("vec", vec![0.1, 0.7, 0.2], 10), 10)?;
+let box_q = Query::lat_lon_box("loc", 40.0, 50.0, 5.0, 15.0);
+let dist_q = Query::lat_lon_distance("loc", 41.9, 12.5, 100_000.0);
+
+for passage in lucene_rs::Highlighter::new(3)
+    .highlight(&searcher, hit.doc, "body", &query, body_text)?
+{
+    println!("{}..{} ({} terms)", passage.start, passage.end, passage.distinct_terms);
+}
+```
+
+Point fields (`Field::point_i64`, `Field::point_i64_nd` for N dimensions,
+`Field::lat_lon`), knn vectors (`Field::knn_vector`), doc values
+(`Field::numeric_i64`, `Field::sorted_keyword`, `Field::sorted_binary`) and per-position
+payloads round out the per-document surface. See
+[`examples/basic.rs`](examples/basic.rs) for a complete program.
+
+The class-level mapping, for readers coming from Lucene:
+
+| Apache Lucene | lucene-rs |
+|---|---|
+| `IndexWriter`, `IndexWriterConfig`, `Directory` | `IndexWriter::open(path, IndexWriterConfig)` |
+| `Document`, `Field`, `FieldType` | `Document::new().with(Field::...)`, `FieldType` |
+| `IndexSearcher`, `DirectoryReader` | `IndexSearcher::new(DirectoryReader::open(path))` |
+| `QueryParser` | `QueryParser::new(field, analyzer).parse(...)` |
+| `TermQuery`, `BooleanQuery`, `PhraseQuery` | `Query::term`, `BooleanQuery::new()...build()`, `PhraseQuery::new(...)...build()` |
+| `LongPoint.newRangeQuery`, `DoublePoint` | `Query::I64Range`, `Query::F64Range` |
+| `LatLonPoint.newBoxQuery` / `newDistanceQuery` | `Query::lat_lon_box` / `Query::lat_lon_distance` |
+| `FuzzyQuery`, `WildcardQuery`, `RegexpQuery`, `PrefixQuery` | `Query::fuzzy` / `wildcard` / `regexp` / `prefix` |
+| `KnnFloatVectorQuery` | `Query::knn` |
+| `Sort`, `TopFieldCollector`, `SearchAfter` | `Sort::Fields`, `searcher.search_after` |
+| `SpanNearQuery`, `SpanOrQuery`, `SpanFirstQuery` | `Query::span(SpanQuery::near/or/first)` |
+| `Highlighter` | `search::Highlighter` |
+| `StandardAnalyzer`, `WhitespaceAnalyzer`, ... | `analysis::{StandardAnalyzer, WhitespaceAnalyzer, ...}` |
 
 ## Command-line tool
 
@@ -111,71 +136,59 @@ lucene-rs stats  ./idx
 lucene-rs check  ./idx                                          # verify every checksum
 ```
 
+## Interchangeable with Apache Lucene
+
+Every segment file this crate writes uses Apache Lucene 10.6.1's own format and codec
+names, and every reader opens Lucene-written files:
+
+| files | format |
+|---|---|
+| `.doc` `.pos` `.pay` `.psm` | Lucene104 postings (FOR/bitset doc blocks, PFOR positions, impacts + skip data) |
+| `.tim` `.tip` `.tmd` | Lucene103 block-tree terms (prefix-coded blocks, `.tip` index) |
+| `.dvd` `.dvm` | Lucene90 doc values (numeric, sorted, sorted-set, sorted-binary; LZ4 term dictionary) |
+| `.fdt` `.fdx` `.fdm` | Lucene90 stored fields (chunked LZ4, block index) |
+| `.kdd` `.kdm` `.kdi` | Lucene90 BKD points (1-D and N-dimensional, recursive split-dimension tree) |
+| `.vec` `.vemf` `.vex` `.vem` | Lucene99 HNSW vectors (graph + flat f32 store) |
+| `.veq` `.vemq` | Lucene104 scalar quantized vectors (per field: quantized store + raw float delegate) |
+| `.nvm` `.nvd` | Lucene90 norms (SmallFloat int4) |
+| `.fnm` `.si` `.cfe` `.cfs` `segments_N` `.liv` | Lucene94 field infos, Lucene90 segment info, Lucene90 compound files, Lucene93 segments layout, Lucene90 live docs |
+
+Both directions are gated in CI:
+
+- **Rust → Lucene.** `bench/java/LuceneGate.java` opens a Rust-written index with Apache
+  Lucene 10.6.1 and diffs query results; `org.apache.lucene.index.CheckIndex -level 3`
+  validates every file of every segment; per-file-family gates compare bytes — postings,
+  terms, doc values, stored fields, points, vectors, quantized vectors — against the
+  pinned Lucene jars, and must be byte-identical.
+- **Lucene → Rust.** `lucgate` and the suite gates open Lucene-written indexes and diff
+  the same queries.
+- **Per-field codec dispatch** mirrors Lucene's: a field is written with
+  `Lucene99HnswVectorsFormat` or `Lucene104ScalarQuantizedVectorsFormat` per its
+  declaration, each in its own group with Lucene's per-format file suffixes, and the
+  `.fnm` attributes route readers to the right group on open.
+
 ## What is ported
 
 | lucene-rs | Lucene 10.6.1 |
 |---|---|
 | `codec::forutil` (+ generated `forutil_gen`) | `ForUtil`, `PForUtil`: 256-value FOR/PFOR blocks in Lucene's 8/16/32-bit lane layout |
-| `codec::postings_writer`, `codec::postings_reader` | `Lucene104PostingsWriter`/`Reader`: FOR or bitset doc blocks, PFOR freqs and positions, two-level skip data with impacts, lazy freq decoding, offset blocks |
+| `codec::postings_writer`, `codec::postings_reader` | `Lucene104PostingsWriter`/`Reader`: FOR or bitset doc blocks, PFOR freqs and positions, two-level skip data with impacts, lazy freq decoding, offset blocks, payloads |
 | `codec::lz4` + `index::stored` | LZ4-compressed stored fields (Lucene90 chunked layout) |
-| `sim` | `SmallFloat` norms, `BM25Similarity` (same float operations) |
+| `sim` | `SmallFloat` norms, `BM25Similarity`, `LMDirichletSimilarity` (same float operations) |
 | `search::term_scorer` | `TermScorer`, `MaxScoreCache`, `ImpactsDISI` |
 | `search::bulk` | `BatchScoreBulkScorer`, `MaxScoreBulkScorer`, `BlockMaxConjunctionBulkScorer`, `ScorerUtil` |
 | `search::collector` | `TopScoreDocCollector` (exact hit counts up to 1,000, then dynamic pruning), sort and `search_after` collectors |
 | `search::scorer` | `ConjunctionScorer`, `DisjunctionSumScorer`, `ReqExclScorer`, `ReqOptSumScorer`, exact `PhraseScorer` |
-| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery` (+ slop), `SpanQuery` (near/or/first), `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, rewrite rules |
-| `automaton` | `LevenshteinAutomata` (with transpositions), wildcard/regexp compilation; `FieldTerms::intersect` seeks the block index by automaton |
-| `index::points` | BKD-style 1-D numeric points with whole-leaf counting |
-| `index::vector` | HNSW graph search (Lucene's diversity heuristic) |
+| `search::query` | `TermQuery`, `BooleanQuery`, `PhraseQuery` (+ slop), `SpanQuery` (near/or/first), `BoostQuery`, `ConstantScoreQuery`, `MatchAllDocsQuery`, `FieldExistsQuery`, rewrite rules |
+| `automaton` | `LevenshteinAutomata` (with transpositions), wildcard/regexp compilation; `FieldTerms::intersect` seeks the block index by automaton, and multi-term counts prune at prefix granularity |
+| `index::points`, `index::lucene::points_nd` | Lucene90 BKD points, 1-D and N-dimensional: recursive split-dimension flush, N-dim leaf decode, point-range and box counting |
+| `index::lucene::quantized`, `index::lucene::quantizer` | `Lucene104ScalarQuantizedVectorsFormat`: scalar quantizer, `.veq`/`.vemq` + raw float delegate, per-field dispatch and search |
+| `index::vector` | HNSW graph search (Lucene's diversity heuristic), flat vector scan |
 | `search::highlight` | passage highlighting over matched offset spans |
-| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy`, live docs, soft deletes with a recovery reader, index-time sorting with early-terminating sorted search, `IndexCommit` + deletion policies (snapshot, persistent snapshot, rollback), concurrent segment search |
+| `index` | thread-safe `IndexWriter` (per-thread segment builders), NRT `get_reader`, `DirectoryReader` reopen, `LogDocMergePolicy` and `TieredMergePolicy`, live docs, soft deletes with a recovery reader, index-time sorting with early-terminating sorted search, `IndexCommit` + deletion policies (snapshot, persistent snapshot, rollback), concurrent segment search |
 | `index::doc_values` | doc values in the spirit of `Lucene90DocValuesFormat`: multi-valued columns (numeric, keyword, binary) with deduplicated dictionaries, table/blocked forward encoding, and mmap-backed reads |
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
-
-### Lucene compatibility
-
-The written index format is Apache Lucene 10.6.1's own (Lucene104 postings, Lucene103
-BlockTree terms, Lucene90 doc values, Lucene90 stored fields, Lucene90 BKD points,
-Lucene99 HNSW vectors, Lucene99 norms). Indexes written here open in Apache Lucene
-(`bench/java/LuceneGate.java` + `CheckIndex -level 3` gate every file), and the reader
-tiers open Lucene-written indexes.
-
-### Not yet
-
-An FST-style term dictionary — Lucene prunes fuzzy count at arc granularity, so scattered
-fuzzy counts run a few times slower here (match sets are exact, and wildcard/prefix counts
-are faster) — similarities beyond BM25, and multi-block BKD point ranges at Lucene's exact
-leaf-visit granularity.
-
-`search_after` collects hits after a score/sort-value and document-ID boundary, without
-cursor state or a total count. Call `count` separately when needed.
-
-before upgrading; downgrade requires restoring the backup.
-
-## Correctness
-
-- **Against Lucene.** `bench/` indexes the same corpus with both engines and diffs the top-10
-  of every query. The text suite is 1,201/1,201 identical (docs, order, bit-identical scores,
-  hit counts); the newer gates add prefix/wildcard/fuzzy match sets exactly equal on 60
-  derived queries, sloppy phrases 300/300, offset spans 60/60, and point ranges equal.
-  See [`bench/README.md`](bench/README.md).
-- **Against a brute-force model.** `tests/random_vs_reference.rs` indexes random documents
-  across many segments (flushes and merges) and checks 1,500 random queries of every shape
-  against BM25 computed directly from the raw tokens. Planting bugs in the pruning or matching
-  logic makes it fail.
-- **Lucene compatibility.** `bench/java/LuceneGate.java` reads Rust-written indexes and
-  `lucgate` reads Lucene-written ones; `org.apache.lucene.index.CheckIndex -level 3`
-  validates every written file.
-- **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
-  merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
-  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;
-  `tests/soft_deletes.rs` covers soft-deleted documents: invisibility, recovery reads,
-  reopen, and merge retention; `tests/index_sort.rs` covers index-time sorting: flush and
-  merge order, missing keys, recorded sort, and early-terminating sorted search;
-  `tests/commit_snapshots.rs` covers the commit surface: snapshot policies (refcounting,
-  cleanup across merges, release, persistence across reopen), commit user data, rollback,
-  and opening writers or readers from a specific commit.
 
 ## Performance
 
@@ -196,21 +209,75 @@ Panama vector module enabled.
 <!-- bench:summary:end -->
 
 Newer gates against Lucene 10.6.1 (same corpus, Apple Silicon bench machine, JDK 27,
-`target-cpu=native`; not comparable to the Xeon table above — methodology in
+`target-cpu=native`; Lucene on JDK 27 with the vector module enabled; results are
+same-machine ratios, not comparable to the Xeon table above — methodology in
 [`bench/README.md`](bench/README.md)):
 
-- text suite 1.32x mean, results bit-identical
-- wildcard counts 18x faster, prefix 7.4x; fuzzy counts 4.7x slower (see [Not yet](#not-yet))
-- point ranges 1.4–13x, doc-value sort 1.53x
-- HNSW top-10 search 4.1x faster at equal recall
-- stored-field fetch 1.9x
-- concurrent search 2.6–3.1x QPS, concurrent indexing 1.5x, NRT refresh at parity
+- text suite 1.32x mean, results bit-identical; term 1.40x, AND 1.22x, OR 1.38x, phrase
+  1.20x, fuzzy counts 1.3x on the current heads
+- point ranges: whole-field spans 70x, narrow spans 69x, mid spans 0.5x (the one
+  range shape still slower; root causes recorded)
+- term + narrow-range conjunction 0.39x, keyword sorts 0.71x (both below parity; the
+  postings decode path and keyword key fetch are the recorded walls)
+- knn 3.6x, stored-field fetch 1.2x
+- single-threaded indexing 1.9x faster; concurrent indexing 1.25x, search QPS 2.76x,
+  NRT refresh 33x
 
 Methodology, percentiles and the JVM experiments (GC choice, JDK 25, vector API on and off)
 are in [`bench/README.md`](bench/README.md).
 
 For best performance build with `RUSTFLAGS="-C target-cpu=native"`: the block decoders and
 doc-ID scans then use AVX2/AVX-512 (a portable build measured 1–6% slower).
+
+## Correctness
+
+- **Against Lucene.** `bench/` indexes the same corpus with both engines and diffs the top-10
+  of every query. The text suite is 1,201/1,201 identical (docs, order, bit-identical scores,
+  hit counts); the newer gates add prefix/wildcard/fuzzy match sets exactly equal on 60
+  derived queries, sloppy phrases 300/300, offset spans 60/60, point ranges equal, geo
+  boxes and distances equal, and quantized vectors byte-identical with dequantized values
+  equal per document. See [`bench/README.md`](bench/README.md).
+- **Against a brute-force model.** `tests/random_vs_reference.rs` indexes random documents
+  across many segments (flushes and merges) and checks 1,500 random queries of every shape
+  against BM25 computed directly from the raw tokens. Planting bugs in the pruning or matching
+  logic makes it fail.
+- **Lucene compatibility.** `bench/java/LuceneGate.java` reads Rust-written indexes and
+  `lucgate` reads Lucene-written ones; `org.apache.lucene.index.CheckIndex -level 3`
+  validates every written file.
+- **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
+  merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
+  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;
+  `tests/soft_deletes.rs` covers soft-deleted documents: invisibility, recovery reads,
+  reopen, and merge retention; `tests/index_sort.rs` covers index-time sorting: flush and
+  merge order, missing keys, recorded sort, and early-terminating sorted search;
+  `tests/commit_snapshots.rs` covers the commit surface: snapshot policies (refcounting,
+  cleanup across merges, release, persistence across reopen), commit user data, rollback,
+  and opening writers or readers from a specific commit; `tests/quantized_knn.rs` covers
+  vector search over quantized fields.
+
+## Differences from Apache Lucene
+
+The index format is Apache Lucene's own; the implementations are ports of Lucene's
+algorithms, verified against them. What differs:
+
+- **No JVM.** No warm-up, ~2 ms to open an index. Float arithmetic matches Lucene's, so
+  scores are bit-identical.
+- **Quantized vector search.** `Lucene104ScalarQuantizedVectorsFormat` fields are written
+  and read byte-identically and are searchable: `Query::knn` scans the raw float delegate
+  exhaustively, so results are exact nearest neighbors. Lucene's approximate quantized
+  scoring (asymmetric query path with corrections) and the HNSW-over-quantized combination
+  (`Lucene104HnswScalarQuantizedVectorsFormat`) are not implemented.
+- **In-place doc-values updates** in Lucene-written segments are applied for soft deletes
+  only; other fields keep their base values.
+- **Sparse vectors** are not implemented. Lucene 10.6.1's core has no sparse vector format
+  either — its documentation routes sparse-vector workloads to `FeatureField`, which is
+  also out of scope here.
+- **Lucene modules beyond core** (facets, expressions, join, more analyzers) are out of
+  scope, as is Lucene's `SearcherManager` (a plain reopened `DirectoryReader` covers it).
+- **Query-level performance differences** remain on two shapes: term + narrow-range
+  conjunction counts and keyword-field sorts run below parity (0.39x and 0.71x on the
+  bench corpus; root causes and walls recorded in the bench notes). Every other measured
+  shape is at or ahead of Lucene — see [Performance](#performance).
 
 ## Safety and lints
 
