@@ -1039,6 +1039,86 @@ mod tests {
     }
 
     #[test]
+    fn ngram_breaks_when_the_term_is_shorter_than_min() {
+        let f = NGramFilter::new(3, 5);
+        assert_eq!(f.apply(vec![("ab".into(), 1, 0, 2)]).len(), 0);
+        // a longer term still produces grams
+        let out = f.apply(vec![("abcd".into(), 1, 0, 4)]);
+        // n ascends to the term length: 3-grams then the whole term
+        assert_eq!(
+            out.iter().map(|(t, _, _, _)| t.clone()).collect::<Vec<_>>(),
+            vec!["abc", "bcd", "abcd"]
+        );
+    }
+
+    #[test]
+    fn word_delimiter_catenate_variants_and_default() {
+        // catenate_words: the alphabetic pieces joined — only when numeric
+        // pieces intervene (words != joined); "Wi-Fi" pieces join to the same
+        // "WiFi" so nothing extra is emitted
+        let f = WordDelimiterFilter::new().catenate_words();
+        let out = f.apply(vec![("Wi-Fi".into(), 1, 0, 5)]);
+        assert!(!out.contains(&("WiFi".to_string(), 1, 0, 5)));
+        let out = f.apply(vec![("Wi-Fi-42".into(), 1, 0, 8)]);
+        assert!(out.contains(&("WiFi".to_string(), 1, 0, 8)));
+        // catenate_numbers: the numeric pieces joined
+        let f = WordDelimiterFilter::new().catenate_numbers();
+        let out = f.apply(vec![("v-42x9".into(), 1, 0, 6)]);
+        // pieces: v, 42, x, 9 — numeric join "429" (len 2 > 1) emitted
+        assert!(out.contains(&("429".to_string(), 1, 0, 6)));
+        // Default impl = new()
+        let f = WordDelimiterFilter::default();
+        let out = f.apply(vec![("a-b".into(), 1, 0, 3)]);
+        assert_eq!(
+            out.iter().map(|(t, _, _, _)| t.clone()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn word_delimiter_char_classes_split() {
+        // unicode letters take the Other class (no split inside); non-listed
+        // punctuation takes the Delimiter class
+        let pieces = split_word_delimiters("café-bar");
+        assert_eq!(pieces, vec!["café", "bar"]);
+        let pieces = split_word_delimiters("a_b.c'd");
+        assert_eq!(pieces, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn minhash_empty_stream_and_padding() {
+        // an empty stream returns as-is
+        let f = MinHashFilter::new(2, 3, false);
+        assert_eq!(f.apply(Vec::new()).len(), 0);
+        // with_padding pads short streams to the bucket count
+        let f = MinHashFilter::new(2, 4, true);
+        let tokens = toks("alpha beta");
+        let out = f.apply(tokens);
+        // one window + three padded buckets = 4 outputs
+        assert_eq!(out.len(), 4);
+        // without padding, a stream shorter than the shingle length yields no
+        // windows: every bucket pads with the MINHASH_NONE token
+        let f = MinHashFilter::new(2, 3, false);
+        let tokens = toks("alpha");
+        let out = f.apply(tokens);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|(t, _, _, _)| t.ends_with("MINHASH_NONE")));
+    }
+
+    #[test]
+    fn html_strips_unterminated_constructs() {
+        let f = HtmlStripCharFilter;
+        // unterminated comment drops the rest
+        assert_eq!(f.filter("keep <!-- never closed"), "keep ");
+        // unterminated script body drops the rest
+        assert_eq!(f.filter("keep <script>never closed"), "keep ");
+        // unterminated tag drops the rest
+        assert_eq!(f.filter("keep <a"), "keep ");
+        // unterminated style body drops the rest
+        assert_eq!(f.filter("keep <style>x{}"), "keep ");
+    }
+
+    #[test]
     fn html_strips_tags_and_script_bodies() {
         let f = HtmlStripCharFilter;
         assert_eq!(f.filter("<b>bold</b> text"), "bold text");
