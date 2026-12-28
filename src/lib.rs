@@ -70,6 +70,7 @@ pub mod codec;
 pub mod document;
 mod error;
 pub mod index;
+pub mod ml;
 mod num;
 mod pool;
 pub mod queryparser;
