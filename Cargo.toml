@@ -17,6 +17,7 @@ memmap2 = "0.9.11"
 rustc-hash = "2.1.3"
 serde_json = { version = "1.0.151", optional = true }
 unicode-segmentation = "1.13.3"
+regex = "1.11"
 
 [workspace]
 members = [".", "bench/rust"]
