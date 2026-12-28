@@ -1000,13 +1000,25 @@ impl LuceneSegmentData {
         };
         let stored = LuceneStoredReader::open(&files, &si.id, si.max_doc)?;
         let dv = LuceneDvReader::open(&files, &si.id, &dv_suffix(0), &info.fields, si.max_doc)?;
-        // points have no per-format suffix; vectors ride the per-field one
+        // points have no per-format suffix; vectors ride the per-field one —
+        // the HNSW group for plain fields, the quantized format's raw-float
+        // delegate for quantized fields (both are Lucene99 flat layouts)
         let points = points_reader::LucenePointsReader::open(&files, &si.id)?;
-        let vectors = vectors_reader::LuceneVectorsReader::open(
+        let mut vectors = vectors_reader::LuceneVectorsReader::open(
             &files,
             &si.id,
             &crate::index::lucene::vectors::vectors_suffix(0),
         )?;
+        if let Some(quant) = vectors_reader::LuceneVectorsReader::open(
+            &files,
+            &si.id,
+            &crate::index::lucene::quantized::quantized_suffix(0),
+        )? {
+            match &mut vectors {
+                Some(v) => v.fields.extend(quant.fields),
+                None => vectors = Some(quant),
+            }
+        }
         Ok((
             info,
             Self {

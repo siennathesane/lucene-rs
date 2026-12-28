@@ -582,7 +582,7 @@ fn vector_files(
     if !quantized.is_empty() {
         // the group suffix embeds the format name; Lucene numbers suffixes per
         // format name, so the quantized group starts at 0 like the HNSW group
-        let suffix = format!("{}_0", crate::index::lucene::quantized::QUANT_FORMAT);
+        let suffix = crate::index::lucene::quantized::quantized_suffix(0);
         // Lucene104ScalarQuantizedVectorsFormat pairs the quantized .veq/.vemq
         // with a raw float delegate (Lucene99FlatVectorsFormat) under the same
         // suffix for exact rescoring
