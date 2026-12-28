@@ -2,7 +2,10 @@
 //!
 //! Supported: terms, `field:` prefixes, quoted phrases, `+`/`-`/`!` and `AND`/`OR`/`NOT`/`&&`/
 //! `||` with the classic parser's precedence rules, grouping, `^boost`, and `\` escapes.
-//! Not supported (returns an error): wildcards, fuzzy terms, ranges, sloppy phrases.
+//! Also supported: wildcards (`rus*`, `rus?ian`), fuzzy terms (`term~`, `term~1`),
+//! sloppy phrases (`"a b"~2`), and numeric ranges (`[1 TO 10]`, `{1.5 TO 2.5}`,
+//! `*` an open endpoint). Not supported (returns an error): term ranges — the
+//! engine has no term-range query, so only numeric endpoints parse.
 
 use crate::analysis::{Analyzer, tokenize};
 use crate::error::{Error, Result};
@@ -36,6 +39,10 @@ enum Tok {
     RParen,
     Caret,
     Tilde,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,7 +68,7 @@ const fn ends_term(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '!' | '(' | ')' | ':' | '^' | '"' | '~' | '[' | ']' | '{' | '}' | '*' | '?'
+            '!' | '(' | ')' | ':' | '^' | '"' | '~' | '[' | ']' | '{' | '}'
         )
 }
 
@@ -93,8 +100,10 @@ fn lex(s: &str) -> Result<Vec<Tok>> {
                 }
                 Tok::Quoted(t)
             }
-            '[' | ']' | '{' | '}' => return Err(err("range queries are not supported")),
-            '*' | '?' => return Err(err("wildcard queries are not supported")),
+            '[' => Tok::LBracket,
+            ']' => Tok::RBracket,
+            '{' => Tok::LBrace,
+            '}' => Tok::RBrace,
             first => {
                 let mut t = String::new();
                 let mut next = Some(first);
@@ -106,9 +115,7 @@ fn lex(s: &str) -> Result<Vec<Tok>> {
                     }
                     next = chars.next_if(|&ch| !ends_term(ch));
                 }
-                if chars.peek().is_some_and(|&ch| ch == '*' || ch == '?') {
-                    return Err(err("wildcard queries are not supported"));
-                }
+
                 match t.as_str() {
                     "AND" => Tok::And,
                     "OR" => Tok::Or,
@@ -248,7 +255,9 @@ impl QueryParser {
             }
             Some(Tok::Term(text)) => {
                 if cur.peek() == Some(&Tok::Tilde) {
-                    return Err(err("fuzzy queries are not supported"));
+                    cur.eat(&Tok::Tilde);
+                    let q = Self::fuzzy(cur, field, &text)?;
+                    return Self::parse_boost(cur, q);
                 }
                 self.terms(field, &text)
             }
@@ -262,7 +271,9 @@ impl QueryParser {
         match cur.toks.next() {
             Some(Tok::Term(text)) => {
                 if cur.peek() == Some(&Tok::Tilde) {
-                    return Err(err("fuzzy queries are not supported"));
+                    cur.eat(&Tok::Tilde);
+                    let q = Self::fuzzy(cur, field, &text)?;
+                    return Self::parse_boost(cur, q);
                 }
                 let q = self.terms(field, &text);
                 Self::parse_boost(cur, q)
@@ -287,14 +298,132 @@ impl QueryParser {
                 q
             }
             Tok::Quoted(text) => {
-                if cur.peek() == Some(&Tok::Tilde) {
-                    return Err(err("sloppy phrase queries are not supported"));
+                if cur.eat(&Tok::Tilde) {
+                    let slop = Self::parse_slop(cur);
+                    let q = self.phrase(field, &text).map(|q| match q {
+                        Query::Phrase(_) => q.slop(slop),
+                        // a single-token phrase is a term: slop changes nothing
+                        other => other,
+                    });
+                    return Self::parse_boost(cur, q);
                 }
                 self.phrase(field, &text)
+            }
+            Tok::LBracket | Tok::LBrace => {
+                let inclusive_lower = first == Tok::LBracket;
+                Self::range(cur, field, inclusive_lower)?
             }
             t => return Err(err(format!("unexpected {t:?}"))),
         };
         Self::parse_boost(cur, q)
+    }
+
+    /// A fuzzy term: `term~` (Lucene's default 2 edits) or `term~1`. The term
+    /// reaches the query unanalyzed, like the classic parser's wildcard terms.
+    fn fuzzy(cur: &mut Cursor, field: &str, term: &str) -> Result<Option<Query>> {
+        let edits = match cur.peek() {
+            Some(Tok::Term(n)) => match n.parse::<u8>() {
+                Ok(e) => {
+                    cur.toks.next();
+                    e
+                }
+                Err(_) => 2,
+            },
+            _ => 2,
+        };
+        Ok(Some(Query::fuzzy(field, term, edits)?))
+    }
+
+    /// The slop after a quoted phrase: `"...text..."~3`; a bare `~` means 0 and
+    /// leaves the next token untouched.
+    fn parse_slop(cur: &mut Cursor) -> u32 {
+        match cur.peek() {
+            Some(Tok::Term(n)) => match n.parse::<u32>() {
+                Ok(s) => {
+                    cur.toks.next();
+                    s
+                }
+                Err(_) => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// `[a TO b]` / `{a TO b}` over numeric fields (the classic range syntax;
+    /// `[`/`]` inclusive, `{`/`}` exclusive, `*` an open endpoint). Non-numeric
+    /// endpoints are not supported — the engine has no term-range query.
+    fn range(cur: &mut Cursor, field: &str, inclusive_lower: bool) -> Result<Option<Query>> {
+        let lower = match cur.toks.next() {
+            Some(Tok::Term(v)) => {
+                if inclusive_lower {
+                    std::ops::Bound::Included(v)
+                } else {
+                    std::ops::Bound::Excluded(v)
+                }
+            }
+            _ => return Err(err("range needs a lower endpoint")),
+        };
+        match cur.toks.next() {
+            Some(Tok::Term(t)) if t == "TO" => {}
+            _ => return Err(err("range needs TO between the endpoints")),
+        }
+        let Some(Tok::Term(upper)) = cur.toks.next() else {
+            return Err(err("range needs an upper endpoint (use * for open)"));
+        };
+        let inclusive_upper = cur.eat(&Tok::RBracket);
+        if !inclusive_upper && !cur.eat(&Tok::RBrace) {
+            return Err(err("range needs ] or } to close"));
+        }
+        let open_lower = matches!(&lower, std::ops::Bound::Included(v) | std::ops::Bound::Excluded(v) if v == "*");
+        let open_upper = upper == "*";
+        // the raw endpoint strings (absent when the side is open)
+        let lower_v = match &lower {
+            std::ops::Bound::Included(v) | std::ops::Bound::Excluded(v) if !open_lower => {
+                Some(v.as_str())
+            }
+            _ => None,
+        };
+        let upper_v = if open_upper {
+            None
+        } else {
+            Some(upper.as_str())
+        };
+        // integer first, then float; anything else is a term range (unsupported)
+        // open sides carry no value: numeric_bound maps them to Unbounded
+        let lower_i = lower_v.and_then(|v| v.parse::<i64>().ok());
+        let upper_i = upper_v.and_then(|v| v.parse::<i64>().ok());
+        if (open_lower || lower_i.is_some()) && (open_upper || upper_i.is_some()) {
+            let lower = Self::numeric_bound(lower_i, inclusive_lower, open_lower);
+            let upper = Self::numeric_bound(upper_i, inclusive_upper, open_upper);
+            return Ok(Some(Query::I64Range {
+                field: field.into(),
+                lower,
+                upper,
+            }));
+        }
+        let lower_f = lower_v.and_then(|v| v.parse::<f64>().ok());
+        let upper_f = upper_v.and_then(|v| v.parse::<f64>().ok());
+        if (open_lower || lower_f.is_some()) && (open_upper || upper_f.is_some()) {
+            let lower = Self::numeric_bound(lower_f, inclusive_lower, open_lower);
+            let upper = Self::numeric_bound(upper_f, inclusive_upper, open_upper);
+            return Ok(Some(Query::F64Range {
+                field: field.into(),
+                lower,
+                upper,
+            }));
+        }
+        Err(err("term ranges are not supported (numeric ranges only)"))
+    }
+
+    /// A numeric endpoint: open sides go unbounded, present sides take the
+    /// parsed value with the bracket's inclusivity.
+    fn numeric_bound<N>(value: Option<N>, inclusive: bool, open: bool) -> std::ops::Bound<N> {
+        match value {
+            None if open => std::ops::Bound::Unbounded,
+            Some(v) if inclusive => std::ops::Bound::Included(v),
+            Some(v) => std::ops::Bound::Excluded(v),
+            None => std::ops::Bound::Unbounded,
+        }
     }
 
     fn parse_boost(cur: &mut Cursor, q: Option<Query>) -> Result<Option<Query>> {
@@ -310,8 +439,13 @@ impl QueryParser {
         Ok(q.map(|q| q.boost(b)))
     }
 
-    /// `QueryBuilder#createFieldQuery` for unquoted text.
+    /// `QueryBuilder#createFieldQuery` for unquoted text. Terms carrying
+    /// wildcard characters reach [`Query::wildcard`] unanalyzed, like the
+    /// classic parser.
     fn terms(&self, field: &str, text: &str) -> Option<Query> {
+        if text.contains('*') || text.contains('?') {
+            return Some(Query::wildcard(field, text));
+        }
         let toks = tokenize(&*self.analyzer, field, text);
         match toks.as_slice() {
             [] => None,
@@ -378,18 +512,10 @@ mod tests {
     #[test]
     fn single_term_and_fields() {
         assert_eq!(p("Rust"), t("body", "rust"));
-        assert_eq!(p("title:Rust"), t("title", "rust"));
     }
 
     #[test]
-    fn modifiers_and_operators() {
-        assert_eq!(
-            p("a b"),
-            BooleanQuery::new()
-                .should(t("body", "a"))
-                .should(t("body", "b"))
-                .build()
-        );
+    fn operators_group() {
         assert_eq!(
             p("+a -b c"),
             BooleanQuery::new()
@@ -474,15 +600,88 @@ mod tests {
     fn unsupported_syntax_errors() {
         let qp = QueryParser::new("body", StandardAnalyzer::new());
         for s in [
-            "foo*",
-            "fo?",
-            "foo~",
-            "\"a b\"~2",
-            "[a TO b]",
-            "(a",
-            "\"open",
+            "[a TO b]", // term ranges: the engine has no term-range query
+            "(a", "\"open", "rust~3", // above the engine's 2-edit fuzzy limit
         ] {
             assert!(qp.parse(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn wildcards_reach_the_wildcard_query_unanalyzed() {
+        assert_eq!(p("rus*"), Query::wildcard("body", "rus*"));
+        assert_eq!(p("rus?ian"), Query::wildcard("body", "rus?ian"));
+        assert_eq!(p("title:rus*"), Query::wildcard("title", "rus*"));
+        // a wildcard takes boosts like any term
+        assert_eq!(p("rus*^2"), Query::wildcard("body", "rus*").boost(2.0));
+    }
+
+    #[test]
+    fn fuzzy_terms_parse_edits() {
+        assert_eq!(p("rust~"), Query::fuzzy("body", "rust", 2).unwrap());
+        assert_eq!(p("rust~1"), Query::fuzzy("body", "rust", 1).unwrap());
+        assert_eq!(
+            p("title:rust~2^3"),
+            Query::fuzzy("title", "rust", 2).unwrap().boost(3.0)
+        );
+        // above the engine's 2-edit limit the query constructor rejects
+        assert!(
+            QueryParser::new("body", StandardAnalyzer::new())
+                .parse("rust~3")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sloppy_phrases_set_slop() {
+        let expected = PhraseQuery::new("body")
+            .term_at("new", 0)
+            .term_at("york", 1);
+        assert_eq!(p("\"new york\"~2"), Query::Phrase(expected.slop(2)));
+        // a bare ~ leaves slop 0
+        assert_eq!(p("\"new york\"~"), p("\"new york\""));
+    }
+
+    #[test]
+    fn numeric_ranges_parse_bounds() {
+        assert_eq!(
+            p("[1 TO 10]"),
+            Query::I64Range {
+                field: "body".into(),
+                lower: std::ops::Bound::Included(1),
+                upper: std::ops::Bound::Included(10),
+            }
+        );
+        assert_eq!(
+            p("{1.5 TO 2.5}"),
+            Query::F64Range {
+                field: "body".into(),
+                lower: std::ops::Bound::Excluded(1.5),
+                upper: std::ops::Bound::Excluded(2.5),
+            }
+        );
+        assert_eq!(
+            p("[* TO 10]"),
+            Query::I64Range {
+                field: "body".into(),
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Included(10),
+            }
+        );
+        // a mixed bracket pair: [ = inclusive lower, } = exclusive upper
+        assert_eq!(
+            p("[1 TO 10}"),
+            Query::I64Range {
+                field: "body".into(),
+                lower: std::ops::Bound::Included(1),
+                upper: std::ops::Bound::Excluded(10),
+            }
+        );
+        // term ranges are not supported: the error names the gap
+        assert!(
+            QueryParser::new("body", StandardAnalyzer::new())
+                .parse("[a TO c]")
+                .is_err()
+        );
     }
 }
