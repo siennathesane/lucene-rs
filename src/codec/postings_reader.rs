@@ -683,9 +683,21 @@ impl<'a> PostingsEnum<'a> {
     #[must_use]
     pub fn count_intersect(&mut self, wanted: &[u64], live_words: Option<&[u64]>) -> u64 {
         let mut total = 0u64;
+        let mut block_index = 0usize;
         while self.doc_count_left > 0 {
             if self.doc_count_left >= BLOCK {
+                // a level-1 skip entry precedes every 32-block group; terms
+                // under one group carry no entries at all (the enum marks that
+                // with level1_last_doc_id == NO_MORE_DOCS — calling the skip
+                // walk then would poison the block boundaries)
+                if block_index.is_multiple_of(LEVEL1_FACTOR)
+                    && self.level1_last_doc_id != NO_MORE_DOCS
+                {
+                    self.skip_level1_to(self.level0_last_doc_id + 1);
+                }
+                self.prev_doc_id = self.level0_last_doc_id;
                 self.do_move_to_next_level0_block();
+                block_index += 1;
             } else {
                 self.refill_remainder();
             }
@@ -1237,6 +1249,27 @@ mod tests {
         let (image, meta) = write_docs_term(&docs);
         let wanted = want(docs.iter().copied().filter(|d| d % 32 == 0));
         assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 128);
+    }
+
+    #[test]
+    fn count_intersect_crosses_level1_skip_entries() {
+        // 9000 consecutive docs: 35 full blocks — a level-1 entry precedes
+        // block 0 and block 32, and the walk must consume both
+        let docs: Vec<u32> = (0..9000).collect();
+        let (image, meta) = write_docs_term(&docs);
+        let wanted = want((0..9000u32).step_by(2));
+        assert_eq!(
+            enum_over(&image, &meta).count_intersect(&wanted, None),
+            4500
+        );
+        let wanted = want(0..9000u32);
+        assert_eq!(
+            enum_over(&image, &meta).count_intersect(&wanted, None),
+            9000
+        );
+        // nothing wanted: every block still walks (and the skips parse)
+        let wanted = want((10_000..19_000u32).collect::<Vec<u32>>());
+        assert_eq!(enum_over(&image, &meta).count_intersect(&wanted, None), 0);
     }
 
     #[test]
