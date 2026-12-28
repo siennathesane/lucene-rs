@@ -1029,6 +1029,16 @@ mod tests {
     }
 
     #[test]
+    fn ascii_folding_table_folds_every_mapped_char_to_ascii() {
+        // every char the table maps must fold to pure ASCII; the whole-table
+        // sweep covers each arm
+        let mapped = "àáâãåāăąȧäÀÁÂÃÅĀĂĄȦÄæÆçćĉċčÇĆĈĊČďđĎĐèéêëēĕėęěÈÉÊËĒĔĖĘĚĝğġģĜĞĠĢĥħĤĦìíîïĩīĭįıÌÍÎÏĨĪĬĮİĵĴķĶĺļľłĹĻĽŁñńņňÑŃŅŇòóôõöøōŏőÒÓÔÕÖØŌŎŐœŒŕŗřŔŖŘßśŝşšŚŜŞŠţťŧŢŤŦùúûüũūŭůűųÙÚÛÜŨŪŬŮŰŲŵŴýÿŷÝŸŶźżžŹŻŽ";
+        let folded = fold_to_ascii(mapped);
+        assert!(folded.is_ascii(), "{folded}");
+        assert!(folded.len() >= mapped.chars().count());
+    }
+
+    #[test]
     fn html_strips_tags_and_script_bodies() {
         let f = HtmlStripCharFilter;
         assert_eq!(f.filter("<b>bold</b> text"), "bold text");

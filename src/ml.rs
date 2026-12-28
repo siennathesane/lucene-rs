@@ -311,6 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn f64_doc_values_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        for f in [2.5f64, 7.5] {
+            let d = Document::new()
+                .with(Field::text("body", "a", Store::No))
+                .with(Field::numeric_f64("f", f, Store::No));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+        let s = crate::IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let stats = doc_values_stats(s.reader(), "f").unwrap();
+        assert_eq!(stats.count, 2);
+        assert_eq!(stats.min, Some(2.5));
+        assert_eq!(stats.max, Some(7.5));
+        assert_eq!(stats.mean, Some(5.0));
+    }
+
+    #[test]
     fn missing_values_count_into_missing() {
         let dir = tempfile::tempdir().unwrap();
         let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();

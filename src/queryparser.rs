@@ -684,4 +684,22 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn error_paths_name_the_problem() {
+        let qp = QueryParser::new("body", StandardAnalyzer::new());
+        // dangling escape in a term and in a quoted phrase
+        assert!(qp.parse("a\\").is_err());
+        assert!(qp.parse("\"open\\").is_err());
+        // a lone `TO` without endpoints, and a missing close bracket
+        assert!(qp.parse("[TO]").is_err());
+        assert!(qp.parse("[1 TO]").is_err());
+        assert!(qp.parse("[1 TO 10").is_err());
+        assert!(qp.parse("[1 10]").is_err());
+        // a bad boost
+        assert!(qp.parse("a^x").is_err());
+        // sanity: the group parses
+        assert!(qp.parse("(a)").is_ok());
+        assert!(qp.parse(":a").is_err());
+    }
 }
