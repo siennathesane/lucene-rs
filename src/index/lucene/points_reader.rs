@@ -73,6 +73,12 @@ impl PointsField {
             return u64::from(self.num_docs);
         }
         let (lo, hi) = self.matching_slice(lower, upper);
+        // Lucene's 1-D fast path (PointRangeQuery.count): on a single-valued
+        // field the matching points ARE the matching documents — the slice
+        // length is the answer and no dedup pass decodes anything
+        if self.count == u64::from(self.num_docs) {
+            return u64::try_from(hi - lo).unwrap_or(u64::MAX);
+        }
         // points are value-sorted, so the matching slice is contiguous: binary
         // search its ends, then count distinct documents over it with a bitset
         let slice = &self.points[lo..hi];
@@ -1016,5 +1022,62 @@ mod nd_tests {
             let want = expected_in_box(lo, hi);
             assert_eq!(got, want, "box {lo:?}..{hi:?} after merge");
         }
+    }
+}
+
+#[cfg(test)]
+mod count_range_tests {
+    use super::*;
+
+    fn field(pairs: &[(u64, u32)], num_docs: u32) -> PointsField {
+        let mut points = pairs.to_vec();
+        points.sort_unstable();
+        PointsField {
+            count: u64::try_from(points.len()).unwrap_or(u64::MAX),
+            num_docs,
+            min: points.first().map_or(0, |(v, _)| *v),
+            max: points.last().map_or(0, |(v, _)| *v),
+            points,
+        }
+    }
+
+    fn band(lo: u64, hi: u64) -> (Bound<u64>, Bound<u64>) {
+        (Bound::Included(lo), Bound::Included(hi))
+    }
+
+    #[test]
+    fn single_valued_counts_the_slice_without_dedup() {
+        let f = field(&[(10, 0), (20, 1), (30, 2), (40, 3), (50, 4)], 5);
+        let (lo, hi) = band(20, 40);
+        assert_eq!(f.count_range(&lo, &hi), 3);
+        // an open bound excludes its edge value
+        let (lo, hi) = (Bound::Excluded(20), Bound::Included(40));
+        assert_eq!(f.count_range(&lo, &hi), 2);
+        // an empty band is zero
+        let (lo, hi) = band(21, 22);
+        assert_eq!(f.count_range(&lo, &hi), 0);
+    }
+
+    #[test]
+    fn multi_valued_dedups_documents() {
+        // doc 0 carries two in-band values: the count is documents, not points
+        let f = field(&[(20, 0), (22, 0), (30, 1), (40, 2)], 3);
+        let (lo, hi) = band(20, 40);
+        assert_eq!(f.count_range(&lo, &hi), 3);
+    }
+
+    #[test]
+    fn field_covering_bounds_take_the_metadata_count() {
+        let f = field(&[(10, 0), (20, 1), (30, 2)], 3);
+        let (lo, hi) = band(0, 100);
+        assert_eq!(f.count_range(&lo, &hi), 3);
+    }
+
+    #[test]
+    fn sparse_fields_count_only_docs_with_points() {
+        // 2 docs of a 5-doc segment carry points; max_doc is irrelevant here
+        let f = field(&[(7, 2), (9, 4)], 2);
+        let (lo, hi) = band(8, 100);
+        assert_eq!(f.count_range(&lo, &hi), 1);
     }
 }
