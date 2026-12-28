@@ -30,6 +30,8 @@ pub const ENGLISH_STOP_WORDS: &[&str] = &[
 ];
 
 /// Produces the terms of a field value.
+pub mod filters;
+
 pub trait Analyzer: Send + Sync {
     /// Calls `sink(term, position_increment, start_offset, end_offset)` for every token, in
     /// order. The first token of a value normally has increment 1; removed tokens (stop
