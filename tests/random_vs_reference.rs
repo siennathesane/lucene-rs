@@ -256,6 +256,28 @@ impl Reference {
                 .iter()
                 .any(|tok| terms.iter().any(|t| t.as_slice() == tok.as_bytes()))
                 .then(|| f64::from(boost)),
+            Query::Synonym(s) => {
+                // the pseudo-term: df = max of the terms' dfs, freq = sum of the
+                // boosted per-term frequencies (BM25 over the pseudo stats)
+                let toks = field_tokens(d, &s.field);
+                let mut freq = 0f32;
+                let mut max_df = 0u64;
+                for (t, b) in &s.terms {
+                    let tf = toks.iter().filter(|x| x.as_bytes() == t.as_slice()).count() as u32;
+                    freq = b.mul_add(tf as f32, freq);
+                    max_df = max_df.max(self.df(&s.field, std::str::from_utf8(t).unwrap()));
+                }
+                if freq <= 0.0 || max_df == 0 {
+                    return None;
+                }
+                let (doc_count, ttf) = self.stats(&s.field);
+                let sim = Bm25::new(
+                    boost,
+                    lucene_rs::sim::idf(max_df, doc_count),
+                    lucene_rs::sim::avg_field_length(ttf, doc_count),
+                );
+                Some(f64::from(sim.score(freq, int_to_byte4(toks.len() as u32))))
+            }
             Query::NGramPhrase { phrase, .. } => {
                 // the engine rewrites the n-gram phrase to its phrase; the match
                 // set and scores are identical

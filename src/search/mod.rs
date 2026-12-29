@@ -18,7 +18,7 @@ mod term_scorer;
 mod util;
 
 pub use highlight::{HighlightPassage, Highlighter};
-pub use query::{BooleanQuery, Occur, PhraseQuery, Query};
+pub use query::{BooleanQuery, Occur, PhraseQuery, Query, SynonymQuery};
 pub use searcher::SimilarityConfig;
 pub use searcher::{
     IndexSearcher, ScoreDoc, TOTAL_HITS_THRESHOLD, TopDocs, TotalHits, TotalHitsRelation,

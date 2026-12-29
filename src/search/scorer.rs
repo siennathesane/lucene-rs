@@ -382,6 +382,74 @@ impl Scorer for ConstantScorer<'_> {
     }
 }
 
+/// Lucene's `SynonymQuery.SynonymScorer`: the union of the synonym terms'
+/// postings; a document's frequency is the sum of the boosted per-term
+/// frequencies, scored as one pseudo-term (df = max of the terms' dfs).
+pub struct SynonymScorer<'a> {
+    postings: Vec<(Box<PostingsEnum<'a>>, f32)>,
+    sim: crate::search::searcher::SimWeight,
+    norms: Option<&'a [u8]>,
+    doc: i32,
+}
+
+impl<'a> SynonymScorer<'a> {
+    pub const fn new(
+        postings: Vec<(Box<PostingsEnum<'a>>, f32)>,
+        sim: crate::search::searcher::SimWeight,
+        norms: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            postings,
+            sim,
+            norms,
+            doc: -1,
+        }
+    }
+
+    fn norm(&self, doc: i32) -> u8 {
+        self.norms.map_or(1, |n| n[doc as usize])
+    }
+
+    /// Advance every posting to `target` and return the smallest doc reached.
+    fn sync(&mut self, target: i32) -> i32 {
+        let mut min = NO_MORE_DOCS;
+        for (p, _) in &mut self.postings {
+            if p.doc_id() < target {
+                p.advance(target);
+            }
+            min = min.min(p.doc_id());
+        }
+        min
+    }
+}
+
+impl Scorer for SynonymScorer<'_> {
+    fn doc_id(&self) -> i32 {
+        self.doc
+    }
+    fn next_doc(&mut self) -> i32 {
+        let target = self.doc.saturating_add(1);
+        self.doc = self.sync(target);
+        self.doc
+    }
+    fn advance(&mut self, target: i32) -> i32 {
+        self.doc = self.sync(target.max(self.doc.saturating_add(1)));
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        let mut freq = 0f32;
+        for (p, boost) in &mut self.postings {
+            if p.doc_id() == self.doc {
+                freq = boost.mul_add(p.freq() as f32, freq);
+            }
+        }
+        self.sim.score(freq, self.norm(self.doc))
+    }
+    fn cost(&self) -> i64 {
+        self.postings.iter().map(|(p, _)| p.cost()).sum::<i64>()
+    }
+}
+
 /// Exact phrase: a conjunction over the terms' postings, confirmed by position matching.
 /// The phrase frequency (number of match start positions) is scored with BM25 using the sum
 /// of the terms' idf, like Lucene.

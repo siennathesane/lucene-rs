@@ -4,6 +4,8 @@
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
     clippy::many_single_char_names,
     clippy::similar_names
 )]
@@ -175,6 +177,81 @@ fn ngram_phrase_rewrites_to_the_sparse_phrase() {
     // non-optimizable: slop > 0 falls back to the phrase's own rewrite
     let q = Query::ngram_phrase(2, lucene_rs::PhraseQuery::new("body").slop(1).term("one"));
     assert_eq!(q.rewrite(), Query::term("body", "one"));
+}
+
+#[test]
+fn synonym_matches_the_union_and_scores_the_pseudo_term() {
+    let (_d, s) = build(&["quick fast dog", "quick dog", "lazy dog", "fast car"]);
+    let q = lucene_rs::SynonymQuery::new("body")
+        .add_term("quick")
+        .add_term("fast")
+        .build();
+    // the union of the terms' docs
+    assert_eq!(
+        sort(ids(&s, &q)),
+        ["0", "1", "3"].map(String::from).to_vec()
+    );
+    // count is the exact doc count (Lucene walks the scorer, not a df sum)
+    assert_eq!(s.count(&q).unwrap(), 3);
+    // the score formula: freq = sum of the per-term frequencies, idf from the
+    // MAX of the terms' dfs
+    let hits = s.search(&q, 10).unwrap().score_docs;
+    let c = s.reader().collection_stats("body").unwrap();
+    let sim = lucene_rs::sim::Bm25::new(
+        1.0,
+        lucene_rs::sim::idf(2, c.doc_count), // df(quick) = 2, df(fast) = 2 -> max 2
+        lucene_rs::sim::avg_field_length(c.sum_total_term_freq, c.doc_count),
+    );
+    // doc 0 has quick+fast (freq 2), doc 1 quick only, doc 3 fast only
+    let freq0: f32 = ["quick", "fast", "dog"]
+        .iter()
+        .filter(|t| **t == "quick" || **t == "fast")
+        .count() as f32;
+    let expected0 = sim.score(freq0, lucene_rs::sim::int_to_byte4(3));
+    let hit0 = hits
+        .iter()
+        .find(|h| s.doc(h.doc).unwrap().get_str("id") == Some("0"))
+        .expect("doc 0 in the union");
+    assert_eq!(hit0.score, expected0, "doc 0 scores the summed freq");
+}
+
+#[test]
+fn synonym_boost_scales_the_frequency() {
+    let (_d, s) = build(&["quick fast dog", "quick dog"]);
+    let q = lucene_rs::SynonymQuery::new("body")
+        .add_term("quick")
+        .add_term_boosted("fast", 0.5)
+        .unwrap()
+        .build();
+    // doc 0: quick(1) + 0.5*fast(1) = freq 1.5; doc 1: quick(1) = freq 1
+    let hits = s.search(&q, 10).unwrap().score_docs;
+    assert_eq!(hits.len(), 2);
+    // rewrite: a single unboosted term collapses to a term query
+    let single = lucene_rs::SynonymQuery::new("body")
+        .add_term("quick")
+        .build();
+    assert_eq!(single.rewrite(), Query::term("body", "quick"));
+    // an empty synonym set matches nothing
+    assert_eq!(
+        lucene_rs::SynonymQuery::new("body").build().rewrite(),
+        Query::MatchNone
+    );
+    // the boost validation matches Lucene's
+    assert!(
+        lucene_rs::SynonymQuery::new("body")
+            .add_term_boosted("x", 0.0)
+            .is_err()
+    );
+    assert!(
+        lucene_rs::SynonymQuery::new("body")
+            .add_term_boosted("x", 1.5)
+            .is_err()
+    );
+    assert!(
+        lucene_rs::SynonymQuery::new("body")
+            .add_term_boosted("x", f32::NAN)
+            .is_err()
+    );
 }
 
 #[test]
