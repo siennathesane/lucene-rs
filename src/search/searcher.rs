@@ -737,9 +737,11 @@ impl IndexSearcher {
                 continue;
             }
             if let Weight::TermInSet { field, terms, .. } = &weight {
-                let sum = seg
-                    .terms_in_set(field, terms)
+                // a dictionary seek per set term beats the merge join's full
+                // dictionary scan (Lucene's binary-search automaton seeks too)
+                let sum = terms
                     .iter()
+                    .filter_map(|t| seg.term_meta(field, t))
                     .map(|(_, meta)| u64::from(meta.doc_freq))
                     .sum::<u64>();
                 total = total.saturating_add(sum);
