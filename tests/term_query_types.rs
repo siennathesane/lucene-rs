@@ -1,6 +1,7 @@
 // A test oracle: direct unwraps over a controlled corpus, and the byte-range
 // comparators read single-byte slices.
-#![allow(
+#![allow(clippy::suboptimal_flops,
+    
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -252,6 +253,62 @@ fn synonym_boost_scales_the_frequency() {
             .add_term_boosted("x", f32::NAN)
             .is_err()
     );
+}
+
+#[test]
+fn disjunction_max_scores_max_plus_tie_breaker() {
+    let (_d, s) = build(&["quick fast dog", "quick dog", "lazy dog"]);
+    // doc 0 matches both clauses; docs 1/2 match one
+    let q = Query::disjunction_max(
+        vec![Query::term("body", "quick"), Query::term("body", "fast")],
+        0.0,
+    )
+    .unwrap();
+    let hits = s.search(&q, 10).unwrap().score_docs;
+    assert_eq!(hits.len(), 2, "docs 0 and 1 (lazy dog matches neither)");
+    // with tie 0 the score is the max clause score
+    let term_score = |term: &str| {
+        s.search(&Query::term("body", term), 10)
+            .unwrap()
+            .score_docs
+            .iter()
+            .find(|h| s.doc(h.doc).unwrap().get_str("id") == Some("0"))
+            .map(|h| h.score)
+            .unwrap()
+    };
+    let t0_score = term_score("quick").max(term_score("fast"));
+    let hit0 = hits
+        .iter()
+        .find(|h| s.doc(h.doc).unwrap().get_str("id") == Some("0"))
+        .unwrap();
+    assert_eq!(hit0.score, t0_score, "tie 0 keeps only the max");
+    // tie 0.5 adds half of the lower clause's score
+    let q = Query::disjunction_max(
+        vec![Query::term("body", "quick"), Query::term("body", "fast")],
+        0.5,
+    )
+    .unwrap();
+    let hits = s.search(&q, 10).unwrap().score_docs;
+    // the lower clause is the one that is not the maximum
+    let lower = term_score("quick").min(term_score("fast"));
+    let expected = f64::from(t0_score) + 0.5 * f64::from(lower);
+    let hit0 = hits
+        .iter()
+        .find(|h| s.doc(h.doc).unwrap().get_str("id") == Some("0"))
+        .unwrap();
+    assert!(
+        (f64::from(hit0.score) - expected).abs() < 1e-5,
+        "max + 0.5*lower"
+    );
+    // a lone disjunct collapses to it; the tie validation matches Lucene's
+    let single = vec![Query::term("body", "quick")];
+    assert_eq!(
+        Query::disjunction_max(single.clone(), 0.0)
+            .unwrap()
+            .rewrite(),
+        Query::term("body", "quick")
+    );
+    assert!(Query::disjunction_max(single, 1.5).is_err());
 }
 
 #[test]

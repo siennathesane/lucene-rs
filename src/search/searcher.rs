@@ -125,6 +125,11 @@ pub(super) enum Weight {
         score: f32,
     },
     /// Union of all terms matching an automaton, at a constant score.
+    /// Lucene's `DisjunctionMaxQuery`: max disjunct score plus tie-breaker.
+    DisjunctionMax {
+        disjuncts: Vec<Self>,
+        tie_breaker: f32,
+    },
     /// Lucene's `SynonymQuery`: one pseudo-term over the synonym set.
     Synonym {
         field: String,
@@ -533,6 +538,14 @@ impl IndexSearcher {
                     slop: phrase.slop,
                 }
             }
+            Query::DisjunctionMax(d) => Weight::DisjunctionMax {
+                disjuncts: d
+                    .disjuncts
+                    .iter()
+                    .map(|q| self.create_weight(q, boost))
+                    .collect(),
+                tie_breaker: d.tie_breaker,
+            },
             Query::Synonym(s) => Weight::Synonym {
                 field: s.field.clone(),
                 terms: s.terms.clone(),
@@ -1296,6 +1309,23 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
                     docs, *score,
                 )))
             }
+        }
+        Weight::DisjunctionMax {
+            disjuncts,
+            tie_breaker,
+        } => {
+            let mut subs: Vec<BoxScorer> = Vec::with_capacity(disjuncts.len());
+            for w in disjuncts {
+                if let Some(s) = scorer(w, seg)? {
+                    subs.push(s);
+                }
+            }
+            (!subs.is_empty()).then(|| -> BoxScorer {
+                Box::new(crate::search::scorer::DisjunctionMaxScorer::new(
+                    subs,
+                    *tie_breaker,
+                ))
+            })
         }
         Weight::Synonym { field, terms, sim } => {
             let Some(sim) = sim else {
