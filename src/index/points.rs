@@ -1,5 +1,19 @@
 //! Indexed numeric points (Lucene's BKD points, 1-dimensional): the value types the
-//! buffer collects and merges carry; the segment writer encodes them.
+//! buffer collects and merges carry; the segment writer encodes them. The geo
+//! section ports Lucene's encoding and distance math 1:1 (arithmetic shape and
+//! raw-bit searches mirror Java, so the numeric lints are relaxed here).
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::suboptimal_flops,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    // a corrupt 4-byte slice panics; it never reads out of bounds
+    clippy::indexing_slicing,
+    // the exact float comparisons are Lucene's (same double, not nearly)
+    clippy::float_cmp
+)]
 
 use crate::document::{DocValuesType, FieldValue};
 use crate::index::doc_values::{sortable_f64_bits, sortable_i64};
@@ -275,5 +289,26 @@ pub const fn point_bits(kind: DocValuesType, v: &FieldValue) -> Option<u64> {
             Some(sortable_f64_bits(x.to_bits()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn point_bits_sorts_integers_and_rejects_bad_values() {
+        // sortable_i64 keeps ascending order across the sign boundary
+        let neg = point_bits(DocValuesType::I64, &FieldValue::I64(-1)).unwrap();
+        let pos = point_bits(DocValuesType::I64, &FieldValue::I64(1)).unwrap();
+        assert!(neg < pos);
+        assert!(point_bits(DocValuesType::I64, &FieldValue::F64(1.0)).is_none());
+        assert!(point_bits(DocValuesType::I64, &FieldValue::Bytes(vec![])).is_none());
+        // finite doubles encode; NaN/inf doubles are rejected
+        let f = point_bits(DocValuesType::F64, &FieldValue::F64(1.5)).unwrap();
+        assert!(f > 0);
+        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::NAN)).is_none());
+        assert!(point_bits(DocValuesType::F64, &FieldValue::F64(f64::INFINITY)).is_none());
+        assert!(point_bits(DocValuesType::F64, &FieldValue::I64(1)).is_none());
     }
 }

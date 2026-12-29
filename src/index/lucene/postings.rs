@@ -229,6 +229,8 @@ pub struct FieldModes {
     pub freqs: bool,
     pub positions: bool,
     pub offsets: bool,
+    /// Per-position payload blocks ride `.pay` (Lucene's `hasPayloads`).
+    pub payloads: bool,
     pub norms: bool,
 }
 #[allow(clippy::struct_excessive_bools)] // mirrors the per-field index options
@@ -247,10 +249,16 @@ pub struct LucenePostingsWriter {
     pub write_positions: bool,
     /// Offsets mode: offset blocks go to `.pay`, tails interleave into `.pos`.
     pub write_offsets: bool,
+    /// Payloads mode: payload length blocks + payload bytes go to `.pay`.
+    pub write_payloads: bool,
     pub pos: LuceneOut,
     pub pay: LuceneOut,
     pub offset_starts: Vec<i32>,
     pub offset_lengths: Vec<i32>,
+    /// Current position block's payload lengths and the accumulated payload bytes
+    /// (`Lucene104PostingsWriter.payloadLengthBuffer` / `payloadBytes`).
+    pub payload_lengths: Vec<u32>,
+    pub payload_bytes: Vec<u8>,
     pub last_start_offset: i32,
     pub level0_last_pay_fp: u64,
     pub level1_last_pay_fp: u64,
@@ -305,7 +313,10 @@ impl LucenePostingsWriter {
             write_freqs: false,
             write_positions: false,
             write_offsets: false,
+            write_payloads: false,
             offset_starts: Vec::with_capacity(P_BLOCK),
+            payload_lengths: Vec::with_capacity(P_BLOCK),
+            payload_bytes: Vec::new(),
             offset_lengths: Vec::with_capacity(P_BLOCK),
             last_start_offset: 0,
             level0_last_pay_fp: 0,
@@ -341,9 +352,10 @@ impl LucenePostingsWriter {
         self.write_freqs = field.freqs;
         self.write_positions = field.positions;
         self.write_offsets = field.offsets;
+        self.write_payloads = field.payloads;
         self.has_norms = field.norms;
         self.saw_prox |= field.positions;
-        self.saw_pay |= field.offsets;
+        self.saw_pay |= field.offsets || field.payloads;
     }
 
     pub fn start_term(&mut self) {
@@ -363,6 +375,8 @@ impl LucenePostingsWriter {
         self.pos_deltas.clear();
         self.offset_starts.clear();
         self.offset_lengths.clear();
+        self.payload_lengths.clear();
+        self.payload_bytes.clear();
         self.last_position = 0;
         self.last_start_offset = 0;
         self.level0_last_pay_fp = u64::try_from(self.pay.buf().len()).unwrap_or(u64::MAX);
@@ -370,12 +384,22 @@ impl LucenePostingsWriter {
         self.level1_max_freq = None;
     }
 
-    /// `addPosition` (no payloads in this port): pfor blocks every 256 positions;
-    /// offset blocks land in `.pay`.
-    pub fn write_position(&mut self, position: u32, start_offset: u32, end_offset: u32) {
+    /// `addPosition`: pfor blocks every 256 positions; payload length blocks + payload
+    /// bytes and offset blocks land in `.pay` (payloads first, like Lucene104).
+    pub fn write_position(
+        &mut self,
+        position: u32,
+        start_offset: u32,
+        end_offset: u32,
+        payload: &[u8],
+    ) {
         let delta = i32::try_from(position).unwrap_or(i32::MAX) - self.last_position;
         self.pos_deltas.push(delta);
         self.last_position = i32::try_from(position).unwrap_or(i32::MAX);
+        if self.write_payloads {
+            self.payload_lengths.push(payload.len() as u32);
+            self.payload_bytes.extend_from_slice(payload);
+        }
         if self.write_offsets {
             let start = i32::try_from(start_offset).unwrap_or(i32::MAX);
             self.offset_starts.push(start - self.last_start_offset);
@@ -390,6 +414,19 @@ impl LucenePostingsWriter {
             }
             pfor_util_encode(&mut block, &mut self.pos);
             self.pos_deltas.clear();
+            if self.write_payloads {
+                let mut lengths = [0u32; P_BLOCK];
+                for (slot, len) in lengths.iter_mut().zip(&self.payload_lengths) {
+                    *slot = *len;
+                }
+                pfor_util_encode(&mut lengths, &mut self.pay);
+                let byte_count = self.payload_bytes.len();
+                self.pay
+                    .write_vint(u32::try_from(byte_count).unwrap_or(u32::MAX));
+                self.pay.write_bytes(&self.payload_bytes);
+                self.payload_lengths.clear();
+                self.payload_bytes.clear();
+            }
             if self.write_offsets {
                 let mut starts = [0u32; P_BLOCK];
                 let mut lengths = [0u32; P_BLOCK];
@@ -465,8 +502,8 @@ impl LucenePostingsWriter {
                     self.level0
                         .write_byte(u8::try_from(self.pos_deltas.len()).unwrap_or(u8::MAX));
                     self.level0_last_pos_fp = u64::try_from(self.pos.buf.len()).unwrap_or(u64::MAX);
-                    if self.write_offsets {
-                        // [vlong payFpDelta][vint payloadBytes so far (0 here)]
+                    if self.write_offsets || self.write_payloads {
+                        // [vlong payFpDelta][vint payload bytes since the block boundary]
                         self.level0.write_vlong(
                             u64::try_from(
                                 self.pay
@@ -476,7 +513,9 @@ impl LucenePostingsWriter {
                             )
                             .unwrap_or(u64::MAX),
                         );
-                        self.level0.write_vint(0);
+                        self.level0.write_vint(
+                            u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX),
+                        );
                         self.level0_last_pay_fp =
                             u64::try_from(self.pay.buf.len()).unwrap_or(u64::MAX);
                     }
@@ -577,7 +616,7 @@ impl LucenePostingsWriter {
                 self.scratch
                     .write_byte(u8::try_from(self.pos_deltas.len()).unwrap_or(u8::MAX));
                 self.level1_last_pos_fp = u64::try_from(self.pos.buf.len()).unwrap_or(u64::MAX);
-                if self.write_offsets {
+                if self.write_offsets || self.write_payloads {
                     self.scratch.write_vlong(
                         self.pay
                             .buf
@@ -585,7 +624,8 @@ impl LucenePostingsWriter {
                             .saturating_sub(self.level1_last_pay_fp as usize)
                             as u64,
                     );
-                    self.scratch.write_vint(0);
+                    self.scratch
+                        .write_vint(u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX));
                     self.level1_last_pay_fp = u64::try_from(self.pay.buf.len()).unwrap_or(u64::MAX);
                 }
             }
@@ -613,7 +653,8 @@ impl LucenePostingsWriter {
             None
         };
         // positions: vInt-encode the tail (< 256) when the term has positions left;
-        // offset tails interleave as (startDelta<<1 | lengthChanged) codes
+        // payload tails interleave as (posDelta<<1 | lengthChanged) codes with the
+        // payload bytes inline, offset tails as (startDelta<<1 | lengthChanged) codes
         let mut last_pos_block_offset = -1i64;
         let mut last_pay_block_offset = -1i64;
         if self.write_positions {
@@ -625,7 +666,7 @@ impl LucenePostingsWriter {
                         .saturating_sub(self.pos_start_fp as usize),
                 )
                 .unwrap_or(i64::MAX);
-                if self.write_offsets {
+                if self.write_offsets || self.write_payloads {
                     last_pay_block_offset = i64::try_from(
                         self.pay
                             .buf
@@ -636,8 +677,29 @@ impl LucenePostingsWriter {
                 }
             }
             let mut last_offset_length = -1i32;
+            let mut last_payload_length = -1i64;
+            let mut payload_bytes_read_upto = 0usize;
             for (i, d) in self.pos_deltas.iter().enumerate() {
-                self.pos.write_vint(u32::try_from(*d).unwrap_or(u32::MAX));
+                let delta = u32::try_from(*d).unwrap_or(u32::MAX);
+                if self.write_payloads {
+                    let length = i64::from(self.payload_lengths[i]);
+                    if length == last_payload_length {
+                        self.pos.write_vint(delta << 1);
+                    } else {
+                        last_payload_length = length;
+                        self.pos.write_vint((delta << 1) | 1);
+                        self.pos
+                            .write_vint(u32::try_from(length).unwrap_or(u32::MAX));
+                    }
+                    if length != 0 {
+                        let upto = payload_bytes_read_upto + length as usize;
+                        self.pos
+                            .write_bytes(&self.payload_bytes[payload_bytes_read_upto..upto]);
+                        payload_bytes_read_upto = upto;
+                    }
+                } else {
+                    self.pos.write_vint(delta);
+                }
                 if self.write_offsets {
                     let delta = self.offset_starts[i];
                     let length = self.offset_lengths[i];
@@ -654,6 +716,8 @@ impl LucenePostingsWriter {
             self.pos_deltas.clear();
             self.offset_starts.clear();
             self.offset_lengths.clear();
+            self.payload_lengths.clear();
+            self.payload_bytes.clear();
         }
         self.deltas.clear();
         self.doc_count = 0;
@@ -674,12 +738,12 @@ impl LucenePostingsWriter {
             } else {
                 -1
             },
-            pay_start_fp: if self.write_offsets {
+            pay_start_fp: if self.write_offsets || self.write_payloads {
                 self.pay_start_fp
             } else {
                 0
             },
-            last_pay_block_offset: if self.write_offsets {
+            last_pay_block_offset: if self.write_offsets || self.write_payloads {
                 last_pay_block_offset
             } else {
                 -1
@@ -1015,6 +1079,70 @@ mod postings_tests {
         assert_eq!(
             i64::from_le_bytes(psm[n - 24..n - 16].try_into().unwrap()),
             i64::try_from(doc_end).unwrap()
+        );
+    }
+
+    /// A term with more than one full position block (256) carrying payloads AND
+    /// offsets: the block flush encodes payload lengths, payload bytes and offset
+    /// starts/lengths per block, and the level-0 skip entry records the pay pointer.
+    #[test]
+    fn payload_offset_blocks_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = [9u8; 16];
+        let mut w = LucenePostingsWriter::new(&id, "");
+        w.set_field(FieldModes {
+            freqs: true,
+            positions: true,
+            offsets: true,
+            payloads: true,
+            norms: false,
+        });
+        w.start_term();
+        let positions = 300u32; // one full 256-block plus a 44-position tail
+        w.write_doc(0, positions, 1);
+        for p in 0..positions {
+            w.write_position(p, p, p.saturating_add(1), b"pay-0123456789");
+        }
+        w.finish_term(1, u64::from(positions));
+        let _doc_end = finish_into_dir(w, dir.path(), "_0");
+        let pay = std::fs::read(dir.path().join("_0.pay")).unwrap();
+        let pos = std::fs::read(dir.path().join("_0.pos")).unwrap();
+        assert_ne!(pay.len(), 0);
+        assert_ne!(pos.len(), 0);
+        assert!(read_header_codec(&pay).is_ok());
+        assert!(read_header_codec(&pos).is_ok());
+    }
+
+    /// Doc-id shapes decide the doc-block encoding: consecutive docs take the
+    /// CONTINUOUS shortcut, an 8-apart spread within a 16x window takes the
+    /// BITSET block, and both decode back exactly.
+    #[test]
+    fn continuous_and_bitset_doc_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = [10u8; 16];
+        let mut w = LucenePostingsWriter::new(&id, "");
+        w.start_term();
+        // CONTINUOUS_IDS: min2max == count
+        for d in 0..200u32 {
+            w.write_doc(d, 1, 1);
+        }
+        let meta_cont = w.finish_term(200, 200);
+        w.start_term();
+        // BITSET_IDS: strictly sorted, min2max (129) <= count (17) << 4
+        let spread: Vec<u32> = (0..17u32).map(|k| k * 8).collect();
+        for d in &spread {
+            w.write_doc(*d, 1, 1);
+        }
+        let meta_bits = w.finish_term(17, 17);
+        let _doc_end = finish_into_dir(w, dir.path(), "_0");
+        let doc = std::fs::read(dir.path().join("_0.doc")).unwrap();
+        assert_eq!(
+            test_decode_docs(&doc, meta_cont.doc_start_fp, 200, None),
+            (0..200).collect::<Vec<u32>>()
+        );
+        assert_eq!(
+            test_decode_docs(&doc, meta_bits.doc_start_fp, 17, None),
+            spread
         );
     }
 

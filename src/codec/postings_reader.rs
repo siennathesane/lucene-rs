@@ -120,6 +120,7 @@ pub struct PostingsEnum<'a> {
     index_has_freq: bool,
     index_has_pos: bool,
     index_has_offsets: bool,
+    index_has_payloads: bool,
     needs_pos: bool,
     needs_offsets: bool,
 
@@ -165,6 +166,11 @@ pub struct PostingsEnum<'a> {
     pay_fp: usize,
     level0_pay_fp: usize,
     level1_pay_fp: usize,
+
+    // payloads: the current position block's per-position byte ranges; the bytes live
+    // in `.pay` for full blocks and inline in `.pos` for the vInt tail
+    payload_range: (usize, usize),
+    payload_bytes_in_pos: bool,
 }
 
 impl<'a> PostingsEnum<'a> {
@@ -205,6 +211,7 @@ impl<'a> PostingsEnum<'a> {
             index_has_freq: features.freqs,
             index_has_pos: features.positions,
             index_has_offsets: features.offsets,
+            index_has_payloads: features.payloads,
             needs_pos,
             needs_offsets,
             doc: -1,
@@ -247,6 +254,8 @@ impl<'a> PostingsEnum<'a> {
             pay_fp: meta.pay_start_fp as usize,
             level0_pay_fp: meta.pay_start_fp as usize,
             level1_pay_fp: meta.pay_start_fp as usize,
+            payload_range: (0, 0),
+            payload_bytes_in_pos: false,
         });
         if !features.freqs {
             e.b.freq_buffer.fill(1);
@@ -775,6 +784,12 @@ impl<'a> PostingsEnum<'a> {
             while to_skip >= BLOCK_SIZE {
                 debug_assert_ne!(input.pos, self.last_pos_block_fp);
                 forutil::pfor_skip(&mut input);
+                if self.index_has_payloads {
+                    // [pfor payload lengths][vint byte count][payload bytes]
+                    forutil::pfor_skip(&mut pay);
+                    let byte_count = pay.read_vint() as usize;
+                    pay.pos += byte_count;
+                }
                 if self.index_has_offsets {
                     forutil::pfor_skip(&mut pay);
                     forutil::pfor_skip(&mut pay);
@@ -795,15 +810,33 @@ impl<'a> PostingsEnum<'a> {
         let mut input = In::new(self.pos_data, self.pos_fp);
         self.payload_bytes_in_pos = false;
         if self.pos_fp == self.last_pos_block_fp {
-            // the vInt tail interleaves positions and offsets in `.pos`: per
-            // token a position delta, then the offset start delta with the
-            // length flag (the first length always rides the flag). The field's
-            // on-disk layout decides — consume the offset codes even when the
-            // caller only asked for positions
+            // the vInt tail interleaves positions, payloads and offsets in `.pos`:
+            // per token a (positionDelta<<1 | payloadLengthChanged) code — when set,
+            // a payload length follows and every position with a non-empty payload
+            // carries its bytes inline — then the offset start delta with the
+            // length flag. The field's on-disk layout decides — consume the codes
+            // even when the caller only asked for positions
             let count = (self.total_term_freq % BLOCK_SIZE as u64) as usize;
             let mut last_length = 0u32;
+            let mut last_payload_length = 0u32;
             for i in 0..count {
-                self.b.pos_delta_buffer[i] = input.read_vint();
+                let code = input.read_vint();
+                if self.index_has_payloads {
+                    // the low bit is the payload-length-changed flag
+                    self.b.pos_delta_buffer[i] = code >> 1;
+                    let mut length = last_payload_length;
+                    if code & 1 == 1 {
+                        length = input.read_vint();
+                        last_payload_length = length;
+                    }
+                    self.b.payload_length_buffer[i] = length;
+                    self.b.payload_start_buffer[i] = input.pos;
+                    if length != 0 {
+                        input.pos += length as usize;
+                    }
+                } else {
+                    self.b.pos_delta_buffer[i] = code;
+                }
                 if self.index_has_offsets {
                     let code = input.read_vint();
                     self.b.start_delta_buffer[i] = code >> 1;
@@ -816,6 +849,19 @@ impl<'a> PostingsEnum<'a> {
             self.payload_bytes_in_pos = true;
         } else {
             forutil::pfor_decode(&mut input, &mut self.b.pos_delta_buffer);
+            if self.index_has_payloads {
+                let mut pay = In::new(self.pay_data, self.pay_fp);
+                forutil::pfor_decode(&mut pay, &mut self.b.payload_length_buffer);
+                let byte_count = pay.read_vint() as usize;
+                let base = pay.pos;
+                let mut at = base;
+                for i in 0..BLOCK_SIZE {
+                    self.b.payload_start_buffer[i] = at;
+                    at += self.b.payload_length_buffer[i] as usize;
+                }
+                pay.pos = base + byte_count;
+                self.pay_fp = pay.pos;
+            }
             if self.index_has_offsets {
                 let mut pay = In::new(self.pay_data, self.pay_fp);
                 forutil::pfor_decode(&mut pay, &mut self.b.start_delta_buffer);
