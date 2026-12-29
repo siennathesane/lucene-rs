@@ -1,22 +1,26 @@
-//! `reorderbench <idx> bench`: the BPIndexReorderer gate against
-//! `bench/java/Bench.java`'s reorderbench mode — `BpReorderer` over the index's
+//! The `BPIndexReorderer` gate: `reorderbench <idx> [warmup] [timed]` pairs
+//! `Bench.java`'s reorderbench mode — `BpReorderer` partitions the index's
 //! first segment (single-threaded, Lucene's defaults), timed per run, with a
-//! permutation sanity check on the mapping.
+//! permutation sanity check.
+//!
+//! Usage: reorderbench <idx> [warmup] [timed]
 
 // A measurement tool, not library code: timing math and conversions are fine here.
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::indexing_slicing,
+    clippy::unwrap_used
 )]
 
-use lucene_rs::{BpReorderer, DirectoryReader};
+use lucene_rs::DirectoryReader;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let (Some(idx), Some(mode)) = (args.get(1), args.get(2)) else {
-        return Err("usage: reorderbench <idx> bench".into());
+    let Some(idx) = args.get(1) else {
+        return Err("usage: reorderbench <idx> [warmup] [timed]".into());
     };
     let reader = DirectoryReader::open(idx)?;
     let warmup: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(2);
