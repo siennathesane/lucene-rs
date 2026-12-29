@@ -88,6 +88,7 @@ pub use index::{
     SnapshotDeletionPolicy, Term,
 };
 pub use queryparser::QueryParser;
+pub use reorder::BpReorderer;
 pub use search::function::{DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery};
 pub use search::{
     BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, MultiPhraseQuery, Occur,

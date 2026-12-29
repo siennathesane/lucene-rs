@@ -133,6 +133,10 @@ public class Bench {
       runQType(searcher, args[1], args[2]);
       return;
     }
+    if (args[1].equals("reorderbench")) {
+      runReorderBench(args[0]);
+      return;
+    }
     if (args[1].equals("knndump") || args[1].equals("knnbench")) {
       runKnn(searcher, args[1], null);
       return;
@@ -211,6 +215,54 @@ public class Bench {
     for (int i = 0; i < medians.length; i++) sb.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", medians[i]));
     sb.append("],\"sink\":").append(sink).append('}');
     System.out.println(sb);
+  }
+
+  // The BPIndexReorderer gate: time computeDocMap over the index's first
+  // segment (executor null = single-threaded, matching the rust port), and
+  // sanity-check that the mapping is a permutation.
+  static void runReorderBench(String idxPath) throws Exception {
+    org.apache.lucene.misc.index.BPIndexReorderer bp =
+        new org.apache.lucene.misc.index.BPIndexReorderer();
+    java.util.Set<String> fields = java.util.Set.of("body");
+    int warmup = 2;
+    int timed = 5;
+    long docs = 0;
+    long sink = 0;
+    java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("bpgate");
+    try (org.apache.lucene.index.DirectoryReader r =
+        org.apache.lucene.index.DirectoryReader.open(new org.apache.lucene.store.MMapDirectory(java.nio.file.Paths.get(idxPath)))) {
+      org.apache.lucene.index.CodecReader leaf =
+          (org.apache.lucene.index.CodecReader) r.leaves().get(0).reader();
+      docs = leaf.maxDoc();
+      // permutation sanity on the mapping
+      org.apache.lucene.index.Sorter.DocMap map = bp.computeDocMap(leaf, new org.apache.lucene.store.MMapDirectory(tmp), null);
+      boolean[] seen = new boolean[map.size()];
+      for (int i = 0; i < map.size(); i++) {
+        seen[map.newToOld(i)] = true;
+      }
+      for (boolean b : seen) {
+        if (!b) throw new IllegalStateException("doc map is not a permutation");
+      }
+      for (int w = 0; w < warmup; w++) {
+        bp.computeDocMap(leaf, new org.apache.lucene.store.MMapDirectory(tmp), null);
+      }
+      long s = System.nanoTime();
+      for (int t = 0; t < timed; t++) {
+        org.apache.lucene.index.Sorter.DocMap m = bp.computeDocMap(leaf, new org.apache.lucene.store.MMapDirectory(tmp), null);
+        sink += m.newToOld(0);
+      }
+      double ms = (System.nanoTime() - s) / 1e6 / timed;
+      System.out.printf(
+          java.util.Locale.ROOT,
+          "{\"engine\":\"lucene\",\"reorder_ms\":%.2f,\"docs\":%d,\"sink\":%d}%n",
+          ms, docs, sink);
+    } finally {
+      // best effort cleanup of the temp partition files
+      try (java.util.stream.Stream<java.nio.file.Path> st = java.nio.file.Files.list(tmp)) {
+        st.forEach(p -> p.toFile().delete());
+      }
+      tmp.toFile().delete();
+    }
   }
 
   // The stable term-query-family gate: same derivation as qtypegate.rs. Constant-score
