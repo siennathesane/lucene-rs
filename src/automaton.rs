@@ -1248,7 +1248,7 @@ struct SortedWalk<'a> {
 }
 
 impl<'a> SortedWalk<'a> {
-    fn new(
+    const fn new(
         terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
         aut: &'a Automaton,
     ) -> Self {
@@ -1473,9 +1473,7 @@ impl<'a> SortedWalk<'a> {
         let mut sink = CollectSink::default();
         self.visit(&mut sink);
         let CollectSink {
-            mut matches,
-            mut ranges,
-            ..
+            matches, ranges, ..
         } = sink;
         let mut out = Vec::new();
         let mut mi = 0usize;

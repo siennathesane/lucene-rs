@@ -342,23 +342,23 @@ pub(crate) fn function_range_docs(
     let mut docs = Vec::new();
     // fast path: a plain field source reads the column directly — the per-doc
     // eval re-resolves the field name 468k times otherwise
-    if let DoubleValuesSource::Field(name) = source {
-        if let Some(crate::index::doc_values::ColumnKeys::Ram(column)) = seg.column_keys(name) {
-            for (doc, values) in column.iter().enumerate() {
-                let Some(v) = values.first() else {
-                    continue;
-                };
-                let val = match v {
-                    crate::index::doc_values::SortValue::I64(n) => *n as f64,
-                    crate::index::doc_values::SortValue::F64(f) => *f,
-                    _ => continue,
-                };
-                if in_bounds(val, lower, upper) {
-                    docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
-                }
+    if let DoubleValuesSource::Field(name) = source
+        && let Some(crate::index::doc_values::ColumnKeys::Ram(column)) = seg.column_keys(name)
+    {
+        for (doc, values) in column.iter().enumerate() {
+            let Some(v) = values.first() else {
+                continue;
+            };
+            let val = match v {
+                crate::index::doc_values::SortValue::I64(n) => *n as f64,
+                crate::index::doc_values::SortValue::F64(f) => *f,
+                _ => continue,
+            };
+            if in_bounds(val, lower, upper) {
+                docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
             }
-            return docs;
         }
+        return docs;
     }
     let Some((_lo, _hi)) = source.segment_range_nonempty(seg) else {
         return docs;
@@ -669,6 +669,7 @@ mod tests {
     #[test]
     #[allow(clippy::suboptimal_flops)] // the oracle mirrors the impl's math
     fn compound_sources_with_const_operands_eval_like_the_reference() {
+        type SourceCase = (DoubleValuesSource, Box<dyn Fn(i64, i64) -> f64>);
         // the arms the field-only combinators miss: const operands nested in
         // every compound source, plus the degenerate scale range
         let docs = [(3i64, 4i64), (0, 0), (7, 1), (-2, 9)];
@@ -693,7 +694,7 @@ mod tests {
                 .eval(&seg, 0),
             0.0
         );
-        let cases: Vec<(DoubleValuesSource, Box<dyn Fn(i64, i64) -> f64>)> = vec![
+        let cases: Vec<SourceCase> = vec![
             (
                 DoubleValuesSource::sum(vec![n_src.clone(), DoubleValuesSource::const_value(2.0)]),
                 Box::new(|n, _| n as f64 + 2.0),
