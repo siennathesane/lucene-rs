@@ -736,6 +736,46 @@ impl IndexSearcher {
                 total = total.saturating_add(seg.multi_term_doc_freq_sum(field, automaton));
                 continue;
             }
+            if let Weight::Synonym { field, terms, .. } = &weight {
+                // the exact union count: a dedicated min-frontier walk over
+                // doc-ID-only member postings — no scorer wrapper
+                let live = seg.live_docs();
+                let mut members: Vec<Box<crate::codec::postings_reader::PostingsEnum<'_>>> =
+                    Vec::new();
+                for (t, _) in terms {
+                    let Some((fi, meta)) = seg.term_meta(field, t) else {
+                        continue;
+                    };
+                    members.push(seg.postings(&fi, &meta, false, false));
+                }
+                if members.is_empty() {
+                    continue;
+                }
+                let mut doc: i32 = members
+                    .iter_mut()
+                    .map(|m| m.next_doc())
+                    .fold(NO_MORE_DOCS, i32::min);
+                let mut n = 0u64;
+                while doc != NO_MORE_DOCS {
+                    n = n.saturating_add(u64::from(is_live(live, doc)));
+                    for m in members.iter_mut() {
+                        if m.doc_id() == doc {
+                            let d = m.next_doc();
+                            doc = doc.min(d);
+                        } else if m.doc_id() > doc {
+                            doc = doc.min(m.doc_id());
+                        }
+                    }
+                    // members behind doc re-advance to the new frontier
+                    for m in members.iter_mut() {
+                        if m.doc_id() < doc {
+                            doc = doc.min(m.advance(doc));
+                        }
+                    }
+                }
+                total = total.saturating_add(n);
+                continue;
+            }
             if let Weight::TermInSet { field, terms, .. } = &weight {
                 // a dictionary seek per set term beats the merge join's full
                 // dictionary scan (Lucene's binary-search automaton seeks too)
