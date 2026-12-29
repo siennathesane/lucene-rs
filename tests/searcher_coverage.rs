@@ -280,13 +280,8 @@ fn count_paths_over_multi_segment_and_non_point_ranges() {
         upper: std::ops::Bound::Unbounded,
     };
     assert_eq!(
-        s.count(
-            &BooleanQuery::new()
-                .filter(range.clone())
-                .must(term.clone())
-                .build()
-        )
-        .unwrap(),
+        s.count(&BooleanQuery::new().filter(range).must(term).build())
+            .unwrap(),
         1
     );
     // the same conjunction over a POINTS-backed range (n carries a point
@@ -364,7 +359,7 @@ fn query_eq_arms_and_filter_rewrite() {
     );
     assert_ne!(
         Query::ngram_phrase(2, p1.clone()),
-        Query::ngram_phrase(3, p1.clone())
+        Query::ngram_phrase(3, p1)
     );
     // the single-FILTER-clause rewrite wraps in a zero-boost constant score
     let q = BooleanQuery::new()
@@ -374,7 +369,7 @@ fn query_eq_arms_and_filter_rewrite() {
     let Query::Boost(inner, b) = &rewritten else {
         panic!("expected a zero-boost constant score, got {rewritten:?}");
     };
-    assert!(*b == 0.0);
+    assert_eq!(*b, 0.0);
     let Query::ConstantScore(inner) = inner.as_ref() else {
         panic!("expected a constant score inside, got {rewritten:?}");
     };
