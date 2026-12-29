@@ -6,14 +6,18 @@
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::string_slice
+    clippy::string_slice,
+    // the word-boundary scanner walks byte offsets into `text`; every index is
+    // a char boundary established by the scan itself
+    clippy::indexing_slicing
 )]
 //!
-//! `StandardAnalyzer` follows Lucene's: UAX#29 word segmentation (via `unicode-segmentation`),
-//! Java-style per-code-point lowercasing, optional stop words (none by default), tokens split at
-//! 255 chars. Lucene's `StandardTokenizer` is a `JFlex` grammar for the same Unicode rules; the two
-//! agree on ordinary text but can differ on emoji (Lucene emits them as tokens, this does not)
-//! and on characters added in newer Unicode versions.
+//! `StandardAnalyzer` follows Lucene's: UAX#29 word segmentation, Java-style per-code-point
+//! lowercasing, optional stop words (none by default), tokens split at 255 chars. Segmentation
+//! runs a byte-level DFA for the ASCII range (the same rules Lucene's `JFlex`
+//! `StandardTokenizerImpl` encodes) and falls back to `unicode-segmentation` in windows around
+//! non-ASCII runs; the two agree on ordinary text but can differ on emoji (Lucene emits them as
+//! tokens, this does not) and on characters added in newer Unicode versions.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -93,6 +97,170 @@ pub const fn java_is_whitespace(c: char) -> bool {
         | '\u{205F}'
         | '\u{3000}' => true,
         _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UAX#29 word segmentation: ASCII fast path with fallback windows
+// ---------------------------------------------------------------------------
+
+/// Word-break classes of the ASCII range (UAX#29 `WordBreakProperty`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wb {
+    ALetter,
+    Numeric,
+    MidLetter,
+    MidNumLet,
+    MidNum,
+    ExtendNumLet,
+    SegSpace,
+    Cr,
+    Lf,
+    Other,
+}
+
+const fn wb_class(b: u8) -> Wb {
+    match b {
+        b'a'..=b'z' | b'A'..=b'Z' => Wb::ALetter,
+        b'0'..=b'9' => Wb::Numeric,
+        b'\'' | b'.' => Wb::MidNumLet,
+        b':' => Wb::MidLetter,
+        b',' | b';' => Wb::MidNum,
+        b'_' => Wb::ExtendNumLet,
+        b' ' => Wb::SegSpace,
+        b'\r' => Wb::Cr,
+        b'\n' | 0x0B | 0x0C => Wb::Lf,
+        _ => Wb::Other,
+    }
+}
+
+/// Whether a segment boundary exists before `cur` (`None` for the classes
+/// outside the 3-char window; an unknown side behaves as "no join", which is
+/// exact whenever the caller restarts at a true boundary).
+fn wb_breaks(prev2: Option<Wb>, prev1: Wb, cur: Wb, next: Option<Wb>) -> bool {
+    !((cur == Wb::Lf && prev1 == Wb::Cr) // WB3: CR × LF
+        || (cur == Wb::SegSpace && prev1 == Wb::SegSpace) // WB3d: spaces stay together
+        || match cur {
+            Wb::ALetter => {
+                matches!(prev1, Wb::ALetter | Wb::Numeric | Wb::ExtendNumLet) // WB5/WB9/WB13b
+                    || (matches!(prev1, Wb::MidLetter | Wb::MidNumLet)
+                        && prev2 == Some(Wb::ALetter)) // WB7
+            }
+            Wb::Numeric => {
+                matches!(prev1, Wb::ALetter | Wb::Numeric | Wb::ExtendNumLet) // WB8/WB10/WB13b
+                    || (matches!(prev1, Wb::MidNum | Wb::MidNumLet)
+                        && prev2 == Some(Wb::Numeric)) // WB12
+            }
+            Wb::MidLetter => prev1 == Wb::ALetter && next == Some(Wb::ALetter), // WB6
+            Wb::MidNumLet => {
+                (prev1 == Wb::ALetter && next == Some(Wb::ALetter)) // WB6
+                    || (prev1 == Wb::Numeric && next == Some(Wb::Numeric)) // WB11
+            }
+            Wb::MidNum => prev1 == Wb::Numeric && next == Some(Wb::Numeric), // WB11
+            Wb::ExtendNumLet => matches!(prev1, Wb::ALetter | Wb::Numeric | Wb::ExtendNumLet), // WB13a
+            _ => false,
+        })
+}
+
+/// Calls `emit` with every UAX#29 word segment of `text` (same segmentation as
+/// `split_word_bounds`). ASCII runs go through the byte-level DFA; each
+/// non-ASCII run is resolved with a fallback window over `split_word_bounds`.
+fn for_each_word_segment(text: &str, emit: &mut dyn FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut seg_start = 0usize;
+    let mut prev2: Option<Wb> = None;
+    let mut prev1 = Wb::Other;
+    let mut j = 0usize;
+    while j < len {
+        let b = bytes[j];
+        // the decision at j consults the next byte; when that is non-ASCII the
+        // decision belongs to the fallback window (WB6/WB7/WB11/WB12 may join
+        // through it), so hand the pending segment over unresolved
+        let seam = if b >= 0x80 {
+            j
+        } else {
+            match bytes.get(j + 1) {
+                Some(&nb) if nb >= 0x80 => j + 1,
+                _ => usize::MAX,
+            }
+        };
+        if seam != usize::MAX {
+            seg_start = fallback_window(text, seg_start, seam, emit);
+            if seg_start == len {
+                break;
+            }
+            j = seg_start;
+            prev2 = None;
+            prev1 = Wb::Other;
+            continue;
+        }
+        let cur = wb_class(b);
+        let next = bytes.get(j + 1).map(|&nb| wb_class(nb));
+        if j > seg_start && wb_breaks(prev2, prev1, cur, next) {
+            emit(&text[seg_start..j]);
+            seg_start = j;
+        }
+        prev2 = Some(prev1);
+        prev1 = cur;
+        j += 1;
+    }
+    if seg_start < len {
+        emit(&text[seg_start..len]);
+    }
+}
+
+/// Resolves the segmentation from `from` (a true boundary, before the
+/// non-ASCII byte at `seam`) through a fallback window, emitting every segment
+/// but the window-final one (whose end is undecided). Returns the resume
+/// position: the start of that final segment, or the text end.
+fn fallback_window(text: &str, from: usize, seam: usize, emit: &mut dyn FnMut(&str)) -> usize {
+    let len = text.len();
+    let text_ptr = text.as_ptr() as usize;
+    let mut look = 16usize;
+    loop {
+        let end = text[seam..]
+            .char_indices()
+            .nth(look)
+            .map_or(len, |(off, _)| seam + off);
+        let win = &text[from..end];
+        let starts: Vec<usize> = win
+            .split_word_bounds()
+            .map(|seg| seg.as_ptr() as usize - text_ptr)
+            .collect();
+        if end == len {
+            // the window reaches the real text end: every decision is final
+            for pair in starts.windows(2) {
+                emit(&text[pair[0]..pair[1]]);
+            }
+            if let Some(&last) = starts.last() {
+                emit(&text[last..len]);
+            }
+            return len;
+        }
+        // truncated window: a boundary is only decided for real when both its
+        // char and the following one are inside the window (otherwise the
+        // artificial eot breaks WB6/WB7/WB11/WB12 joins). Certainty shrinks
+        // monotonically with position, so keep the last certain segment end.
+        let mut jmax = None;
+        for j in 0..starts.len().saturating_sub(1) {
+            let p = starts[j + 1];
+            let Some(c) = text[p..].chars().next() else {
+                break;
+            };
+            if p + c.len_utf8() < end {
+                jmax = Some(j);
+            } else {
+                break;
+            }
+        }
+        if let Some(j) = jmax {
+            for pair in starts[..j + 2].windows(2) {
+                emit(&text[pair[0]..pair[1]]);
+            }
+            return starts[j + 1];
+        }
+        look = look.saturating_mul(2); // nothing emittable: widen the window
     }
 }
 
@@ -184,19 +352,26 @@ impl Analyzer for StandardAnalyzer {
         };
         let mut buf = String::new();
         let mut at = 0usize;
-        for word in text.split_word_bounds() {
-            let start = at;
-            at += word.len();
-            if !word.chars().any(char::is_alphanumeric) {
-                continue;
-            }
-            buf.clear();
-            for c in word.chars() {
-                push_lowercase(&mut buf, c);
-            }
-            e.start = u32::try_from(start).unwrap_or(u32::MAX);
-            e.end = u32::try_from(at).unwrap_or(u32::MAX);
-            e.emit(&buf);
+        {
+            let e = &mut e;
+            let buf = &mut buf;
+            for_each_word_segment(text, &mut |word: &str| {
+                let start = at;
+                at += word.len();
+                // one pass: lowercase into `buf`, watching for an alphanumeric
+                buf.clear();
+                let mut alnum = false;
+                for c in word.chars() {
+                    alnum |= c.is_alphanumeric();
+                    push_lowercase(buf, c);
+                }
+                if !alnum {
+                    return;
+                }
+                e.start = u32::try_from(start).unwrap_or(u32::MAX);
+                e.end = u32::try_from(at).unwrap_or(u32::MAX);
+                e.emit(buf);
+            });
         }
     }
 }
@@ -416,6 +591,92 @@ mod tests {
 
     fn terms(a: &dyn Analyzer, s: &str) -> Vec<(String, u32)> {
         tokenize(a, "f", s)
+    }
+
+    #[test]
+    fn word_segment_matches_split_word_bounds() {
+        // the ASCII DFA and its fallback windows must reproduce
+        // `split_word_bounds` exactly: targeted seams plus a seeded sweep
+        let cases = [
+            "a.b",
+            "1.2",
+            "u.s.a",
+            "can't",
+            "1'2",
+            "a'b'c",
+            "a''b",
+            "1,2,3",
+            "1;2;3",
+            "a:b:c",
+            "1:2:3",
+            "x_a_b",
+            "_x",
+            "x_",
+            "a\r\nb",
+            "\r\n",
+            "\r",
+            "\n\n",
+            "ab\u{e9}",
+            "ab'\u{e9}",
+            "3,14\u{2019}x",
+            "\u{2019}\u{2019}",
+            "a\u{2019}\u{e9}",
+            "\u{6771}\u{4eac}",
+            "\u{1f389}\u{1f389}",
+            "a\u{1f389}b",
+            "don\u{2019}t.",
+            "x.\u{e9}y",
+            "42\u{e9}7",
+            "",
+            "a",
+            ".",
+        ];
+        for case in cases {
+            let mut fast = Vec::new();
+            for_each_word_segment(case, &mut |seg| fast.push(seg.to_string()));
+            let slow: Vec<&str> = case.split_word_bounds().collect();
+            assert_eq!(fast, slow, "case {case:?}");
+        }
+        // seeded sweep over a seam-heavy alphabet
+        let alphabet: Vec<&str> = [
+            "a",
+            "B",
+            "7",
+            ".",
+            "'",
+            ":",
+            ",",
+            ";",
+            "_",
+            "\r",
+            "\n",
+            " ",
+            "-",
+            "\u{e9}",
+            "\u{2019}",
+            "\u{4e9c}",
+            "\u{1f389}",
+            "\u{10f}",
+        ]
+        .to_vec();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let n = (next() % 37) as usize;
+            let mut s = String::new();
+            for _ in 0..n {
+                s.push_str(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            let mut fast = Vec::new();
+            for_each_word_segment(&s, &mut |seg| fast.push(seg.to_string()));
+            let slow: Vec<&str> = s.split_word_bounds().collect();
+            assert_eq!(fast, slow, "input {s:?}");
+        }
     }
 
     #[test]
