@@ -10,10 +10,7 @@
     clippy::format_push_string
 )]
 
-use lucene_rs::{
-    DirectoryReader, DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery, IndexSearcher,
-    Query,
-};
+use lucene_rs::{DirectoryReader, DoubleValuesSource, IndexSearcher, Query};
 use std::time::Instant;
 
 struct FuncQuery {

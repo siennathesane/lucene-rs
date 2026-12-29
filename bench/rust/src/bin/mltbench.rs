@@ -2,8 +2,14 @@
 //! `bench/java/Bench.java`'s mltbench mode — a fixed like-text over the body
 //! field; the query is built once, then only the search is timed.
 
-// A measurement tool, not library code: timing math is fine here.
-#![allow(clippy::cast_precision_loss)]
+// A measurement tool, not library code: timing math, conversions and the
+// accumulation arithmetic are fine here.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops
+)]
 
 use lucene_rs::analysis::WhitespaceAnalyzer;
 use lucene_rs::search::mlt::MoreLikeThisQuery;
