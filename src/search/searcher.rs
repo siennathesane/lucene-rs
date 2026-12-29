@@ -1339,8 +1339,34 @@ fn intervals_scorer(
 
 /// Lucene's `FuzzyQuery` automaton (default settings): the full term within Damerau-
 /// Levenshtein distance `max_edits` with transpositions; no prefix anchoring.
+/// Determinization memo for the fuzzy pipeline: Lucene compiles the Levenshtein
+/// automaton once per query object (its `FuzzyQuery` ctor) and reuses it across
+/// weights, while re-determinizing per weight dominated repeated fuzzy counts.
+/// The compiled automaton is a pure function of (term, `max_edits`), so a
+/// bounded process-wide memo is safe (cleared when full; a poisoned lock just
+/// recomputes).
+type FuzzyMemo =
+    std::collections::HashMap<(Vec<u8>, usize), std::sync::Arc<crate::automaton::Automaton>>;
+
 fn fuzzy_automaton(bytes: &[u8], max_edits: usize) -> crate::automaton::Automaton {
-    crate::automaton::Automaton::compile(&crate::automaton::Nfa::levenshtein(bytes, max_edits))
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<FuzzyMemo>> = std::sync::OnceLock::new();
+    let map = MEMO.get_or_init(std::default::Default::default);
+    let key = (bytes.to_vec(), max_edits);
+    if let Ok(guard) = map.lock()
+        && let Some(aut) = guard.get(&key)
+    {
+        return aut.as_ref().clone();
+    }
+    let aut = std::sync::Arc::new(crate::automaton::Automaton::compile(
+        &crate::automaton::Nfa::levenshtein(bytes, max_edits),
+    ));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        let _ = guard.insert(key, std::sync::Arc::clone(&aut));
+    }
+    aut.as_ref().clone()
 }
 
 /// Expands a multi-term query against the segment's term dictionary (every term matching
