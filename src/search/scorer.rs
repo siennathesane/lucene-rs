@@ -655,6 +655,10 @@ impl PhrasePostings for UnionPostings<'_> {
 /// Exact phrase: a conjunction over the terms' postings, confirmed by position matching.
 /// The phrase frequency (number of match start positions) is scored with BM25 using the sum
 /// of the terms' idf, like Lucene.
+// the matcher state mirrors Lucene's SloppyPhraseMatcher one-to-one; its
+// boolean flags (positioned/has_rpts/checked_rpts/has_multi_term_rpts) are the
+// ported machine's phases
+#[allow(clippy::struct_excessive_bools)]
 pub struct PhraseScorer<'a> {
     /// (postings, query position), cheapest first
     postings: Vec<PhraseSlot<'a>>,
@@ -680,6 +684,10 @@ pub struct PhraseScorer<'a> {
     positioned: bool,
     checked_rpts: bool,
     has_rpts: bool,
+    /// a repeat group's members carry multi-term (slot-union) postings — the
+    /// grouping and the initial advancement then follow Lucene's
+    /// `fixRepeatedMultiTerm` shape instead of the position-equality shortcut
+    has_multi_term_rpts: bool,
     rpt_group: Vec<i32>,
     rpt_ind: Vec<usize>,
     rpt_groups: Vec<Vec<usize>>,
@@ -715,6 +723,7 @@ impl<'a> PhraseScorer<'a> {
             positioned: false,
             checked_rpts: false,
             has_rpts: false,
+            has_multi_term_rpts: false,
             rpt_group: vec![-1; n],
             rpt_ind: vec![0; n],
             rpt_groups: Vec::new(),
@@ -1162,60 +1171,151 @@ impl<'a> PhraseScorer<'a> {
 
     /// Lucene's `initFirstTime`: detect repeat groups from term bytes, then place and
     /// disambiguate them.
+    // one arm per repeat shape: the term-id scan, the multi-term bitset
+    // grouping and the single-term position grouping read as one unit
+    #[allow(clippy::too_many_lines)]
     fn init_first_time(&mut self) -> bool {
         self.checked_rpts = true;
         // Lucene's `placeFirstPositions`: the repeat detection reads actual positions
         for ord in 0..self.postings.len() {
             self.step_position(ord);
         }
-        // repeating slots (>= 2 query positions sharing a term — for single-term
-        // slots that is the same as sharing bytes)
-        let mut term_ords: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+        // repeating terms (>= 2 query positions carrying them), with the
+        // insertion-ordered ids Lucene's `repeatingTerms` builds
+        let mut tcnt: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
         for set in &self.terms {
             for t in set {
-                *term_ords.entry(t.as_slice()).or_insert(0) += 1;
+                *tcnt.entry(t.as_slice()).or_insert(0) += 1;
+            }
+        }
+        let mut tord: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+        let mut tlist: Vec<&[u8]> = Vec::new();
+        for set in &self.terms {
+            for t in set {
+                if tcnt[t.as_slice()] >= 2 && !tord.contains_key(t.as_slice()) {
+                    tord.insert(t.as_slice(), tlist.len());
+                    tlist.push(t.as_slice());
+                }
             }
         }
         let repeating: Vec<bool> = self
             .terms
             .iter()
-            .map(|set| set.iter().any(|t| term_ords[t.as_slice()] >= 2))
+            .map(|set| set.iter().any(|t| tord.contains_key(t.as_slice())))
             .collect();
         self.has_rpts = repeating.iter().any(|x| *x);
+        // Lucene's `repeatingPPs`: a member with more than one term makes the
+        // multi-term machinery mandatory
+        self.has_multi_term_rpts = self
+            .terms
+            .iter()
+            .zip(repeating.iter())
+            .any(|(set, r)| *r && set.len() > 1);
         if self.has_rpts {
-            // group repeating ords by their actual position in the first doc (Lucene's
-            // `gatherRptGroups` without multi-term postings)
-            let mut groups: Vec<Vec<usize>> = Vec::new();
-            for i in 0..self.postings.len() {
-                if !repeating[i] || self.rpt_group[i] >= 0 {
-                    continue;
-                }
-                let tp = self.tp_pos(i);
-                for j in repeating[i + 1..]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| **r)
-                    .map(|(k, _)| k + i + 1)
-                {
-                    if self.rpt_group[j] >= 0
-                        || self.postings[j].1 == self.postings[i].1
-                        || self.tp_pos(j) != tp
-                    {
+            let groups: Vec<Vec<usize>> = if self.has_multi_term_rpts {
+                // Lucene's multi-term `gatherRptGroups`: connected components of
+                // the ords' repeating-term bitsets — term sharing groups, never
+                // first-doc positions (hidden collisions: {A,B} vs {B,C} share
+                // nothing on the first placements)
+                let words = tlist.len().div_ceil(64);
+                let mut bb: Vec<Vec<u64>> = Vec::new();
+                for (ord, r) in repeating.iter().enumerate() {
+                    if !*r {
                         continue;
                     }
-                    let g = if self.rpt_group[i] < 0 {
-                        let g = groups.len() as i32;
-                        self.rpt_group[i] = g;
-                        groups.push(vec![i]);
-                        g
-                    } else {
-                        self.rpt_group[i]
-                    };
-                    self.rpt_group[j] = g;
-                    groups[g as usize].push(j);
+                    let mut bits = vec![0u64; words];
+                    for t in &self.terms[ord] {
+                        if let Some(&idx) = tord.get(t.as_slice()) {
+                            bits[idx / 64] |= 1 << (idx % 64);
+                        }
+                    }
+                    bb.push(bits);
                 }
-            }
+                // `unionTermGroups`: merge intersecting bitsets until disjoint
+                let mut i = 0;
+                while i + 1 < bb.len() {
+                    let mut j = i + 1;
+                    while j < bb.len() {
+                        let hit = {
+                            let (a, b) = (&bb[i], &bb[j]);
+                            a.iter().zip(b).any(|(x, y)| x & y != 0)
+                        };
+                        if hit {
+                            let (a, b) = bb.split_at_mut(j);
+                            for (x, y) in a[i].iter_mut().zip(&b[0]) {
+                                *x |= y;
+                            }
+                            bb.remove(j);
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                // `termGroups`: each repeating term maps to its group
+                let mut tg: std::collections::HashMap<&[u8], usize> =
+                    std::collections::HashMap::new();
+                for (g, bits) in bb.iter().enumerate() {
+                    for (idx, t) in tlist.iter().enumerate() {
+                        if bits[idx / 64] & (1 << (idx % 64)) != 0 {
+                            tg.insert(t, g);
+                        }
+                    }
+                }
+                let num_groups = bb.len();
+                let mut tmp: Vec<Vec<usize>> = vec![Vec::new(); num_groups];
+                for (ord, r) in repeating.iter().enumerate() {
+                    if !*r {
+                        continue;
+                    }
+                    // the bitsets are term-disjoint, so every repeating term of
+                    // one ord lands in the same group
+                    for t in &self.terms[ord] {
+                        if let Some(&g) = tg.get(t.as_slice()) {
+                            self.rpt_group[ord] = g as i32;
+                            tmp[g].push(ord);
+                            break;
+                        }
+                    }
+                }
+                tmp
+            } else {
+                // single-term postings: group by their actual position in the
+                // first doc (Lucene's `gatherRptGroups` without multi-terms)
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                for i in 0..self.postings.len() {
+                    if !repeating[i] || self.rpt_group[i] >= 0 {
+                        continue;
+                    }
+                    let tp = self.tp_pos(i);
+                    for j in repeating[i + 1..]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| **r)
+                        .map(|(k, _)| k + i + 1)
+                    {
+                        if self.rpt_group[j] >= 0
+                            || self.postings[j].1 == self.postings[i].1
+                            || self.tp_pos(j) != tp
+                        {
+                            continue;
+                        }
+                        let g = if self.rpt_group[i] < 0 {
+                            let g = groups.len() as i32;
+                            self.rpt_group[i] = g;
+                            groups.push(vec![i]);
+                            g
+                        } else {
+                            self.rpt_group[i]
+                        };
+                        self.rpt_group[j] = g;
+                        groups[g as usize].push(j);
+                    }
+                }
+                groups
+            };
             // sort each group by query offset and record indexes (Lucene's `sortRptGroups`)
+            let mut groups = groups;
             for g in &mut groups {
                 g.sort_by_key(|&ord| self.postings[ord].1);
                 for (ind, &ord) in g.iter().enumerate() {
@@ -1235,10 +1335,35 @@ impl<'a> PhraseScorer<'a> {
     /// advances j times so group members start on distinct positions.
     fn advance_repeat_groups(&mut self) -> bool {
         for rg in self.rpt_groups.clone() {
-            for member in rg.iter().skip(1) {
-                for _ in 0..self.rpt_ind[*member] {
-                    if !self.step_position(*member) {
-                        return false;
+            if self.has_multi_term_rpts {
+                // multi-term repeats: members may not collide at all — resolve
+                // collisions by advancing the lesser member until clean
+                // (Lucene's multi-term `advanceRepeatGroups`)
+                let mut i = 0usize;
+                while i < rg.len() {
+                    let mut incr = 1usize;
+                    let pp = rg[i];
+                    while let Some(k) = self.collide(pp) {
+                        let pp2 = self.lesser(pp, rg[k]);
+                        if !self.advance_pp(pp2) {
+                            return false;
+                        }
+                        if self.rpt_ind[pp2] < i {
+                            // a displaced member sits before i: redo this slot
+                            incr = 0;
+                            break;
+                        }
+                    }
+                    i += incr;
+                }
+            } else {
+                // no multi-term repeats: the j-th member advances j times so
+                // the members start on distinct positions
+                for member in rg.iter().skip(1) {
+                    for _ in 0..self.rpt_ind[*member] {
+                        if !self.step_position(*member) {
+                            return false;
+                        }
                     }
                 }
             }
