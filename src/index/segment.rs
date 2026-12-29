@@ -742,10 +742,10 @@ impl SegmentReader {
         let Some(info) = self.info.fields.get(field) else {
             return 0;
         };
-        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
+        let Some(field_terms) = data.terms.field(info.number) else {
             return 0;
         };
-        aut.walk_doc_freqs(field_terms)
+        aut.walk_doc_freqs(&field_terms.terms, field_terms.df_prefix())
     }
 
     /// Dictionary entries (in dictionary order) that appear in the sorted `set` —
