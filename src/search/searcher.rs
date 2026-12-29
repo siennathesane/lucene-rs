@@ -1045,6 +1045,22 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
             }
             return Ok(());
         }
+        Weight::DisjunctionMax {
+            disjuncts,
+            tie_breaker,
+        } if disjuncts.iter().all(|w| as_bm25_term(w).is_some()) => {
+            let mut subs: Vec<TermScorer> = disjuncts
+                .iter()
+                .filter_map(|w| {
+                    as_bm25_term(w).and_then(|(t, sim)| term_scorer(seg, t, sim?, false))
+                })
+                .collect();
+            if subs.is_empty() {
+                return Ok(());
+            }
+            crate::search::term_scorer::dismax_top_k(&mut subs, *tie_breaker, c, live);
+            return Ok(());
+        }
         Weight::Knn { field, vector, k } => {
             let Some(field) = seg.vector_field(field) else {
                 return Ok(());
