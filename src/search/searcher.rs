@@ -679,7 +679,17 @@ impl IndexSearcher {
     #[allow(clippy::too_many_lines)] // per-weight count dispatch
     pub fn count(&self, query: &Query) -> Result<u64> {
         self.validate_query(query)?;
-        let weight = self.create_weight(&query.rewrite(), 0.0);
+        let rewritten = query.rewrite();
+        // Lucene's count() runs a no-scores weight: a synonym's count path
+        // never builds the scoring weight (its BooleanWeight over the terms)
+        let weight = match &rewritten {
+            Query::Synonym(s) => Weight::Synonym {
+                field: s.field.clone(),
+                terms: s.terms.clone(),
+                sim: None,
+            },
+            q => self.create_weight(q, 0.0),
+        };
         let mut total = 0u64;
         for seg in self.reader.segments() {
             // Fast path: whole-leaf counting for point ranges (O(leaves), no decoding of
@@ -737,43 +747,51 @@ impl IndexSearcher {
                 continue;
             }
             if let Weight::Synonym { field, terms, .. } = &weight {
-                // the exact union count: a dedicated min-frontier walk over
-                // doc-ID-only member postings — no scorer wrapper
+                // the exact union count over doc-ID-only member postings —
+                // Lucene counts the same union exhaustively (BooleanWeight
+                // .optCount returns -1 once two clauses have live counts)
                 let live = seg.live_docs();
                 let mut members: Vec<Box<crate::codec::postings_reader::PostingsEnum<'_>>> =
                     Vec::new();
+                let mut df = 0u64;
                 for (t, _) in terms {
                     let Some((fi, meta)) = seg.term_meta(field, t) else {
                         continue;
                     };
+                    df = df.saturating_add(u64::from(meta.doc_freq));
                     members.push(seg.postings(&fi, &meta, false, false));
                 }
-                if members.is_empty() {
+                // a single live member counts as its df — Lucene's optCount
+                // does the same (TermQuery.count = docFreq without deletions)
+                if members.len() == 1 && live.is_none() {
+                    total = total.saturating_add(df);
                     continue;
                 }
-                let mut doc: i32 = members
-                    .iter_mut()
-                    .map(|m| m.next_doc())
-                    .fold(NO_MORE_DOCS, i32::min);
-                let mut n = 0u64;
-                while doc != NO_MORE_DOCS {
-                    n = n.saturating_add(u64::from(is_live(live, doc)));
-                    // only members AT the frontier advance; the next frontier is
-                    // the min over the heads after that (members ahead of the
-                    // frontier keep their future docs)
-                    let mut next = NO_MORE_DOCS;
-                    for m in members.iter_mut() {
-                        let head = if m.doc_id() == doc {
-                            m.next_doc()
-                        } else {
-                            m.doc_id()
-                        };
-                        next = next.min(head);
-                    }
-                    doc = next;
-                }
-                total = total.saturating_add(n);
+                total = total.saturating_add(union_count_walk(live, &mut members));
                 continue;
+            }
+            if let Weight::DisjunctionMax { disjuncts, .. } = &weight {
+                // counting ignores scores and the tie breaker: the count is the
+                // union of the disjuncts' docs — Lucene walks its
+                // DisjunctionMaxScorer exhaustively the same way
+                let all_terms = disjuncts.iter().all(|d| matches!(d, Weight::Term { .. }));
+                if all_terms {
+                    let live = seg.live_docs();
+                    let mut members: Vec<Box<crate::codec::postings_reader::PostingsEnum<'_>>> =
+                        Vec::new();
+                    for d in disjuncts {
+                        let Weight::Term { term, .. } = d else {
+                            continue;
+                        };
+                        let Some((fi, meta)) = seg.term_meta(&term.field, &term.bytes) else {
+                            continue;
+                        };
+                        members.push(seg.postings(&fi, &meta, false, false));
+                    }
+                    total = total.saturating_add(union_count_walk(live, &mut members));
+                    continue;
+                }
+                // mixed disjuncts fall through to the generic scorer walk
             }
             if let Weight::TermInSet { field, terms, .. } = &weight {
                 // a dictionary seek per set term beats the merge join's full
@@ -925,6 +943,44 @@ impl IndexSearcher {
     }
 }
 
+/// The exact union count of doc-ID-only member postings on one segment: a
+/// min-frontier walk with cached member heads — the min fold reads plain
+/// i32s, and only members AT the frontier pay the virtual `next_doc`.
+fn union_count_walk(
+    live: Option<&LiveDocs>,
+    members: &mut [Box<crate::codec::postings_reader::PostingsEnum<'_>>],
+) -> u64 {
+    // the common two-member case with no deleted docs: a two-pointer merge
+    // over the members' decoded packed windows (Lucene counts the same union
+    // per DocIdStream block); sparse bitset blocks step per-doc inside
+    if members.len() == 2
+        && live.is_none()
+        && let Some((a, rest)) = members.split_first_mut()
+        && let Some(b) = rest.first_mut()
+    {
+        return a.pair_union_count(b);
+    }
+    let mut heads: Vec<i32> = members.iter_mut().map(|m| m.next_doc()).collect();
+    let mut doc: i32 = heads.iter().copied().fold(NO_MORE_DOCS, i32::min);
+    let mut n = 0u64;
+    while doc != NO_MORE_DOCS {
+        n = n.saturating_add(u64::from(is_live(live, doc)));
+        // only members AT the frontier advance; members ahead of it keep
+        // their future docs
+        let mut next = NO_MORE_DOCS;
+        for (h, m) in heads.iter_mut().zip(members.iter_mut()) {
+            if *h == doc {
+                *h = m.next_doc();
+            }
+            if *h < next {
+                next = *h;
+            }
+        }
+        doc = next;
+    }
+    n
+}
+
 /// Term/boost pairs over a span tree's distinct leaf terms.
 type TermBoosts = Vec<(Vec<u8>, f32)>;
 
@@ -963,13 +1019,9 @@ fn synonym_scorer<'a>(
     field: &str,
     terms: &[(Vec<u8>, f32)],
     sim: Option<&SimWeight>,
-) -> Result<Option<crate::search::scorer::SynonymScorer<'a>>> {
-    let Some(sim) = sim else {
-        return Ok(None);
-    };
-    let Some(info) = seg.field_infos().get(field) else {
-        return Ok(None);
-    };
+) -> Option<crate::search::scorer::SynonymScorer<'a>> {
+    let sim = sim?;
+    let info = seg.field_infos().get(field)?;
     let mut postings = Vec::with_capacity(terms.len());
     for (t, boost) in terms {
         let Some((fi, meta)) = seg.term_meta(field, t) else {
@@ -977,9 +1029,9 @@ fn synonym_scorer<'a>(
         };
         postings.push((seg.postings(&fi, &meta, false, false), *boost));
     }
-    Ok((!postings.is_empty()).then(|| {
+    (!postings.is_empty()).then(|| {
         crate::search::scorer::SynonymScorer::new(postings, sim.clone(), seg.norms(info.number))
-    }))
+    })
 }
 
 /// Doc-at-a-time scorer for a non-BM25 term weight.
@@ -1080,7 +1132,7 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
             terms,
             sim: sim @ Some(SimWeight::Bm25(_)),
         } => {
-            if let Some(mut s) = synonym_scorer(seg, field, terms, sim.as_ref())? {
+            if let Some(mut s) = synonym_scorer(seg, field, terms, sim.as_ref()) {
                 s.score_top_k(c, live);
             }
             return Ok(());
@@ -1502,8 +1554,7 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             })
         }
         Weight::Synonym { field, terms, sim } => {
-            let s = synonym_scorer(seg, field, terms, sim.as_ref())?;
-            s.map(|sc| -> BoxScorer { Box::new(sc) })
+            synonym_scorer(seg, field, terms, sim.as_ref()).map(|sc| -> BoxScorer { Box::new(sc) })
         }
         Weight::MultiTerm {
             field,

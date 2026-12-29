@@ -660,6 +660,109 @@ impl<'a> PostingsEnum<'a> {
         self.doc
     }
 
+    /// Consumes `k` docs from the current packed window starting at the head
+    /// (the window's first element, sitting at `doc_buffer_upto - 1`), keeping
+    /// `doc` at the last consumed doc so `next_doc`'s invariants hold.
+    fn consume(&mut self, k: usize) {
+        if k == 0 {
+            return;
+        }
+        self.doc_buffer_upto += k - 1;
+        self.doc = self.b.doc_buffer[self.doc_buffer_upto - 1];
+    }
+
+    /// Counts this member's remaining docs one by one (the tail is bounded by
+    /// the member's df, and goes through the general decode path).
+    fn count_rest(&mut self, mut d: i32) -> u64 {
+        let mut c = 0u64;
+        while d != NO_MORE_DOCS {
+            c += 1;
+            d = self.next_doc();
+        }
+        c
+    }
+
+    /// The exact union count of two doc-ID-only members: a two-pointer merge
+    /// over the members' decoded packed windows — Lucene counts the same union
+    /// per `DocIdStream` block — falling to per-doc stepping while a member is
+    /// on a bitset (sparse) block. No live docs: the caller gates.
+    pub fn pair_union_count(&mut self, other: &mut Self) -> u64 {
+        let mut n = 0u64;
+        let mut da = self.next_doc();
+        let mut db = other.next_doc();
+        while da != NO_MORE_DOCS && db != NO_MORE_DOCS {
+            if self.encoding == Encoding::Packed && other.encoding == Encoding::Packed {
+                // the windows include each member's head (next_doc leaves it
+                // at doc_buffer_upto - 1)
+                let wa = &self.b.doc_buffer[self.doc_buffer_upto - 1..self.doc_buffer_size];
+                let wb = &other.b.doc_buffer[other.doc_buffer_upto - 1..other.doc_buffer_size];
+                let mut i = 0usize;
+                let mut j = 0usize;
+                while i < wa.len() && j < wb.len() {
+                    match wa[i].cmp(&wb[j]) {
+                        std::cmp::Ordering::Less => {
+                            n += 1;
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            n += 1;
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            n += 1;
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                let a_drained = i == wa.len();
+                let b_drained = j == wb.len();
+                // read the surviving heads before the consumes (the windows
+                // borrow the buffers)
+                let next_a = if a_drained { 0 } else { wa[i] };
+                let next_b = if b_drained { 0 } else { wb[j] };
+                self.consume(i);
+                other.consume(j);
+                // a drained member takes its next doc; a member with a
+                // surviving head consumes that head too — after consume(k)
+                // it still sits unconsumed at doc_buffer_upto, and leaving
+                // it there would let count_rest/next_doc return it twice
+                if a_drained {
+                    da = self.next_doc();
+                } else {
+                    self.doc = next_a;
+                    self.doc_buffer_upto += 1;
+                    da = next_a;
+                }
+                if b_drained {
+                    db = other.next_doc();
+                } else {
+                    other.doc = next_b;
+                    other.doc_buffer_upto += 1;
+                    db = next_b;
+                }
+            } else {
+                // a member sits on a bitset block: step the smaller head
+                // per-doc until both are packed again
+                n += 1;
+                match da.cmp(&db) {
+                    std::cmp::Ordering::Less => da = self.next_doc(),
+                    std::cmp::Ordering::Greater => db = other.next_doc(),
+                    std::cmp::Ordering::Equal => {
+                        da = self.next_doc();
+                        db = other.next_doc();
+                    }
+                }
+            }
+        }
+        if da == NO_MORE_DOCS {
+            n += other.count_rest(db);
+        } else {
+            n += self.count_rest(da);
+        }
+        n
+    }
+
     #[inline]
     fn compute_buffer_end_boundary(&self, up_to: i32) -> usize {
         if self.doc_buffer_size != 0 && self.b.doc_buffer[self.doc_buffer_size - 1] < up_to {
@@ -1018,6 +1121,7 @@ impl<'a> PostingsEnum<'a> {
         max
     }
 
+    #[must_use]
     pub fn max_impact_x(&self, level: usize, norm_inverse: &[f32; 256]) -> f32 {
         if !self.index_has_freq {
             return norm_inverse[1]; // freq 1, norm 1
@@ -1102,12 +1206,12 @@ fn shift_pair(words: &[u64], j: usize, s: u32) -> u64 {
 #[cfg_attr(feature = "profile", inline(never))]
 #[cfg_attr(not(feature = "profile"), inline)]
 fn find_next_geq(buffer: &[i32], target: i32, from: usize, to: usize) -> usize {
+    const W: usize = 16;
     if from >= to {
         // the caller's scan cursor already sits past this range (the enum
         // advanced past the decoded block): the answer is the range end
         return to;
     }
-    const W: usize = 16;
     let mut i = from;
     let scan_end = (from + 4 * W).min(to);
     while i + W <= scan_end {

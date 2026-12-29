@@ -385,7 +385,7 @@ fn dismax_union_walk_matches_the_or() {
         if i < 200 {
             d.add(Field::text("body", "griffith", Store::No));
         }
-        if i >= 50 && i < 200 {
+        if (50..200).contains(&i) {
             d.add(Field::text("body", "observatory", Store::No));
         }
         d.add(Field::text("body", format!("pad {}", i % 17), Store::No));
@@ -408,4 +408,7 @@ fn dismax_union_walk_matches_the_or() {
     let or_n = s.search(&or, 1000).unwrap().total_hits.value;
     let dm_n = s.search(&dismax, 1000).unwrap().total_hits.value;
     assert_eq!(or_n, dm_n, "union walk must match the OR");
+    // the count path walks the same union: exact against the OR's total
+    assert_eq!(s.count(&dismax).unwrap(), or_n, "dismax count == OR total");
+    assert_eq!(s.count(&or).unwrap(), or_n);
 }

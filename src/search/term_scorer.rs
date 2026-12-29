@@ -327,10 +327,7 @@ pub fn dismax_top_k(
             }
         }
         if live.is_none_or(|l| l.get(doc as u32)) {
-            c.collect(
-                doc,
-                (score_max + (other_sum * f64::from(tie)) as f32) as f32,
-            );
+            c.collect(doc, score_max + (other_sum * f64::from(tie)) as f32);
         }
         doc = union_next(subs, doc);
     }

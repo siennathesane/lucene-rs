@@ -135,7 +135,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let reader = DirectoryReader::open(idx)?;
     let searcher = IndexSearcher::new(reader);
-    let set = queries(queries_path);
+    // optional 7th arg: a name substring to keep (profiling one query type)
+    let filter = args.get(6).map(String::as_str);
+    let set: Vec<Q> = queries(queries_path)
+        .into_iter()
+        .filter(|q| filter.is_none_or(|f| q.name.contains(f)))
+        .collect();
     if mode == "dump" {
         // totals from a full walk: exact distinct docs on both engines
         for q in &set {
