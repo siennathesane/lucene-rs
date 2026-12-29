@@ -1,11 +1,14 @@
-//! Shapes the main suites don't reach: the count() fast paths (function-score
+//! Shapes the main suites don't reach: the `count()` fast paths (function-score
 //! inner walk, function range, term×points conjunction, dead conjunction
 //! clauses), the BM25 bulk scorers, knn inside `score_segment`, the LM
 //! similarity's absent-term arms, the invalid-regexp fallback and the
 //! searcher accessors.
 
+// A test oracle: direct unwraps over a controlled corpus.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
 use lucene_rs::analysis::WhitespaceAnalyzer;
-use lucene_rs::search::{IndexSearcher as _, SimilarityConfig};
+use lucene_rs::search::SimilarityConfig;
 use lucene_rs::{
     BooleanQuery, DirectoryReader, Document, Field, IndexSearcher, IndexWriter, IndexWriterConfig,
     Occur, PhraseQuery, Query, Store, VectorSim,
@@ -76,31 +79,31 @@ fn count_fast_paths_match_the_match_sets() {
         })
         .build();
     let hits = s.search(&q, 10).unwrap();
-    let mut got: Vec<String> = hits
-        .score_docs
-        .iter()
-        .map(|h| id(&s, h.doc))
-        .collect();
+    let mut got: Vec<String> = hits.score_docs.iter().map(|h| id(&s, h.doc)).collect();
     got.sort();
     assert_eq!(got, ["1", "3"]);
     // count() over the same conjunction
     let n = s
-        .count(&BooleanQuery::new()
-            .must(Query::term("body", "rust"))
-            .filter(Query::I64Range {
-                field: "n".into(),
-                lower: std::ops::Bound::Included(0),
-                upper: std::ops::Bound::Unbounded,
-            })
-            .build())
+        .count(
+            &BooleanQuery::new()
+                .must(Query::term("body", "rust"))
+                .filter(Query::I64Range {
+                    field: "n".into(),
+                    lower: std::ops::Bound::Included(0),
+                    upper: std::ops::Bound::Unbounded,
+                })
+                .build(),
+        )
         .unwrap();
     assert_eq!(n, 3);
     // a conjunction whose required term is missing: the dead-clause path
     let n = s
-        .count(&BooleanQuery::new()
-            .must(Query::term("body", "rust"))
-            .must(Query::term("body", "nonexistent"))
-            .build())
+        .count(
+            &BooleanQuery::new()
+                .must(Query::term("body", "rust"))
+                .must(Query::term("body", "nonexistent"))
+                .build(),
+        )
         .unwrap();
     assert_eq!(n, 0);
 }
@@ -135,7 +138,11 @@ fn bm25_bulk_scorers_score_the_boolean() {
 #[test]
 fn lm_fields_take_the_lm_weight_arms() {
     let (_d, s0) = build_with(
-        &[(0, "rust rust systems"), (1, "rust memory"), (2, "memory models")],
+        &[
+            (0, "rust rust systems"),
+            (1, "rust memory"),
+            (2, "memory models"),
+        ],
         |c| c,
     );
     let s = s0.with_default_similarity(SimilarityConfig::LmDirichlet { mu: 2000.0 });
@@ -173,7 +180,7 @@ fn invalid_regexp_falls_back_to_never_match() {
     let (_d, s) = build(&[(0, "rust systems")]);
     let q = Query::Regexp {
         field: "body".into(),
-        pattern: "a((" .into(),
+        pattern: "a((".into(),
     };
     assert_eq!(s.search(&q, 10).unwrap().total_hits.value, 0);
 }
@@ -272,9 +279,16 @@ fn count_paths_over_multi_segment_and_non_point_ranges() {
         lower: std::ops::Bound::Included(0),
         upper: std::ops::Bound::Unbounded,
     };
-    assert_eq!(s
-        .count(&BooleanQuery::new().filter(range.clone()).must(term.clone()).build())
-        .unwrap(), 1);
+    assert_eq!(
+        s.count(
+            &BooleanQuery::new()
+                .filter(range.clone())
+                .must(term.clone())
+                .build()
+        )
+        .unwrap(),
+        1
+    );
     // the same conjunction over a POINTS-backed range (n carries a point
     // column here): the scored = Some arm continues past the generic walk
     let dir2 = tempfile::tempdir().unwrap();
@@ -311,9 +325,11 @@ fn dismax_rewrites_when_its_disjuncts_rewrite() {
     // a single-clause boolean disjunct rewrites to its term; the dismax clone
     // keeps the tie breaker
     let q = Query::disjunction_max(
-        vec![BooleanQuery::new()
-            .should(Query::term("body", "rust"))
-            .build()],
+        vec![
+            BooleanQuery::new()
+                .should(Query::term("body", "rust"))
+                .build(),
+        ],
         0.3,
     )
     .unwrap();
@@ -321,7 +337,9 @@ fn dismax_rewrites_when_its_disjuncts_rewrite() {
     // a two-disjunct dismax whose disjuncts rewrite rebuilds itself
     let q = Query::disjunction_max(
         vec![
-            BooleanQuery::new().should(Query::term("body", "rust")).build(),
+            BooleanQuery::new()
+                .should(Query::term("body", "rust"))
+                .build(),
             Query::term("body", "systems"),
         ],
         0.3,
@@ -340,7 +358,10 @@ fn dismax_rewrites_when_its_disjuncts_rewrite() {
 fn query_eq_arms_and_filter_rewrite() {
     // the ngram-phrase equality arm
     let p1 = PhraseQuery::new("body").term("a").term("b");
-    assert_eq!(Query::ngram_phrase(2, p1.clone()), Query::ngram_phrase(2, p1.clone()));
+    assert_eq!(
+        Query::ngram_phrase(2, p1.clone()),
+        Query::ngram_phrase(2, p1.clone())
+    );
     assert_ne!(
         Query::ngram_phrase(2, p1.clone()),
         Query::ngram_phrase(3, p1.clone())
