@@ -991,6 +991,33 @@ impl<'a> PostingsEnum<'a> {
     /// Max of `freq * norm_inverse[norm]` over the impacts of `level` (see `Bm25::score_x`).
     #[cfg_attr(feature = "profile", inline(never))]
     #[must_use]
+    /// The block's maximum raw term frequency (level 0 by construction of the
+    /// impact encoding) — the union scorers sum these before scoring.
+    pub fn max_freq_up_to(&self, level: usize) -> u32 {
+        if !self.index_has_freq {
+            return 1;
+        }
+        let (start, len) = if level == 0 && self.level0_last_doc_id != NO_MORE_DOCS {
+            self.level0_impacts
+        } else if level == 1 {
+            self.level1_impacts
+        } else {
+            return u32::MAX;
+        };
+        let mut input = In::new(self.data, start);
+        let end = start + len;
+        let (mut freq, mut max) = (0u32, 0u32);
+        while input.pos < end {
+            let freq_delta = input.read_vint();
+            freq += 1 + (freq_delta >> 1);
+            max = max.max(freq);
+            if freq_delta & 1 != 0 {
+                let _ = input.read_zlong();
+            }
+        }
+        max
+    }
+
     pub fn max_impact_x(&self, level: usize, norm_inverse: &[f32; 256]) -> f32 {
         if !self.index_has_freq {
             return norm_inverse[1]; // freq 1, norm 1
@@ -1075,6 +1102,11 @@ fn shift_pair(words: &[u64], j: usize, s: u32) -> u64 {
 #[cfg_attr(feature = "profile", inline(never))]
 #[cfg_attr(not(feature = "profile"), inline)]
 fn find_next_geq(buffer: &[i32], target: i32, from: usize, to: usize) -> usize {
+    if from >= to {
+        // the caller's scan cursor already sits past this range (the enum
+        // advanced past the decoded block): the answer is the range end
+        return to;
+    }
     const W: usize = 16;
     let mut i = from;
     let scan_end = (from + 4 * W).min(to);

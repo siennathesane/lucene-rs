@@ -917,6 +917,32 @@ fn term_scorer<'a>(
     ))
 }
 
+/// The synonym union scorer over one segment, or `None` when no member term
+/// exists there.
+fn synonym_scorer<'a>(
+    seg: &'a SegmentReader,
+    field: &str,
+    terms: &[(Vec<u8>, f32)],
+    sim: Option<&SimWeight>,
+) -> Result<Option<crate::search::scorer::SynonymScorer<'a>>> {
+    let Some(sim) = sim else {
+        return Ok(None);
+    };
+    let Some(info) = seg.field_infos().get(field) else {
+        return Ok(None);
+    };
+    let mut postings = Vec::with_capacity(terms.len());
+    for (t, boost) in terms {
+        let Some((fi, meta)) = seg.term_meta(field, t) else {
+            continue;
+        };
+        postings.push((seg.postings(&fi, &meta, false, false), *boost));
+    }
+    Ok((!postings.is_empty()).then(|| {
+        crate::search::scorer::SynonymScorer::new(postings, sim.clone(), seg.norms(info.number))
+    }))
+}
+
 /// Doc-at-a-time scorer for a non-BM25 term weight.
 fn sim_term_scorer<'a>(
     seg: &'a SegmentReader,
@@ -1008,6 +1034,16 @@ fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) 
                 BlockMaxConjunctionBulkScorer::new(scorers, live).score(c, 0, NO_MORE_DOCS);
                 return Ok(());
             }
+        }
+        Weight::Synonym {
+            field,
+            terms,
+            sim: sim @ Some(SimWeight::Bm25(_)),
+        } => {
+            if let Some(mut s) = synonym_scorer(seg, field, terms, sim.as_ref())? {
+                s.score_top_k(c, live);
+            }
+            return Ok(());
         }
         Weight::Knn { field, vector, k } => {
             let Some(field) = seg.vector_field(field) else {
@@ -1410,26 +1446,10 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             })
         }
         Weight::Synonym { field, terms, sim } => {
-            let Some(sim) = sim else {
+            let Some(s) = synonym_scorer(seg, field, terms, sim.as_ref())? else {
                 return Ok(None);
             };
-            let Some(info) = seg.field_infos().get(field) else {
-                return Ok(None);
-            };
-            let mut postings = Vec::with_capacity(terms.len());
-            for (t, boost) in terms {
-                let Some((fi, meta)) = seg.term_meta(field, t) else {
-                    continue;
-                };
-                postings.push((seg.postings(&fi, &meta, false, false), *boost));
-            }
-            (!postings.is_empty()).then(|| -> BoxScorer {
-                Box::new(crate::search::scorer::SynonymScorer::new(
-                    postings,
-                    sim.clone(),
-                    seg.norms(info.number),
-                ))
-            })
+            Some(Box::new(s) as BoxScorer)
         }
         Weight::MultiTerm {
             field,
