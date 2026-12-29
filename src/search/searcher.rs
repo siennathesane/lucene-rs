@@ -758,20 +758,19 @@ impl IndexSearcher {
                 let mut n = 0u64;
                 while doc != NO_MORE_DOCS {
                     n = n.saturating_add(u64::from(is_live(live, doc)));
+                    // only members AT the frontier advance; the next frontier is
+                    // the min over the heads after that (members ahead of the
+                    // frontier keep their future docs)
+                    let mut next = NO_MORE_DOCS;
                     for m in members.iter_mut() {
-                        if m.doc_id() == doc {
-                            let d = m.next_doc();
-                            doc = doc.min(d);
-                        } else if m.doc_id() > doc {
-                            doc = doc.min(m.doc_id());
-                        }
+                        let head = if m.doc_id() == doc {
+                            m.next_doc()
+                        } else {
+                            m.doc_id()
+                        };
+                        next = next.min(head);
                     }
-                    // members behind doc re-advance to the new frontier
-                    for m in members.iter_mut() {
-                        if m.doc_id() < doc {
-                            doc = doc.min(m.advance(doc));
-                        }
-                    }
+                    doc = next;
                 }
                 total = total.saturating_add(n);
                 continue;
