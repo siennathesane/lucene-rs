@@ -11,7 +11,7 @@ use lucene_rs::analysis::WhitespaceAnalyzer;
 use lucene_rs::search::SimilarityConfig;
 use lucene_rs::{
     BooleanQuery, DirectoryReader, Document, Field, IndexSearcher, IndexWriter, IndexWriterConfig,
-    Occur, PhraseQuery, Query, Store, VectorSim,
+    Occur, PhraseQuery, Query, Sort, Store, VectorSim,
 };
 
 fn build_with(
@@ -347,6 +347,67 @@ fn dismax_rewrites_when_its_disjuncts_rewrite() {
     assert!((d.tie_breaker - 0.3).abs() < 1e-6);
     assert_eq!(d.disjuncts.len(), 2);
     assert_eq!(d.disjuncts[0], Query::term("body", "rust"));
+}
+
+#[test]
+fn top_level_term_scorer_skips_by_impacts() {
+    // many docs with graded term frequencies: the collector's competitive
+    // score rises quickly and the single-clause bulk path engages the
+    // ImpactsDISI skip loop (set_top_level -> advance_target)
+    let dir = tempfile::tempdir().unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::new(WhitespaceAnalyzer)).unwrap();
+    for i in 0..20000u32 {
+        let freq = i % 7 + 1;
+        let mut body = String::new();
+        for _ in 0..freq {
+            body.push_str("alpha ");
+        }
+        body.push_str("beta gamma delta epsilon zeta eta theta iota kappa ");
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("{i}"));
+        let d = Document::new()
+            .with(Field::string("id", i.to_string(), Store::Yes))
+            .with(Field::text("body", body, Store::No));
+        w.add_document(&d).unwrap();
+    }
+    w.commit().unwrap();
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    // single-term search: the scorer IS the whole query (top level)
+    let hits = s.search(&Query::term("body", "alpha"), 10).unwrap();
+    assert_eq!(hits.score_docs.len(), 10);
+    // scores descend with term frequency
+    let scores: Vec<f32> = hits.score_docs.iter().map(|h| h.score).collect();
+    let mut sorted = scores.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    assert_eq!(scores, sorted);
+    // an OR whose second clause is absent: one scorer remains in the segment,
+    // the single-clause bulk arm sets top level
+    let or = BooleanQuery::new()
+        .should(Query::term("body", "alpha"))
+        .should(Query::term("body", "nonexistent"))
+        .build();
+    assert_eq!(s.search(&or, 10).unwrap().score_docs.len(), 10);
+    // paginated search_after drives advance() through the skip loop
+    let mut cursor = None;
+    let mut seen = 0usize;
+    loop {
+        let hits = s
+            .search_after(
+                &Query::term("body", "alpha"),
+                &Sort::Score,
+                500,
+                cursor.as_ref(),
+            )
+            .unwrap();
+        if hits.is_empty() {
+            break;
+        }
+        seen += hits.len();
+        cursor = hits.last().cloned();
+        if seen > 20000 {
+            break;
+        }
+    }
+    assert!(seen >= 20000);
 }
 
 #[test]

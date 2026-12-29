@@ -205,6 +205,15 @@ impl BpReorderer {
             f.sort_unstable();
             f.dedup();
         }
+        // flatten: one contiguous buffer with per-doc spans
+        let mut starts = Vec::with_capacity(max_doc as usize + 1);
+        let mut buf: Vec<u32> = Vec::new();
+        for f in &forward {
+            starts.push(u32::try_from(buf.len()).unwrap_or(u32::MAX));
+            buf.extend_from_slice(f);
+        }
+        starts.push(u32::try_from(buf.len()).unwrap_or(u32::MAX));
+        let forward = FlatForwardIndex { buf, starts };
 
         // recursive bisection over the identity order
         let mut order: Vec<u32> = (0..max_doc).collect();
@@ -218,7 +227,7 @@ impl BpReorderer {
         &self,
         order: &mut [u32],
         biases: &mut [f32],
-        forward: &[Vec<u32>],
+        forward: &FlatForwardIndex,
         num_terms: usize,
     ) {
         let len = order.len();
@@ -233,12 +242,12 @@ impl BpReorderer {
         let mut left_df = vec![0u32; num_terms];
         let mut right_df = vec![0u32; num_terms];
         for &doc in left_docs {
-            for &t in &forward[doc as usize] {
+            for &t in forward.docs(doc) {
                 left_df[t as usize] += 1;
             }
         }
         for &doc in right_docs {
-            for &t in &forward[doc as usize] {
+            for &t in forward.docs(doc) {
                 right_df[t as usize] += 1;
             }
         }
@@ -278,12 +287,12 @@ impl BpReorderer {
         left_df: &mut [u32],
         right_df: &mut [u32],
         biases: &mut [f32],
-        forward: &[Vec<u32>],
+        forward: &FlatForwardIndex,
         iter: u32,
     ) -> bool {
         for (i, &doc) in order.iter().enumerate() {
             let mut bias = 0f32;
-            for &t in &forward[doc as usize] {
+            for &t in forward.docs(doc) {
                 let ti = t as usize;
                 let (from, to) = if i < half {
                     (left_df[ti], right_df[ti])
@@ -346,11 +355,11 @@ impl BpReorderer {
                 ri += 1;
                 continue;
             }
-            for &t in &forward[order[li] as usize] {
+            for &t in forward.docs(order[li]) {
                 left_df[t as usize] -= 1;
                 right_df[t as usize] += 1;
             }
-            for &t in &forward[order[ri] as usize] {
+            for &t in forward.docs(order[ri]) {
                 right_df[t as usize] -= 1;
                 left_df[t as usize] += 1;
             }
@@ -359,6 +368,25 @@ impl BpReorderer {
             ri += 1;
         }
         true
+    }
+}
+
+/// The doc → terms forward index in one contiguous buffer (Lucene's packed
+/// seekable `ForwardIndex`): per-doc term-id runs live back to back, so the
+/// recursion's per-doc reads are linear scans instead of pointer chases
+/// through per-doc allocations.
+struct FlatForwardIndex {
+    buf: Vec<u32>,
+    /// `starts[doc] .. starts[doc + 1]` is doc's sorted, deduplicated term ids
+    starts: Vec<u32>,
+}
+
+impl FlatForwardIndex {
+    fn docs(&self, doc: u32) -> &[u32] {
+        let d = usize::try_from(doc).unwrap_or(usize::MAX);
+        let lo = usize::try_from(self.starts[d]).unwrap_or(0);
+        let hi = usize::try_from(self.starts[d + 1]).unwrap_or(lo);
+        &self.buf[lo..hi]
     }
 }
 
