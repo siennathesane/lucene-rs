@@ -1,11 +1,18 @@
+import java.io.BufferedReader;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.queries.function.FunctionScoreQuery;
+import org.apache.lucene.queries.function.FunctionRangeQuery;
+import org.apache.lucene.queries.function.valuesource.LongFieldSource;
+import org.apache.lucene.search.DoubleValuesSource;
+import org.apache.lucene.queries.mlt.MoreLikeThisQuery;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.Term;
@@ -126,6 +133,19 @@ public class Bench {
       runKnn(searcher, args[1], null);
       return;
     }
+    if (args[1].equals("funcdump") || args[1].equals("funcbench")) {
+      runFunctions(searcher, args[1], args[2]);
+      return;
+    }
+    if (args[1].equals("mltbench")) {
+      runMlt(searcher, args[2]);
+      return;
+    }
+    if (args[1].equals("filterbench")) {
+      runFilterBench(args[2]);
+      return;
+    }
+
     if (args[1].equals("sortdump") || args[1].equals("sortbench")) {
       runSort(searcher, args[1], args[2]);
       return;
@@ -433,6 +453,166 @@ public class Bench {
     sb.setLength(sb.length() - 1);
     sb.append("},\"sink\":").append(sink).append('}');
     System.out.println(sb);
+  }
+
+  // The function-score/range gate: match-all scored by the "n" doc values
+  // (REPLACE), plus a function-range over the same values.
+  record FSQ(String name, Query query) {}
+
+  static void runFunctions(IndexSearcher searcher, String mode, String outPath) throws Exception {
+    DoubleValuesSource dvs = DoubleValuesSource.fromLongField("n");
+    Query scoreQuery = new FunctionScoreQuery(new MatchAllDocsQuery(), dvs);
+    Query rangeQuery = new FunctionRangeQuery(new LongFieldSource("n"), 100_000L, 200_000L, true, true);
+    FSQ[] queries = {
+      new FSQ("FUNC_SCORE_ALL", scoreQuery),
+      new FSQ("FUNC_RANGE_MID", rangeQuery),
+    };
+    if (mode.equals("funcdump")) {
+      try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(Paths.get(outPath)))) {
+        for (FSQ q : queries) {
+          TopDocs td = searcher.search(q.query, 10);
+          StringBuilder sb = new StringBuilder();
+          for (ScoreDoc sd : td.scoreDocs) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(sd.doc);
+          }
+          out.println(q.name + "\t" + td.totalHits.value() + "\t" + sb);
+        }
+      }
+      return;
+    }
+    int warmup = 5;
+    int timed = 30;
+    for (FSQ q : queries) sink += searcher.search(q.query, 10).totalHits.value();
+    for (int w = 0; w < warmup; w++)
+      for (FSQ q : queries) sink += searcher.search(q.query, 10).totalHits.value();
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    for (FSQ q : queries) {
+      double total = 0;
+      for (int it = 0; it < timed; it++) {
+        long s = System.nanoTime();
+        sink += searcher.search(q.query, 10).totalHits.value();
+        total += (System.nanoTime() - s) / 1e3;
+      }
+      sb.append(String.format(Locale.ROOT, "\"%s\":%.2f,", q.name, total / timed));
+    }
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  // The more-like-this gate: a fixed like-text over the body field, rewritten
+  // once, then searched at 10 hits.
+  static void runMlt(IndexSearcher searcher, String outPath) throws Exception {
+    MoreLikeThisQuery mlt =
+        new MoreLikeThisQuery(
+            "rust search engine language compiler",
+            new String[] {"body"},
+            new org.apache.lucene.analysis.standard.StandardAnalyzer(),
+            "body");
+    mlt.setMinTermFrequency(1);
+    mlt.setMinDocFreq(1);
+    mlt.setMaxQueryTerms(5);
+    Query q = mlt.rewrite(searcher);
+    int warmup = 5;
+    int timed = 30;
+    sink += searcher.search(q, 10).totalHits.value();
+    for (int w = 0; w < warmup; w++) sink += searcher.search(q, 10).totalHits.value();
+    StringBuilder sb = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    double total = 0;
+    for (int it = 0; it < timed; it++) {
+      long s = System.nanoTime();
+      sink += searcher.search(q, 10).totalHits.value();
+      total += (System.nanoTime() - s) / 1e3;
+    }
+    sb.append(String.format(Locale.ROOT, "\"MLT\":%.2f,", total / timed));
+    sb.setLength(sb.length() - 1);
+    sb.append("},\"sink\":").append(sink).append('}');
+    System.out.println(sb);
+  }
+
+  // The analysis-throughput gate: HTMLStrip + StandardTokenizer + LowerCase +
+  // EnglishPossessive over the first 1000 lines of a corpus text file.
+  static void runFilterBench(String corpusPath) throws Exception {
+    StringBuilder sb = new StringBuilder();
+    try (BufferedReader r = Files.newBufferedReader(Paths.get(corpusPath))) {
+      String line;
+      int n = 0;
+      while (n < 1000 && (line = r.readLine()) != null) {
+        sb.append(line).append('\n');
+        n++;
+      }
+    }
+    String text = sb.toString();
+    var strip =
+        org.apache.lucene.analysis.CharFilterFactory.forName(
+            org.apache.lucene.analysis.charfilter.HTMLStripCharFilterFactory.NAME,
+            new HashMap<>());
+    var tok =
+        org.apache.lucene.analysis.TokenizerFactory.forName(
+            org.apache.lucene.analysis.standard.StandardTokenizerFactory.NAME,
+            new HashMap<>());
+    var lower =
+        org.apache.lucene.analysis.TokenFilterFactory.forName(
+            org.apache.lucene.analysis.core.LowerCaseFilterFactory.NAME, new HashMap<>());
+    var poss =
+        org.apache.lucene.analysis.TokenFilterFactory.forName(
+            org.apache.lucene.analysis.en.EnglishPossessiveFilterFactory.NAME,
+            new HashMap<>());
+    var use =
+        new org.apache.lucene.analysis.Analyzer() {
+          @Override
+          protected TokenStreamComponents createComponents(String fieldName) {
+            org.apache.lucene.analysis.Tokenizer tk = tok.create();
+            org.apache.lucene.analysis.TokenStream ts = lower.create(tk);
+            ts = poss.create(ts);
+            return new TokenStreamComponents(tk, ts);
+          }
+
+          @Override
+          protected java.io.Reader initReader(String fieldName, java.io.Reader reader) {
+            return strip.create(reader);
+          }
+        };
+    int warmup = 3;
+    int timed = 10;
+    if (System.getenv("FILTERDUMP") != null) {
+      long[] counts = new long[2];
+      try (var ts = use.tokenStream("body", text)) {
+        var term = ts.addAttribute(org.apache.lucene.analysis.tokenattributes.CharTermAttribute.class);
+        ts.reset();
+        while (ts.incrementToken()) {
+          counts[0]++;
+          counts[1] += term.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        }
+        ts.end();
+      }
+      System.out.println("tokens\t" + counts[0] + "\tterms\t" + counts[1]);
+      return;
+    }
+    long chars = (long) text.length() * timed;
+    for (int w = 0; w < warmup; w++) {
+      try (var ts = use.tokenStream("body", text)) {
+        ts.reset();
+        while (ts.incrementToken()) {}
+        ts.end();
+      }
+    }
+    long s = System.nanoTime();
+    for (int it = 0; it < timed; it++) {
+      try (var ts = use.tokenStream("body", text)) {
+        ts.reset();
+        while (ts.incrementToken()) {}
+        ts.end();
+      }
+    }
+    double ms = (System.nanoTime() - s) / 1e6;
+    System.out.printf(
+        Locale.ROOT,
+        "{\"engine\":\"lucene\",\"filter_ms\":%.2f,\"chars\":%d,\"mchars_per_s\":%.2f}%n",
+        ms,
+        chars,
+        chars / ms / 1000.0);
   }
 
   static long sink = 0;
