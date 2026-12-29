@@ -748,6 +748,41 @@ impl SegmentReader {
         aut.walk_doc_freqs(field_terms)
     }
 
+    /// Dictionary entries (in dictionary order) that appear in the sorted `set` —
+    /// a merge join (Lucene's `TermInSetQuery` binary-search automaton accepts the
+    /// same entries).
+    pub(crate) fn terms_in_set(
+        &self,
+        field: &str,
+        set: &[Vec<u8>],
+    ) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
+        let data = self.data.as_lucene();
+        let Some(info) = self.info.fields.get(field) else {
+            return Vec::new();
+        };
+        let Some(field_terms) = data.terms.field(info.number).map(|f| &f.terms) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut si = 0usize;
+        for (t, meta) in field_terms {
+            let Some(entry) = set.get(si) else {
+                break;
+            };
+            match entry.as_slice().cmp(t.as_slice()) {
+                std::cmp::Ordering::Less => {
+                    si = si.saturating_add(1);
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push((t.clone(), *meta));
+                    si = si.saturating_add(1);
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        out
+    }
+
     /// Every (term, meta) whose term the automaton accepts, in dictionary order.
     pub(crate) fn terms_intersect(
         &self,

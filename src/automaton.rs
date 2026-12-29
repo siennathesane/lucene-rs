@@ -479,6 +479,168 @@ impl Nfa {
         Self::repeat(&Self::single(0, u8::MAX), 0, None)
     }
 
+    /// An NFA accepting nothing: a start state that never reaches accept.
+    #[must_use]
+    pub fn nothing() -> Self {
+        let mut nfa = Self::default();
+        let s = nfa.new_state();
+        let e = nfa.new_state();
+        nfa.start = s;
+        nfa.accept = e;
+        nfa
+    }
+
+    /// An NFA accepting every byte string inside `[lower, upper]` (open where
+    /// `None`; endpoint membership per `include_lower`/`include_upper` —
+    /// Lucene's `TermRangeQuery` compiles the same interval automaton). Byte
+    /// order is unsigned, like `BytesRef` comparison. Compile the result into
+    /// a DFA with [`Automaton::compile`].
+    #[must_use]
+    pub fn byte_range(
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        include_lower: bool,
+        include_upper: bool,
+    ) -> Self {
+        match (lower, upper) {
+            (None, None) => return Self::any_string(),
+            (Some(lo), Some(hi)) => match lo.cmp(hi) {
+                std::cmp::Ordering::Greater => return Self::nothing(),
+                std::cmp::Ordering::Equal => {
+                    return if include_lower && include_upper {
+                        Self::word(lo)
+                    } else {
+                        Self::nothing()
+                    };
+                }
+                std::cmp::Ordering::Less => {}
+            },
+            _ => {}
+        }
+        let mut nfa = Self::default();
+        nfa.start = nfa.new_state();
+        nfa.accept = nfa.new_state();
+        // the lower-boundary suffix: consume `suffix` exactly; at every
+        // position a greater byte drops into the free zone (the string is then
+        // strictly above `lower` and, once the shared prefix with `upper` is
+        // behind it, still below `upper`); after the whole suffix any
+        // continuation is above `lower`, and the string equal to it is
+        // accepted iff `include_lower`
+        let lo_path = |nfa: &mut Self, suffix: &[u8], entry: u32| {
+            let mut cursor = entry;
+            for &b in suffix {
+                if b < u8::MAX {
+                    let up = nfa.absorb(&Self::concat(
+                        &Self::single(b.saturating_add(1), u8::MAX),
+                        &Self::star(&Self::single(0, u8::MAX)),
+                    ));
+                    nfa.eps.push((cursor, up.start));
+                    nfa.eps.push((up.accept, nfa.accept));
+                }
+                let next = nfa.absorb(&Self::single(b, b));
+                nfa.eps.push((cursor, next.start));
+                cursor = next.accept;
+            }
+            let cont = nfa.absorb(&Self::concat(
+                &Self::single(0, u8::MAX),
+                &Self::star(&Self::single(0, u8::MAX)),
+            ));
+            nfa.eps.push((cursor, cont.start));
+            nfa.eps.push((cont.accept, nfa.accept));
+            if include_lower {
+                nfa.eps.push((cursor, nfa.accept));
+            }
+        };
+        // the upper-boundary suffix: consume `suffix` exactly; at every
+        // position a smaller byte drops into the free zone; nothing extends
+        // `upper`, and the string equal to it is accepted iff `include_upper`
+        // strings ending at a proper prefix of `hi` are strictly below it —
+        // and above `lower` (the path only runs once `hi[p] > lo[p]` decided
+        // the comparison) — so every non-final position accepts; the final
+        // position is the `hi` endpoint and answers to `include_upper`.
+        // `accept_entry` covers `hi[..p+1]` when it is still a proper prefix
+        // (true once the bounds diverged or `lower` is open; false on the
+        // `lower`-prefix path, where that string equals `lower` instead)
+        let hi_path = |nfa: &mut Self, suffix: &[u8], entry: u32, accept_entry: bool| {
+            let mut cursor = entry;
+            if accept_entry {
+                nfa.eps.push((cursor, nfa.accept));
+            }
+            for (i, &b) in suffix.iter().enumerate() {
+                if b > 0 {
+                    let down = nfa.absorb(&Self::concat(
+                        &Self::single(0, b - 1),
+                        &Self::star(&Self::single(0, u8::MAX)),
+                    ));
+                    nfa.eps.push((cursor, down.start));
+                    nfa.eps.push((down.accept, nfa.accept));
+                }
+                let next = nfa.absorb(&Self::single(b, b));
+                nfa.eps.push((cursor, next.start));
+                cursor = next.accept;
+                if i + 1 < suffix.len() {
+                    nfa.eps.push((cursor, nfa.accept));
+                }
+            }
+            if include_upper {
+                nfa.eps.push((cursor, nfa.accept));
+            }
+        };
+        match (lower, upper) {
+            (Some(lo), Some(hi)) => {
+                // consume the common prefix exactly, then branch at the first
+                // differing byte: strictly-between bytes drop into the free
+                // zone, `lo[p]` walks the lower suffix, `hi[p]` walks the
+                // upper suffix, anything above `hi[p]` is out of range
+                let shared = lo.iter().zip(hi.iter()).take_while(|(a, b)| a == b).count();
+                let chain = nfa.absorb(&Self::word(&lo[..shared]));
+                nfa.eps.push((nfa.start, chain.start));
+                let cursor = chain.accept;
+                if shared < lo.len() {
+                    let lb = lo[shared];
+                    let hb = hi[shared];
+                    if lb.saturating_add(1) <= hb.saturating_sub(1) {
+                        let mid = nfa.absorb(&Self::concat(
+                            &Self::single(lb.saturating_add(1), hb - 1),
+                            &Self::star(&Self::single(0, u8::MAX)),
+                        ));
+                        nfa.eps.push((cursor, mid.start));
+                        nfa.eps.push((mid.accept, nfa.accept));
+                    }
+                    let lo_entry = nfa.absorb(&Self::single(lb, lb));
+                    nfa.eps.push((cursor, lo_entry.start));
+                    lo_path(&mut nfa, &lo[shared + 1..], lo_entry.accept);
+                    let hi_entry = nfa.absorb(&Self::single(hb, hb));
+                    nfa.eps.push((cursor, hi_entry.start));
+                    hi_path(
+                        &mut nfa,
+                        &hi[shared + 1..],
+                        hi_entry.accept,
+                        !hi[shared + 1..].is_empty(),
+                    );
+                } else {
+                    // `lo` is a strict prefix of `hi`: strings equal to `lo`
+                    // are in range iff `include_lower`; every continuation is
+                    // above `lo`, so the upper boundary path over the rest of
+                    // `hi` bounds them
+                    if include_lower {
+                        nfa.eps.push((cursor, nfa.accept));
+                    }
+                    hi_path(&mut nfa, &hi[shared..], cursor, false);
+                }
+            }
+            (Some(lo), None) => {
+                let start = nfa.start;
+                lo_path(&mut nfa, lo, start);
+            }
+            (None, Some(hi)) => {
+                let start = nfa.start;
+                hi_path(&mut nfa, hi, start, true);
+            }
+            (None, None) => return Self::any_string(),
+        }
+        nfa
+    }
     /// An NFA for `word` within `max_edits` (0..=2) with transpositions (Lucene's
     /// `FuzzyQuery` default). Returns `None` above the supported distance. Compile the
     /// result into a DFA with [`Automaton::compile`].
@@ -1587,6 +1749,90 @@ impl Automaton {
         terms: &[(Vec<u8>, crate::codec::postings_reader::TermMeta)],
     ) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
         SortedWalk::new(terms, self).intersect()
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn naive_in_range(t: &[u8], lo: Option<&[u8]>, hi: Option<&[u8]>, il: bool, iu: bool) -> bool {
+        if let Some(l) = lo {
+            let c = t.cmp(l);
+            if c == std::cmp::Ordering::Less || (c == std::cmp::Ordering::Equal && !il) {
+                return false;
+            }
+        }
+        if let Some(h) = hi {
+            let c = t.cmp(h);
+            if c == std::cmp::Ordering::Greater || (c == std::cmp::Ordering::Equal && !iu) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn byte_range_agrees_with_a_naive_byte_compare() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: Vec<u8> = (0x61..=0x66).chain(0x2d..=0x2e).collect();
+        let mut terms: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..600 {
+            let n = (next() % 5) as usize;
+            let mut t = Vec::with_capacity(n);
+            for _ in 0..n {
+                t.push(alphabet[(next() % alphabet.len() as u64) as usize]);
+            }
+            terms.push(t);
+        }
+        for _ in 0..4000 {
+            let a = &terms[(next() % terms.len() as u64) as usize];
+            let b = &terms[(next() % terms.len() as u64) as usize];
+            let (lo, hi, il, iu) = if a <= b {
+                (
+                    Some(a.as_slice()),
+                    Some(b.as_slice()),
+                    next() % 2 == 0,
+                    next() % 2 == 0,
+                )
+            } else {
+                (
+                    Some(b.as_slice()),
+                    Some(a.as_slice()),
+                    next() % 2 == 0,
+                    next() % 2 == 0,
+                )
+            };
+            let aut = Automaton::compile(&Nfa::byte_range(lo, hi, il, iu));
+            for t in &terms {
+                assert_eq!(
+                    aut.run(t),
+                    naive_in_range(t, lo, hi, il, iu),
+                    "range {lo:?}..{hi:?} il={il} iu={iu} term {t:?}"
+                );
+            }
+        }
+        // open bounds
+        let open_lo = Automaton::compile(&Nfa::byte_range(Some(b"cc"), None, true, false));
+        assert!(open_lo.run(b"cc"));
+        assert!(open_lo.run(b"ccd"));
+        assert!(!open_lo.run(b"cb"));
+        let open_hi = Automaton::compile(&Nfa::byte_range(None, Some(b"ce"), false, false));
+        assert!(open_hi.run(b""));
+        assert!(open_hi.run(b"cd"));
+        assert!(!open_hi.run(b"ce"));
+        assert!(!open_hi.run(b"cef"));
+        // lo == hi
+        let point = Automaton::compile(&Nfa::byte_range(Some(b"ab"), Some(b"ab"), true, true));
+        assert!(point.run(b"ab"));
+        assert!(!point.run(b"aba"));
+        assert!(!point.run(b"aa"));
     }
 }
 
