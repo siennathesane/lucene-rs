@@ -489,6 +489,64 @@ impl<'a> SynonymScorer<'a> {
     }
 }
 
+impl SynonymScorer<'_> {
+    /// Block-max top-k: per impact block, the union's maximum possible
+    /// frequency is the sum of the members' boosted block maxima, scored with
+    /// the most favorable norm; blocks whose bound cannot reach the
+    /// collector's competitive threshold are skipped whole (Lucene's
+    /// `SynonymScorer` + merged `ImpactsSource`).
+    pub fn score_top_k(
+        &mut self,
+        c: &mut crate::search::collector::TopScoreDocCollector,
+        live: Option<&crate::index::live_docs::LiveDocs>,
+    ) {
+        if !matches!(self.sim, crate::search::searcher::SimWeight::Bm25(_)) {
+            loop {
+                self.doc = self.sync(self.doc.saturating_add(1));
+                if self.doc == NO_MORE_DOCS {
+                    return;
+                }
+                if live.is_none_or(|l| l.get(self.doc as u32)) {
+                    c.collect(self.doc, self.score());
+                }
+            }
+        }
+        let mut doc = self.sync(0);
+        while doc != NO_MORE_DOCS {
+            let min_comp = c.min_competitive_score;
+            let block_up_to = self
+                .postings
+                .iter()
+                .map(|(p, _)| p.doc_id_up_to(0))
+                .max()
+                .unwrap_or(NO_MORE_DOCS);
+            if min_comp > 0.0 {
+                let mut bound_freq = 0f32;
+                for (p, boost) in &self.postings {
+                    if p.doc_id() <= block_up_to {
+                        bound_freq = boost.mul_add(p.max_freq_up_to(0) as f32, bound_freq);
+                    }
+                }
+                if self.sim.score(bound_freq, 1) < min_comp {
+                    if block_up_to == NO_MORE_DOCS {
+                        return;
+                    }
+                    doc = self.sync(block_up_to.saturating_add(1));
+                    continue;
+                }
+            }
+            // score every union doc inside the current block
+            while doc <= block_up_to && doc != NO_MORE_DOCS {
+                if live.is_none_or(|l| l.get(doc as u32)) {
+                    self.doc = doc;
+                    c.collect(doc, self.score());
+                }
+                doc = self.sync(doc.saturating_add(1));
+            }
+        }
+    }
+}
+
 impl Scorer for SynonymScorer<'_> {
     fn doc_id(&self) -> i32 {
         self.doc
