@@ -124,6 +124,29 @@ pub enum Query {
     /// reader opened with soft deletes visible.
     SoftDeleted,
     MatchNone,
+    /// Lucene's `MatchNoDocsQuery`: matches nothing.
+    MatchNoDocs,
+    /// Lucene's `TermRangeQuery`: the terms of `field` inside the byte range
+    /// (unsigned byte order, open bounds where `None`), constant score.
+    TermRange {
+        field: String,
+        lower: Option<Vec<u8>>,
+        upper: Option<Vec<u8>>,
+        include_lower: bool,
+        include_upper: bool,
+    },
+    /// Lucene's `TermInSetQuery`: the union of the given terms (sorted, deduplicated),
+    /// constant score.
+    TermInSet {
+        field: String,
+        terms: std::sync::Arc<Vec<Vec<u8>>>,
+    },
+    /// Lucene's `NGramPhraseQuery`: an n-gram phrase that rewrites to a smaller
+    /// phrase over every n-th term (same match set, fewer postings to chase).
+    NGramPhrase {
+        n: u32,
+        phrase: PhraseQuery,
+    },
 }
 
 impl PartialEq for Query {
@@ -252,6 +275,35 @@ impl Query {
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Phrase(a), Self::Phrase(b)) => a == b,
             (
+                Self::TermRange {
+                    field: fa,
+                    lower: la,
+                    upper: ua,
+                    include_lower: ila,
+                    include_upper: iua,
+                },
+                Self::TermRange {
+                    field: fb,
+                    lower: lb,
+                    upper: ub,
+                    include_lower: ilb,
+                    include_upper: iub,
+                },
+            ) => fa == fb && la == lb && ua == ub && ila == ilb && iua == iub,
+            (
+                Self::TermInSet {
+                    field: fa,
+                    terms: ta,
+                },
+                Self::TermInSet {
+                    field: fb,
+                    terms: tb,
+                },
+            ) => fa == fb && ta == tb,
+            (Self::NGramPhrase { n: na, phrase: pa }, Self::NGramPhrase { n: nb, phrase: pb }) => {
+                na == nb && pa == pb
+            }
+            (
                 Self::Span {
                     field: fa,
                     query: qa,
@@ -265,6 +317,7 @@ impl Query {
             (Self::ConstantScore(a), Self::ConstantScore(b)) => a == b,
             (Self::MatchAll, Self::MatchAll)
             | (Self::MatchNone, Self::MatchNone)
+            | (Self::MatchNoDocs, Self::MatchNoDocs)
             | (Self::SoftDeleted, Self::SoftDeleted) => true,
             (
                 Self::PointBox {
@@ -464,6 +517,43 @@ impl Query {
         Self::ConstantScore(Box::new(self))
     }
 
+    /// Lucene's `TermRangeQuery`: terms inside the byte range, constant score.
+    #[must_use]
+    pub fn term_range(
+        field: impl Into<String>,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        include_lower: bool,
+        include_upper: bool,
+    ) -> Self {
+        Self::TermRange {
+            field: field.into(),
+            lower: lower.map(<[u8]>::to_vec),
+            upper: upper.map(<[u8]>::to_vec),
+            include_lower,
+            include_upper,
+        }
+    }
+
+    /// Lucene's `TermInSetQuery`: the union of the terms, constant score. The set is
+    /// sorted and deduplicated (Lucene packs and sorts it the same way).
+    #[must_use]
+    pub fn term_in_set(field: impl Into<String>, terms: &[&[u8]]) -> Self {
+        let mut set: Vec<Vec<u8>> = terms.iter().map(|t| t.to_vec()).collect();
+        set.sort_unstable();
+        set.dedup();
+        Self::TermInSet {
+            field: field.into(),
+            terms: std::sync::Arc::new(set),
+        }
+    }
+
+    /// Lucene's `NGramPhraseQuery` over `phrase`.
+    #[must_use]
+    pub const fn ngram_phrase(n: u32, phrase: PhraseQuery) -> Self {
+        Self::NGramPhrase { n, phrase }
+    }
+
     /// Simplifies to an equivalent query, repeating until nothing changes.
     #[must_use]
     pub fn rewrite(&self) -> Self {
@@ -515,6 +605,35 @@ fn rewrite_once(q: &Query) -> Query {
             })
         }
         Query::Boolean(b) => rewrite_boolean(b),
+        Query::NGramPhrase { n, phrase } => {
+            // Lucene's NGramPhraseQuery rewrite: with slop 0, an n-gram of at
+            // least three consecutive-position terms matches the same set over
+            // every n-th term plus the last one
+            let step = usize::try_from(*n).unwrap_or(usize::MAX);
+            let consecutive = phrase.terms.windows(2).all(|pair| match pair {
+                [(.., a), (.., b)] => *b == a.saturating_add(1),
+                _ => false,
+            });
+            let optimizable =
+                phrase.slop == 0 && step >= 2 && phrase.terms.len() >= 3 && consecutive;
+            if optimizable {
+                let last = phrase.terms.len().saturating_sub(1);
+                let kept: Vec<(Vec<u8>, u32)> = phrase
+                    .terms
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i.checked_rem(step) == Some(0) || *i == last)
+                    .map(|(_, (t, pos))| (t.clone(), *pos))
+                    .collect();
+                Query::Phrase(PhraseQuery {
+                    field: phrase.field.clone(),
+                    terms: kept,
+                    slop: 0,
+                })
+            } else {
+                Query::Phrase(phrase.clone())
+            }
+        }
         q => q.clone(),
     }
 }

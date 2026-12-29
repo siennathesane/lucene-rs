@@ -161,6 +161,7 @@ impl Reference {
             | Query::FunctionScore(_)
             | Query::FunctionRange(_)
             | Query::MatchNone
+            | Query::MatchNoDocs
             | Query::SoftDeleted => None,
             Query::I64Range {
                 field,
@@ -220,6 +221,46 @@ impl Reference {
             Query::Boost(inner, b) => self.score(inner, d, boost * b),
             Query::ConstantScore(inner) => self.score(inner, d, 0.0).map(|_| f64::from(boost)),
             Query::MatchAll => Some(f64::from(boost)),
+            Query::TermRange {
+                field,
+                lower,
+                upper,
+                include_lower,
+                include_upper,
+            } => {
+                let in_range = |t: &[u8]| {
+                    if let Some(l) = lower {
+                        let c = t.cmp(l);
+                        if c == std::cmp::Ordering::Less
+                            || (c == std::cmp::Ordering::Equal && !include_lower)
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(u) = upper {
+                        let c = t.cmp(u);
+                        if c == std::cmp::Ordering::Greater
+                            || (c == std::cmp::Ordering::Equal && !include_upper)
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                field_tokens(d, field)
+                    .iter()
+                    .any(|tok| in_range(tok.as_bytes()))
+                    .then(|| f64::from(boost))
+            }
+            Query::TermInSet { field, terms } => field_tokens(d, field)
+                .iter()
+                .any(|tok| terms.iter().any(|t| t.as_slice() == tok.as_bytes()))
+                .then(|| f64::from(boost)),
+            Query::NGramPhrase { phrase, .. } => {
+                // the engine rewrites the n-gram phrase to its phrase; the match
+                // set and scores are identical
+                self.score(&Query::Phrase(phrase.clone()), d, boost)
+            }
             Query::Phrase(p) => {
                 let toks = field_tokens(d, &p.field);
                 let mut freq = 0;

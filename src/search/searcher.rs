@@ -125,6 +125,12 @@ pub(super) enum Weight {
         score: f32,
     },
     /// Union of all terms matching an automaton, at a constant score.
+    /// Lucene's `TermInSetQuery`: the union of a sorted term set, constant score.
+    TermInSet {
+        field: String,
+        terms: std::sync::Arc<Vec<Vec<u8>>>,
+        score: f32,
+    },
     MultiTerm {
         field: String,
         automaton: crate::automaton::Automaton,
@@ -438,6 +444,45 @@ impl IndexSearcher {
                 query: query.clone(),
                 sim: self.span_sim_weight(field, query, boost),
             },
+            Query::TermRange {
+                field,
+                lower,
+                upper,
+                include_lower,
+                include_upper,
+            } => Weight::MultiTerm {
+                field: field.clone(),
+                automaton: crate::automaton::Automaton::compile(
+                    &crate::automaton::Nfa::byte_range(
+                        lower.as_deref(),
+                        upper.as_deref(),
+                        *include_lower,
+                        *include_upper,
+                    ),
+                ),
+                score: boost,
+            },
+            Query::TermInSet { field, terms } => Weight::TermInSet {
+                field: field.clone(),
+                terms: std::sync::Arc::clone(terms),
+                score: boost,
+            },
+            Query::NGramPhrase { phrase, .. } => {
+                // the rewrite collapses the n-gram phrase before the weight is
+                // built; the defensive path scores it as its phrase
+                let pairs: Vec<(Vec<u8>, f32)> = phrase
+                    .terms
+                    .iter()
+                    .map(|(t, _)| (t.clone(), boost))
+                    .collect();
+                let sim = self.term_sim_weight(&phrase.field, &pairs);
+                Weight::Phrase {
+                    field: phrase.field.clone(),
+                    terms: phrase.terms.clone(),
+                    sim,
+                    slop: phrase.slop,
+                }
+            }
             Query::Boost(inner, b) => self.create_weight(inner, boost * b),
             Query::ConstantScore(inner) => Weight::ConstantScore {
                 inner: Box::new(self.create_weight(inner, 0.0)),
@@ -445,7 +490,7 @@ impl IndexSearcher {
             },
             Query::MatchAll => Weight::MatchAll { score: boost },
             Query::SoftDeleted => Weight::SoftDeleted { score: boost },
-            Query::MatchNone => Weight::MatchNone,
+            Query::MatchNoDocs | Query::MatchNone => Weight::MatchNone,
         }
     }
 
@@ -599,6 +644,15 @@ impl IndexSearcher {
             } = &weight
             {
                 total = total.saturating_add(seg.multi_term_doc_freq_sum(field, automaton));
+                continue;
+            }
+            if let Weight::TermInSet { field, terms, .. } = &weight {
+                let sum = seg
+                    .terms_in_set(field, terms)
+                    .iter()
+                    .map(|(_, meta)| u64::from(meta.doc_freq))
+                    .sum::<u64>();
+                total = total.saturating_add(sum);
                 continue;
             }
             if let Weight::SoftDeleted { .. } = &weight {
@@ -1193,6 +1247,31 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             automaton,
             score,
         } => multi_term_scorer(seg, field, automaton, *score),
+        Weight::TermInSet {
+            field,
+            terms,
+            score,
+        } => {
+            let Some(info) = seg.field_infos().get(field) else {
+                return Ok(None);
+            };
+            let mut docs: Vec<u32> = Vec::new();
+            for (_, meta) in seg.terms_in_set(field, terms) {
+                let mut postings = seg.postings(info, &meta, false, false);
+                loop {
+                    let d = postings.next_doc();
+                    if d == crate::codec::postings_reader::NO_MORE_DOCS {
+                        break;
+                    }
+                    docs.push(u32::try_from(d).unwrap_or(u32::MAX));
+                }
+            }
+            docs.sort_unstable();
+            docs.dedup();
+            (!docs.is_empty()).then(|| -> BoxScorer {
+                Box::new(crate::search::scorer::RangeScorer::new(docs, *score))
+            })
+        }
         // knn scores are per-document similarities and feed the collector directly in
         // `score_segment`; a knn clause nested in a boolean query is not supported.
         Weight::Knn { .. } | Weight::MatchNone => None,
