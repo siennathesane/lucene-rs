@@ -130,6 +130,13 @@ pub(super) enum Weight {
         disjuncts: Vec<Self>,
         tie_breaker: f32,
     },
+    /// Lucene's `MultiPhraseQuery`: a phrase over slot unions.
+    MultiPhrase {
+        field: String,
+        slots: Vec<(Vec<Vec<u8>>, u32)>,
+        sim: Option<SimWeight>,
+        slop: u32,
+    },
     /// Lucene's `SynonymQuery`: one pseudo-term over the synonym set.
     Synonym {
         field: String,
@@ -546,6 +553,21 @@ impl IndexSearcher {
                     .collect(),
                 tie_breaker: d.tie_breaker,
             },
+            Query::MultiPhrase(m) => {
+                // every alternative occurrence contributes its stats (Lucene's
+                // allTermStats includes duplicates across slots)
+                let pairs: Vec<(Vec<u8>, f32)> = m
+                    .slots
+                    .iter()
+                    .flat_map(|(alts, _)| alts.iter().map(move |t| (t.clone(), boost)))
+                    .collect();
+                Weight::MultiPhrase {
+                    field: m.field.clone(),
+                    slots: m.slots.clone(),
+                    sim: self.term_sim_weight(&m.field, &pairs),
+                    slop: m.slop,
+                }
+            }
             Query::Synonym(s) => Weight::Synonym {
                 field: s.field.clone(),
                 terms: s.terms.clone(),
@@ -1250,7 +1272,9 @@ fn phrase_scorer<'a>(
         };
         let pos = i32::try_from(*pos)
             .map_err(|_| Error::IllegalArgument("phrase position too large".into()))?;
-        postings.push((seg.postings(&fi, &meta, true, false), pos, t.clone()));
+        let pe: Box<dyn crate::search::scorer::PhrasePostings + Send + 'a> =
+            seg.postings(&fi, &meta, true, false);
+        postings.push((pe, pos, vec![t.clone()]));
     }
     Ok(Some(PhraseScorer::new(
         postings,
@@ -1324,6 +1348,62 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
                 Box::new(crate::search::scorer::DisjunctionMaxScorer::new(
                     subs,
                     *tie_breaker,
+                ))
+            })
+        }
+        Weight::MultiPhrase {
+            field,
+            slots,
+            sim,
+            slop,
+        } => {
+            let Some(sim) = sim else {
+                return Ok(None);
+            };
+            let Some(info) = seg.field_infos().get(field) else {
+                return Ok(None);
+            };
+            if info.index_options.is_indexed_without_positions() {
+                return Err(Error::IllegalArgument(format!(
+                    "field \"{field}\" was indexed without position data; cannot run a phrase query"
+                )));
+            }
+            let mut phrase_postings: Vec<crate::search::scorer::PhraseSlot<'a>> =
+                Vec::with_capacity(slots.len());
+            for (alts, pos) in slots {
+                let pos = i32::try_from(*pos)
+                    .map_err(|_| Error::IllegalArgument("phrase position too large".into()))?;
+                let mut subs: Vec<Box<dyn crate::search::scorer::PhrasePostings + Send + 'a>> =
+                    Vec::with_capacity(alts.len());
+                let mut set = Vec::with_capacity(alts.len());
+                for t in alts {
+                    let Some((fi, meta)) = seg.term_meta(field, t) else {
+                        continue;
+                    };
+                    let pe: Box<dyn crate::search::scorer::PhrasePostings + Send + 'a> =
+                        seg.postings(&fi, &meta, true, false);
+                    subs.push(pe);
+                    set.push(t.clone());
+                }
+                if subs.is_empty() {
+                    // a slot none of whose terms exists: no match (Lucene's
+                    // `if (postings.isEmpty()) return null`)
+                    return Ok(None);
+                }
+                let enum_: Box<dyn crate::search::scorer::PhrasePostings + Send + 'a> =
+                    if subs.len() == 1 {
+                        subs.swap_remove(0)
+                    } else {
+                        Box::new(crate::search::scorer::UnionPostings::new(subs))
+                    };
+                phrase_postings.push((enum_, pos, set));
+            }
+            (!phrase_postings.is_empty()).then(|| -> BoxScorer {
+                Box::new(PhraseScorer::new(
+                    phrase_postings,
+                    sim.clone(),
+                    seg.norms(info.number),
+                    *slop,
                 ))
             })
         }

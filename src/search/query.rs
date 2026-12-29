@@ -149,6 +149,8 @@ pub enum Query {
     },
     /// Lucene's `SynonymQuery`: the union of the terms scored as one pseudo-term.
     Synonym(SynonymQuery),
+    /// Lucene's `MultiPhraseQuery`: a phrase whose positions accept several terms.
+    MultiPhrase(MultiPhraseQuery),
     /// Lucene's `DisjunctionMaxQuery`: the union of the disjuncts where a
     /// document scores the maximum disjunct score plus `tie_breaker` times
     /// every lower disjunct score.
@@ -310,6 +312,7 @@ impl Query {
                 na == nb && pa == pb
             }
             (Self::Synonym(a), Self::Synonym(b)) => a == b,
+            (Self::MultiPhrase(a), Self::MultiPhrase(b)) => a == b,
             (Self::DisjunctionMax(a), Self::DisjunctionMax(b)) => a == b,
             (
                 Self::Span {
@@ -635,6 +638,19 @@ fn rewrite_once(q: &Query) -> Query {
                 })
             }
         }
+        Query::MultiPhrase(m) => match m.slots.as_slice() {
+            // Lucene's rewrite: empty matches nothing; one slot is the plain
+            // union of its terms (its position is irrelevant)
+            [] => Query::MatchNoDocs,
+            [(alts, _)] => {
+                let mut b = BooleanQuery::new();
+                for t in alts {
+                    b = b.should(Query::Term(Term::from_bytes(m.field.clone(), t.clone())));
+                }
+                b.build()
+            }
+            _ => Query::MultiPhrase(m.clone()),
+        },
         Query::Synonym(s) => match s.terms.as_slice() {
             // Lucene's rewrite: the empty set matches nothing, and a single
             // unboosted term is a plain term query
@@ -915,6 +931,58 @@ impl PartialEq for DisjunctionMaxQuery {
     fn eq(&self, other: &Self) -> bool {
         self.disjuncts == other.disjuncts
             && self.tie_breaker.to_bits() == other.tie_breaker.to_bits()
+    }
+}
+
+/// Lucene's `MultiPhraseQuery`: a phrase whose query positions accept several
+/// term alternatives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiPhraseQuery {
+    pub field: String,
+    /// (term alternatives, position) — one entry per query position, in
+    /// insertion order
+    pub slots: Vec<(Vec<Vec<u8>>, u32)>,
+    /// Total edit distance the terms may move (0 = exact).
+    pub slop: u32,
+}
+
+impl MultiPhraseQuery {
+    #[must_use]
+    pub fn new(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            slots: Vec::new(),
+            slop: 0,
+        }
+    }
+    /// Sets the slop (total number of positions the terms may move).
+    #[must_use]
+    pub const fn slop(mut self, slop: u32) -> Self {
+        self.slop = slop;
+        self
+    }
+    /// Adds one term alternative at `position`.
+    #[must_use]
+    pub fn term_at(mut self, text: impl AsRef<[u8]>, position: u32) -> Self {
+        self.slots.push((vec![text.as_ref().to_vec()], position));
+        self
+    }
+    /// Adds several term alternatives at `position` (Lucene's `add(Term[], int)`).
+    #[must_use]
+    pub fn terms_at(
+        mut self,
+        texts: impl IntoIterator<Item = impl AsRef<[u8]>>,
+        position: u32,
+    ) -> Self {
+        self.slots.push((
+            texts.into_iter().map(|t| t.as_ref().to_vec()).collect(),
+            position,
+        ));
+        self
+    }
+    #[must_use]
+    pub const fn build(self) -> Query {
+        Query::MultiPhrase(self)
     }
 }
 

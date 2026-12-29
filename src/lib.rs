@@ -90,7 +90,7 @@ pub use index::{
 pub use queryparser::QueryParser;
 pub use search::function::{DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery};
 pub use search::{
-    BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,
-    ScoreDoc, SpanQuery, SynonymQuery, TopDocs,
+    BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, MultiPhraseQuery, Occur,
+    PhraseQuery, Query, ScoreDoc, SpanQuery, SynonymQuery, TopDocs,
 };
 pub use search::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};
