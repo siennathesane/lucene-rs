@@ -5,8 +5,8 @@
 
 // The reference model is plain float/integer math over small synthetic data, and failures should
 // panic loudly, so the numeric and unwrap lints are relaxed for this file only.
-#![allow(clippy::suboptimal_flops,
-    
+#![allow(
+    clippy::suboptimal_flops,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -163,6 +163,7 @@ impl Reference {
             | Query::FunctionRange(_)
             | Query::MatchNone
             | Query::MatchNoDocs
+            | Query::MultiPhrase(_)
             | Query::SoftDeleted => None,
             Query::I64Range {
                 field,

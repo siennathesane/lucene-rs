@@ -1,7 +1,7 @@
 // A test oracle: direct unwraps over a controlled corpus, and the byte-range
 // comparators read single-byte slices.
-#![allow(clippy::suboptimal_flops,
-    
+#![allow(
+    clippy::suboptimal_flops,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -309,6 +309,61 @@ fn disjunction_max_scores_max_plus_tie_breaker() {
         Query::term("body", "quick")
     );
     assert!(Query::disjunction_max(single, 1.5).is_err());
+}
+
+#[test]
+fn multi_phrase_matches_slot_alternatives() {
+    // doc 0: "one two three", doc 1: "one X two three", doc 2: "two three"
+    let dir = tempfile::tempdir().unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    for (id, toks) in [
+        ("0", vec!["one", "two", "three"]),
+        ("1", vec!["one", "x", "two", "three"]),
+        ("2", vec!["two", "three"]),
+    ] {
+        let mut d = Document::new().with(Field::string("id", id, Store::Yes));
+        for t in toks {
+            d.add(Field::text("body", t, Store::No));
+        }
+        w.add_document(&d).unwrap();
+    }
+    w.commit().unwrap();
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+
+    // slot 0 accepts one|two, slot 1 accepts three: doc 0 (one@0 three@2),
+    // doc 1 (three@3), doc 2 (two@0 three@1)
+    let q = lucene_rs::MultiPhraseQuery::new("body")
+        .terms_at(["one", "two"], 0)
+        .term_at("three", 1)
+        .build();
+    assert_eq!(
+        sort(ids(&s, &q)),
+        ["0", "1", "2"].map(String::from).to_vec()
+    );
+    assert_eq!(s.count(&q).unwrap(), 3);
+    // exact phrase over single alternatives: one three (positions 0,1) matches
+    // nothing here — the rewrite of a one-slot query is the term union
+    let single = lucene_rs::MultiPhraseQuery::new("body")
+        .terms_at(["one", "two"], 0)
+        .build();
+    let rewritten = single.rewrite();
+    let Query::Boolean(b) = &rewritten else {
+        panic!("one slot rewrites to a union, got {rewritten:?}");
+    };
+    assert_eq!(b.clauses.len(), 2);
+    // empty slots match nothing
+    assert_eq!(
+        lucene_rs::MultiPhraseQuery::new("body").build().rewrite(),
+        Query::MatchNoDocs
+    );
+    // slop: the alternatives move within one position of each other
+    let sloppy = lucene_rs::MultiPhraseQuery::new("body")
+        .term_at("one", 0)
+        .term_at("three", 1)
+        .slop(1)
+        .build();
+    // doc 0: one@0 three@2 (gap 2 > slop+1? matchLength = 2-0-1 = 1 <= 1 -> match)
+    assert_eq!(sort(ids(&s, &sloppy)), ["0"].map(String::from).to_vec());
 }
 
 #[test]

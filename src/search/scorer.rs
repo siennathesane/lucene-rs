@@ -516,12 +516,148 @@ impl Scorer for SynonymScorer<'_> {
     }
 }
 
+/// One phrase slot: its postings (a term enum or a slot union), the slot's
+/// query position and its term set (repeat detection).
+pub type PhraseSlot<'a> = (Box<dyn PhrasePostings + Send + 'a>, i32, Vec<Vec<u8>>);
+
+/// The postings surface the phrase scorer drives: a single term's enum or a
+/// slot union over several alternatives (Lucene's `MultiPhraseQuery`
+/// `UnionPostingsEnum`).
+pub trait PhrasePostings: Send {
+    fn doc_id(&self) -> i32;
+    fn next_doc(&mut self) -> i32;
+    fn advance(&mut self, target: i32) -> i32;
+    fn freq(&mut self) -> u32;
+    fn next_position(&mut self) -> u32;
+    fn cost(&self) -> i64;
+    fn doc_id_up_to(&self, level: usize) -> i32;
+    /// The block's maximum score contribution (impact bounds). Slot unions
+    /// carry Lucene's dummy impacts: an infinite bound disables the pruning.
+    fn max_impact_x(&self, level: usize, norm_inverse: &[f32; 256]) -> f32;
+}
+
+impl PhrasePostings for PostingsEnum<'_> {
+    fn doc_id(&self) -> i32 {
+        PostingsEnum::doc_id(self)
+    }
+    fn next_doc(&mut self) -> i32 {
+        PostingsEnum::next_doc(self)
+    }
+    fn advance(&mut self, target: i32) -> i32 {
+        PostingsEnum::advance(self, target)
+    }
+    fn freq(&mut self) -> u32 {
+        PostingsEnum::freq(self)
+    }
+    fn next_position(&mut self) -> u32 {
+        PostingsEnum::next_position(self)
+    }
+    fn cost(&self) -> i64 {
+        PostingsEnum::cost(self)
+    }
+    fn doc_id_up_to(&self, level: usize) -> i32 {
+        PostingsEnum::doc_id_up_to(self, level)
+    }
+    fn max_impact_x(&self, level: usize, norm_inverse: &[f32; 256]) -> f32 {
+        PostingsEnum::max_impact_x(self, level, norm_inverse)
+    }
+}
+
+/// The union of one phrase slot's alternatives: documents merge ascending and
+/// the positions of a doc merge sorted, duplicates kept — Lucene's
+/// `UnionPostingsEnum` (freq = merged position count, cost = sum).
+pub struct UnionPostings<'a> {
+    subs: Vec<Box<dyn PhrasePostings + Send + 'a>>,
+    cost: i64,
+    doc: i32,
+    pos_doc: i32,
+    pos_queue: Vec<u32>,
+    pos_idx: usize,
+}
+
+impl<'a> UnionPostings<'a> {
+    pub fn new(subs: Vec<Box<dyn PhrasePostings + Send + 'a>>) -> Self {
+        let cost = subs.iter().map(|s| s.cost()).sum();
+        Self {
+            subs,
+            cost,
+            doc: -1,
+            pos_doc: -2,
+            pos_queue: Vec::new(),
+            pos_idx: 0,
+        }
+    }
+
+    fn fill_positions(&mut self) {
+        self.pos_queue.clear();
+        for s in &mut self.subs {
+            if s.doc_id() == self.doc {
+                let f = s.freq();
+                for _ in 0..f {
+                    self.pos_queue.push(s.next_position());
+                }
+            }
+        }
+        self.pos_queue.sort_unstable();
+        self.pos_idx = 0;
+        self.pos_doc = self.doc;
+    }
+}
+
+impl PhrasePostings for UnionPostings<'_> {
+    fn doc_id(&self) -> i32 {
+        self.doc
+    }
+    fn next_doc(&mut self) -> i32 {
+        self.advance(self.doc.saturating_add(1))
+    }
+    fn advance(&mut self, target: i32) -> i32 {
+        let mut min = NO_MORE_DOCS;
+        for s in &mut self.subs {
+            let mut d = s.doc_id();
+            if d < target {
+                d = s.advance(target);
+            }
+            min = min.min(d);
+        }
+        self.doc = min;
+        min
+    }
+    fn freq(&mut self) -> u32 {
+        if self.pos_doc != self.doc {
+            self.fill_positions();
+        }
+        u32::try_from(self.pos_queue.len() - self.pos_idx).unwrap_or(u32::MAX)
+    }
+    fn next_position(&mut self) -> u32 {
+        if self.pos_doc != self.doc {
+            self.fill_positions();
+        }
+        let v = self.pos_queue.get(self.pos_idx).copied().unwrap_or(0);
+        self.pos_idx += 1;
+        v
+    }
+    fn cost(&self) -> i64 {
+        self.cost
+    }
+    fn doc_id_up_to(&self, level: usize) -> i32 {
+        self.subs
+            .iter()
+            .map(|s| s.doc_id_up_to(level))
+            .min()
+            .unwrap_or(NO_MORE_DOCS)
+    }
+    fn max_impact_x(&self, _level: usize, _norm_inverse: &[f32; 256]) -> f32 {
+        f32::INFINITY
+    }
+}
+
 /// Exact phrase: a conjunction over the terms' postings, confirmed by position matching.
 /// The phrase frequency (number of match start positions) is scored with BM25 using the sum
 /// of the terms' idf, like Lucene.
 pub struct PhraseScorer<'a> {
     /// (postings, query position), cheapest first
-    postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
+    postings: Vec<PhraseSlot<'a>>,
     sim: crate::search::searcher::SimWeight,
     norms: Option<&'a [u8]>,
     doc: i32,
@@ -533,8 +669,8 @@ pub struct PhraseScorer<'a> {
     slop: u32,
     /// Sloppy phrase frequency (sum of 1/(1+matchLength) over matches) for the current doc.
     sloppy_freq: f32,
-    /// Term bytes per query position (repeat detection).
-    terms: Vec<Vec<u8>>,
+    /// Term sets per query position (repeat detection: slots sharing a term).
+    terms: Vec<Vec<Vec<u8>>>,
     /// Sloppy state: current position per query ordinal, and positions left in the doc.
     slop_pos: Vec<i32>,
     slop_left: Vec<u32>,
@@ -551,13 +687,13 @@ pub struct PhraseScorer<'a> {
 
 impl<'a> PhraseScorer<'a> {
     pub fn new(
-        mut postings: Vec<(Box<PostingsEnum<'a>>, i32, Vec<u8>)>,
+        mut postings: Vec<PhraseSlot<'a>>,
         sim: crate::search::searcher::SimWeight,
         norms: Option<&'a [u8]>,
         slop: u32,
     ) -> Self {
         postings.sort_by_key(|(p, _, _)| p.cost());
-        let terms: Vec<Vec<u8>> = postings.iter().map(|(_, _, t)| t.clone()).collect();
+        let terms: Vec<Vec<Vec<u8>>> = postings.iter().map(|(_, _, t)| t.clone()).collect();
         let n = postings.len();
         PhraseScorer {
             postings,
@@ -1032,15 +1168,18 @@ impl<'a> PhraseScorer<'a> {
         for ord in 0..self.postings.len() {
             self.step_position(ord);
         }
-        // repeating terms (>= 2 query positions sharing bytes)
-        let mut counts: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
-        for t in &self.terms {
-            *counts.entry(t.as_slice()).or_insert(0) += 1;
+        // repeating slots (>= 2 query positions sharing a term — for single-term
+        // slots that is the same as sharing bytes)
+        let mut term_ords: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+        for set in &self.terms {
+            for t in set {
+                *term_ords.entry(t.as_slice()).or_insert(0) += 1;
+            }
         }
         let repeating: Vec<bool> = self
             .terms
             .iter()
-            .map(|t| counts[t.as_slice()] >= 2)
+            .map(|set| set.iter().any(|t| term_ords[t.as_slice()] >= 2))
             .collect();
         self.has_rpts = repeating.iter().any(|x| *x);
         if self.has_rpts {
