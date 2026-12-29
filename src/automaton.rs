@@ -1619,9 +1619,10 @@ impl<'a> SortedWalk<'a> {
 
     /// Total docFreq over every accepted term.
     #[must_use]
-    pub fn doc_freq_sum(&mut self) -> u64 {
+    pub fn doc_freq_sum(&mut self, df_prefix: &[u64]) -> u64 {
         let mut sink = DfSumSink {
             terms: self.terms,
+            df_prefix,
             total: 0,
         };
         self.visit(&mut sink);
@@ -1693,6 +1694,8 @@ fn range_end_bounded(
 /// Sums docFreq over the visited singles and bulk ranges.
 struct DfSumSink<'a> {
     terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    /// cumulative docFreq over `terms` (empty: scan ranges linearly)
+    df_prefix: &'a [u64],
     total: u64,
 }
 
@@ -1704,11 +1707,18 @@ impl WalkSink for DfSumSink<'_> {
     }
 
     fn on_range(&mut self, from: usize, end: usize) {
-        let sum = self.terms[from..end]
-            .iter()
-            .map(|(_, meta)| u64::from(meta.doc_freq))
-            .sum::<u64>();
-        self.total = self.total.saturating_add(sum);
+        if self.df_prefix.is_empty() {
+            let sum = self.terms[from..end]
+                .iter()
+                .map(|(_, meta)| u64::from(meta.doc_freq))
+                .sum::<u64>();
+            self.total = self.total.saturating_add(sum);
+        } else {
+            // the prefix sums are monotone: one subtraction per range
+            self.total = self
+                .total
+                .saturating_add(self.df_prefix[end] - self.df_prefix[from]);
+        }
     }
 }
 
@@ -1732,13 +1742,17 @@ impl WalkSink for CollectSink {
 impl Automaton {
     /// The doc-freq sum over the sorted dictionary for the terms this automaton
     /// accepts, pruning dead prefixes and bulk-summing universal subtrees
-    /// (Lucene's `IntersectTermsEnum` counting path, #39).
+    /// (Lucene's `IntersectTermsEnum` counting path, #39). `df_prefix` carries
+    /// the dictionary's cumulative docFreq (`df_prefix()[i]` = sum of the first
+    /// `i` entries); a universal range then costs one subtraction. Pass empty
+    /// to sum ranges linearly.
     #[must_use]
     pub fn walk_doc_freqs(
         &self,
         terms: &[(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+        df_prefix: &[u64],
     ) -> u64 {
-        SortedWalk::new(terms, self).doc_freq_sum()
+        SortedWalk::new(terms, self).doc_freq_sum(df_prefix)
     }
 
     /// Every accepted `(term, meta)` from the sorted dictionary, in order, with the
@@ -1877,7 +1891,7 @@ mod walk_tests {
         let terms = terms.as_slice();
         let mut walk = SortedWalk::new(terms, aut);
         assert_eq!(
-            walk.doc_freq_sum(),
+            walk.doc_freq_sum(&[]),
             naive_doc_freq(aut, terms),
             "count mismatch for {:?}",
             terms

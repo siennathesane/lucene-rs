@@ -53,6 +53,10 @@ pub struct LuceneFieldTerms {
     /// blocks interleave their own terms with sub-block terms, so no per-block
     /// key range exists to binary search — the entries must be walked in order.
     pub(crate) terms: Vec<(Vec<u8>, TermMeta)>,
+    /// Cumulative docFreq over `terms`, built on the first multi-term count
+    /// (`df_prefix()[i]` sums the first `i` entries) — a universal range then
+    /// costs one subtraction instead of a scan.
+    df_prefix: std::sync::OnceLock<Vec<u64>>,
 }
 
 impl LuceneFieldTerms {
@@ -67,6 +71,20 @@ impl LuceneFieldTerms {
             terms_index_fp: 0,
             norms_offset: None,
         }
+    }
+
+    /// The cumulative docFreq prefix over the dictionary, built once.
+    pub fn df_prefix(&self) -> &[u64] {
+        self.df_prefix.get_or_init(|| {
+            let mut p = Vec::with_capacity(self.terms.len() + 1);
+            let mut acc = 0u64;
+            p.push(0);
+            for (_, m) in &self.terms {
+                acc = acc.saturating_add(u64::from(m.doc_freq));
+                p.push(acc);
+            }
+            p
+        })
     }
 }
 
@@ -196,6 +214,7 @@ impl LuceneTermsReader {
                 has_offsets,
                 has_payloads,
                 terms: Vec::new(),
+                df_prefix: std::sync::OnceLock::new(),
             };
             let terms = materialize_dictionary(tim_view, tip_slice, &field, index_start, root_fp)?;
             map.insert(number, LuceneFieldTerms { terms, ..field });
