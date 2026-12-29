@@ -667,6 +667,197 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::suboptimal_flops)] // the oracle mirrors the impl's math
+    fn compound_sources_with_const_operands_eval_like_the_reference() {
+        // the arms the field-only combinators miss: const operands nested in
+        // every compound source, plus the degenerate scale range
+        let docs = [(3i64, 4i64), (0, 0), (7, 1), (-2, 9)];
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        for (n, m) in &docs {
+            let d = Document::new()
+                .with(Field::text("body", "rust search", Store::No))
+                .with(Field::numeric_i64("n", *n, Store::No))
+                .with(Field::numeric_i64("m", *m, Store::No));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+        let s = IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let reader = s.reader();
+        let seg = reader.segments().first().cloned().unwrap();
+        let n_src = DoubleValuesSource::field("n");
+        let m_src = DoubleValuesSource::field("m");
+        // scale over a constant: the segment range is degenerate (hi <= lo)
+        assert_eq!(
+            DoubleValuesSource::scale(0.0, 10.0, DoubleValuesSource::const_value(2.0))
+                .eval(&seg, 0),
+            0.0
+        );
+        let cases: Vec<(DoubleValuesSource, Box<dyn Fn(i64, i64) -> f64>)> = vec![
+            (
+                DoubleValuesSource::sum(vec![n_src.clone(), DoubleValuesSource::const_value(2.0)]),
+                Box::new(|n, _| n as f64 + 2.0),
+            ),
+            (
+                DoubleValuesSource::product(vec![
+                    n_src.clone(),
+                    DoubleValuesSource::const_value(2.0),
+                ]),
+                Box::new(|n, _| n as f64 * 2.0),
+            ),
+            (
+                DoubleValuesSource::min(vec![n_src.clone(), DoubleValuesSource::const_value(2.0)]),
+                Box::new(|n, _| (n as f64).min(2.0)),
+            ),
+            (
+                DoubleValuesSource::max(vec![n_src.clone(), DoubleValuesSource::const_value(2.0)]),
+                Box::new(|n, _| (n as f64).max(2.0)),
+            ),
+            (
+                DoubleValuesSource::div(n_src.clone(), DoubleValuesSource::const_value(2.0)),
+                Box::new(|n, _| n as f64 / 2.0),
+            ),
+            (
+                DoubleValuesSource::div(DoubleValuesSource::const_value(8.0), n_src.clone()),
+                Box::new(|n, _| if n == 0 { 0.0 } else { 8.0 / (n as f64) }),
+            ),
+            (
+                DoubleValuesSource::pow(n_src.clone(), DoubleValuesSource::const_value(2.0)),
+                Box::new(|n, _| (n as f64).powf(2.0)),
+            ),
+            (
+                DoubleValuesSource::pow(DoubleValuesSource::const_value(2.0), m_src.clone()),
+                Box::new(|_, m| 2.0f64.powf(m as f64)),
+            ),
+            (
+                DoubleValuesSource::linear(2.0, 1.0, m_src),
+                Box::new(|_, m| (m as f64) * 2.0 + 1.0),
+            ),
+            (
+                DoubleValuesSource::reciprocal(n_src),
+                Box::new(|n, _| if n == 0 { 0.0 } else { 1.0 / (n as f64) }),
+            ),
+        ];
+        for (doc, (n, m)) in docs.iter().enumerate() {
+            for (src, want) in &cases {
+                let got = src.eval(&seg, doc as u32);
+                assert!(
+                    (got - want(*n, *m)).abs() < 1e-9,
+                    "{src:?} doc {doc}: got {got} want {}",
+                    want(*n, *m)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn function_range_excluded_bounds_and_non_field_sources() {
+        let (_d, s) = build(&[(0, 5), (1, 10), (2, 15)]);
+        // an excluded lower bound over the field column (the fast path)
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("n"),
+            std::ops::Bound::Excluded(5.0),
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        let hits = ids(&s, &q);
+        assert_eq!(hits.len(), 2);
+        // excluded on both sides
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("n"),
+            std::ops::Bound::Excluded(5.0),
+            std::ops::Bound::Excluded(15.0),
+        )
+        .build();
+        assert_eq!(ids(&s, &q).len(), 1);
+        // a constant source takes the per-doc path: unbounded matches all,
+        // an excluded bound at the constant itself matches nothing
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::const_value(7.0),
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&s, &q).len(), 3);
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::const_value(7.0),
+            std::ops::Bound::Excluded(7.0),
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&s, &q).len(), 0);
+        // a doc missing the numeric column is skipped by the fast path
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        let d = Document::new()
+            .with(Field::string("id", "with-n", Store::Yes))
+            .with(Field::text("body", "rust search", Store::No))
+            .with(Field::numeric_i64("n", 5, Store::No));
+        w.add_document(&d).unwrap();
+        let d = Document::new()
+            .with(Field::string("id", "no-n", Store::Yes))
+            .with(Field::text("body", "rust search", Store::No));
+        w.add_document(&d).unwrap();
+        w.commit().unwrap();
+        let s2 = IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("n"),
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        let hits = ids(&s2, &q);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "with-n");
+        // a keyword column feeds the fast path non-numeric values: skipped
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        let d = Document::new()
+            .with(Field::text("body", "rust search", Store::No))
+            .with(Field::sorted_keyword("kw", "abc", Store::No));
+        w.add_document(&d).unwrap();
+        w.commit().unwrap();
+        let s3 = IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let q = FunctionRangeQuery::new(
+            DoubleValuesSource::field("kw"),
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )
+        .build();
+        assert_eq!(ids(&s3, &q).len(), 0);
+    }
+
+    #[test]
+    fn function_scorer_iterates_inside_a_conjunction() {
+        // the conjunction drives advance()/doc_id() on the FunctionScorer
+        let dir = tempfile::tempdir().unwrap();
+        let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+        for (id, n) in [("a", 3), ("b", 9), ("c", 6)] {
+            let d = Document::new()
+                .with(Field::string("id", id, Store::Yes))
+                .with(Field::text("body", "rust search engine", Store::No))
+                .with(Field::numeric_i64("n", n, Store::No));
+            w.add_document(&d).unwrap();
+        }
+        w.commit().unwrap();
+        let s = IndexSearcher::new(crate::DirectoryReader::open(dir.path()).unwrap());
+        let scored =
+            FunctionScoreQuery::new(Query::term("body", "rust"), DoubleValuesSource::field("n"))
+                .build();
+        let q = crate::search::BooleanQuery::new()
+            .must(scored)
+            .must(Query::term("body", "engine"))
+            .build();
+        let hits = ids(&s, &q);
+        let mut ordered: Vec<f32> = hits.iter().map(|h| h.1).collect();
+        ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // each clause adds its BM25 contribution; the function-score clause
+        // contributes the doc's own value, so the scores step by 3
+        assert!((ordered[1] - ordered[0] - 3.0).abs() < 1e-3);
+        assert!((ordered[2] - ordered[1] - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
     fn combinators_match_reference() {
         // the eval layer against a naive reference over the raw doc values
         let docs = [(3i64, 4i64), (0, 0), (7, 1), (-2, 9)];
