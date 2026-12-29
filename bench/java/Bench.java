@@ -129,6 +129,10 @@ public class Bench {
       runFuzz(searcher, args[1], args[2], null);
       return;
     }
+    if (args[1].equals("qtypedump") || args[1].equals("qtypebench")) {
+      runQType(searcher, args[1], args[2]);
+      return;
+    }
     if (args[1].equals("knndump") || args[1].equals("knnbench")) {
       runKnn(searcher, args[1], null);
       return;
@@ -207,6 +211,116 @@ public class Bench {
     for (int i = 0; i < medians.length; i++) sb.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.2f", medians[i]));
     sb.append("],\"sink\":").append(sink).append('}');
     System.out.println(sb);
+  }
+
+  // The stable term-query-family gate: same derivation as qtypegate.rs. Constant-score
+  // types use the exact boolean rewrite so counts and match sets are exact.
+  record QT(String name, Query query) {}
+
+  static List<QT> qtypeQueries(String queriesPath) throws Exception {
+    List<QT> out = new ArrayList<>();
+    for (String line : Files.readAllLines(Paths.get(queriesPath))) {
+      String[] kt = line.split("\t");
+      if (kt.length < 2) continue;
+      List<String> ws = new ArrayList<>();
+      for (String w : kt[1].split(" ")) {
+        if (!w.isEmpty() && !ws.contains(w)) ws.add(w);
+        if (ws.size() == 4) break;
+      }
+      if (ws.size() < 2) continue;
+      String w1 = ws.get(0);
+      String w2 = ws.get(1);
+      String w3 = ws.size() > 2 ? ws.get(2) : w1;
+      byte[] b1 = w1.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      String upper;
+      if (b1.length < 2 || b1[1] == (byte) 0xff) {
+        upper = new String(new byte[] {b1[0], 'z'}, java.nio.charset.StandardCharsets.UTF_8);
+      } else {
+        upper = new String(new byte[] {b1[0], (byte) (b1[1] + 1)}, java.nio.charset.StandardCharsets.UTF_8);
+      }
+      out.add(new QT(
+          "RANGE_" + w1,
+          new org.apache.lucene.search.TermRangeQuery("body", new org.apache.lucene.util.BytesRef(w1),
+              new org.apache.lucene.util.BytesRef(upper), true, false,
+              org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_BOOLEAN_REWRITE)));
+      List<org.apache.lucene.util.BytesRef> set = new ArrayList<>();
+      set.add(new org.apache.lucene.util.BytesRef(w1));
+      set.add(new org.apache.lucene.util.BytesRef(w2));
+      set.add(new org.apache.lucene.util.BytesRef(w1 + "e"));
+      out.add(new QT(
+          "IN_SET_" + w1 + "_" + w2,
+          new org.apache.lucene.search.TermInSetQuery(org.apache.lucene.search.MultiTermQuery.CONSTANT_SCORE_BOOLEAN_REWRITE,
+              "body", set)));
+      out.add(new QT(
+          "SYNONYM_" + w1 + "_" + w2,
+          new org.apache.lucene.search.SynonymQuery.Builder("body").addTerm(new Term("body", w1)).addTerm(new Term("body", w2)).build()));
+      out.add(new QT(
+          "DISMAX_" + w1 + "_" + w2,
+          new org.apache.lucene.search.DisjunctionMaxQuery(
+              List.of(new TermQuery(new Term("body", w1)), new TermQuery(new Term("body", w2))), 0.3f)));
+      org.apache.lucene.search.MultiPhraseQuery.Builder mpb = new org.apache.lucene.search.MultiPhraseQuery.Builder();
+      mpb.add(new Term[] {new Term("body", w1), new Term("body", w2)}, 0);
+      mpb.add(new Term[] {new Term("body", w3)}, 1);
+      out.add(new QT("MPHRASE_" + w1 + "_" + w2 + "_" + w3, mpb.build()));
+      mpb.setSlop(1);
+      out.add(new QT("MPHRASE_SLOPPY_" + w1 + "_" + w2 + "_" + w3, mpb.build()));
+      if (ws.size() >= 4) {
+        PhraseQuery.Builder pb = new PhraseQuery.Builder();
+        for (int i = 0; i < 4; i++) {
+          pb.add(new Term("body", ws.get(i)), i);
+        }
+        out.add(new QT("NGRAM_" + w1, new org.apache.lucene.search.NGramPhraseQuery(2, pb.build())));
+      }
+      if (out.size() >= 42) break;
+    }
+    return out;
+  }
+
+  static void runQType(IndexSearcher searcher, String mode, String queriesPath) throws Exception {
+    // the exact boolean rewrites of these term-range queries exceed the default
+    // clause cap (our engine has no cap) — raise it so both engines walk the
+    // same full expansion
+    org.apache.lucene.search.IndexSearcher.setMaxClauseCount(1 << 20);
+    List<QT> queries = qtypeQueries(queriesPath);
+    if (mode.equals("qtypedump")) {
+      // totals from a full walk: exact distinct docs on both engines
+      for (QT q : queries) {
+        TopDocs td = searcher.search(q.query, 3_000_000);
+        long total = td.totalHits.value();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(10, td.scoreDocs.length); i++) {
+          ScoreDoc sd = td.scoreDocs[i];
+          if (i > 0) sb.append(' ');
+          sb.append(sd.doc).append(':').append(String.format(java.util.Locale.ROOT, "%.4f", sd.score));
+        }
+        System.out.println(q.name + "\t" + total + "\t" + sb);
+      }
+      return;
+    }
+    int warmup = 3;
+    int timed = 20;
+    long sink = 0;
+    for (QT q : queries) sink += searcher.count(q.query);
+    for (int w = 0; w < warmup; w++) {
+      for (QT q : queries) sink += searcher.count(q.query);
+    }
+    StringBuilder json = new StringBuilder("{\"engine\":\"lucene\",\"per_query_us\":{");
+    boolean first = true;
+    for (QT q : queries) {
+      long total = 0;
+      for (int t = 0; t < timed; t++) {
+        long s = System.nanoTime();
+        long n = searcher.count(q.query);
+        total += System.nanoTime() - s;
+        sink += n;
+      }
+      if (!first) json.append(',');
+      first = false;
+      json.append('"').append(q.name).append("\":")
+          .append(String.format(java.util.Locale.ROOT, "%.2f", total / 1e3 / timed));
+    }
+    json.append("},\"sink\":").append(sink).append('}');
+    System.out.println(json);
   }
 
   // The multi-term-query gate: same deterministic derivation as fuzzbench.rs.
