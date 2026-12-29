@@ -373,3 +373,39 @@ fn match_no_docs_matches_nothing() {
     assert_eq!(s.count(&Query::MatchNoDocs).unwrap(), 0);
     assert_eq!(Query::MatchNoDocs, Query::MatchNoDocs);
 }
+
+#[test]
+fn dismax_union_walk_matches_the_or() {
+    // reproduce the big-corpus walk: many docs, two members with skewed dfs
+    let dir = tempfile::tempdir().unwrap();
+    let w = IndexWriter::open(dir.path(), IndexWriterConfig::default()).unwrap();
+    // 300 docs: 200 with griffith, 150 with observatory, 100 with both
+    for i in 0..300u32 {
+        let mut d = Document::new().with(Field::string("id", i.to_string(), Store::Yes));
+        if i < 200 {
+            d.add(Field::text("body", "griffith", Store::No));
+        }
+        if i >= 50 && i < 200 {
+            d.add(Field::text("body", "observatory", Store::No));
+        }
+        d.add(Field::text("body", format!("pad {}", i % 17), Store::No));
+        w.add_document(&d).unwrap();
+    }
+    w.commit().unwrap();
+    let s = IndexSearcher::new(DirectoryReader::open(dir.path()).unwrap());
+    let or = lucene_rs::BooleanQuery::new()
+        .should(Query::term("body", "griffith"))
+        .should(Query::term("body", "observatory"))
+        .build();
+    let dismax = Query::disjunction_max(
+        vec![
+            Query::term("body", "griffith"),
+            Query::term("body", "observatory"),
+        ],
+        0.3,
+    )
+    .unwrap();
+    let or_n = s.search(&or, 1000).unwrap().total_hits.value;
+    let dm_n = s.search(&dismax, 1000).unwrap().total_hits.value;
+    assert_eq!(or_n, dm_n, "union walk must match the OR");
+}

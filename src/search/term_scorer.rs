@@ -247,3 +247,91 @@ impl<'a> TermScorer<'a> {
         }
     }
 }
+
+/// Block-max top-k for a disjunction-max union of term scorers: per impact
+/// block the bound is the one-pass combination of the members' block maxima
+/// (`scoreMax + otherSum × tie`), and blocks that cannot reach the
+/// collector's competitive threshold are skipped whole.
+///
+/// Never calls `advance_shallow` on a member whose current doc already sits
+/// past the target — the shallow seek moves the shared decode state and a
+/// backward target underflows the impact scan.
+pub fn dismax_top_k(
+    subs: &mut [TermScorer],
+    tie: f32,
+    c: &mut crate::search::collector::TopScoreDocCollector,
+    live: Option<&crate::index::live_docs::LiveDocs>,
+) {
+    // the disjunction merge: only members AT the current doc advance; members
+    // ahead of the frontier keep their docs (they are future union docs —
+    // advancing them skips their matches)
+    let union_next = |subs: &mut [TermScorer], doc: i32| -> i32 {
+        let mut next = NO_MORE_DOCS;
+        for s in subs.iter_mut() {
+            let d = if s.doc_id() == doc {
+                s.advance(doc.saturating_add(1))
+            } else {
+                s.doc_id()
+            };
+            next = next.min(d);
+        }
+        next
+    };
+    let mut doc = union_next(subs, -1);
+    while doc != NO_MORE_DOCS {
+        let min_comp = c.min_competitive_score;
+        if min_comp > 0.0 {
+            let block_up_to = subs
+                .iter_mut()
+                .map(|s| s.advance_shallow(doc.max(s.doc_id())))
+                .fold(NO_MORE_DOCS, i32::max);
+            let mut score_max = 0f32;
+            let mut other_sum = 0f64;
+            for s in subs.iter_mut() {
+                let sc = s.get_max_score(block_up_to);
+                if sc >= score_max {
+                    other_sum += f64::from(score_max);
+                    score_max = sc;
+                } else {
+                    other_sum += f64::from(sc);
+                }
+            }
+            let bound = score_max + (other_sum * f64::from(tie)) as f32;
+            if bound < min_comp {
+                if block_up_to == NO_MORE_DOCS {
+                    return;
+                }
+                doc = subs
+                    .iter_mut()
+                    .map(|s| s.advance(block_up_to.saturating_add(1)))
+                    .fold(NO_MORE_DOCS, i32::min);
+                continue;
+            }
+        }
+        for s in subs.iter_mut() {
+            if s.doc_id() < doc {
+                s.advance(doc);
+            }
+        }
+        let mut score_max = 0f32;
+        let mut other_sum = 0f64;
+        for s in subs.iter_mut() {
+            if s.doc_id() == doc {
+                let sc = s.score();
+                if sc >= score_max {
+                    other_sum += f64::from(score_max);
+                    score_max = sc;
+                } else {
+                    other_sum += f64::from(sc);
+                }
+            }
+        }
+        if live.is_none_or(|l| l.get(doc as u32)) {
+            c.collect(
+                doc,
+                (score_max + (other_sum * f64::from(tie)) as f32) as f32,
+            );
+        }
+        doc = union_next(subs, doc);
+    }
+}
