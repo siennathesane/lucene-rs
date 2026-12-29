@@ -666,10 +666,11 @@ fn rewrite_once(q: &Query) -> Query {
             // least three consecutive-position terms matches the same set over
             // every n-th term plus the last one
             let step = usize::try_from(*n).unwrap_or(usize::MAX);
-            let consecutive = phrase.terms.windows(2).all(|pair| match pair {
-                [(.., a), (.., b)] => *b == a.saturating_add(1),
-                _ => false,
-            });
+            let consecutive = phrase
+                .terms
+                .iter()
+                .zip(phrase.terms.iter().skip(1))
+                .all(|((.., a), (.., b))| *b == a.saturating_add(1));
             let optimizable =
                 phrase.slop == 0 && step >= 2 && phrase.terms.len() >= 3 && consecutive;
             if optimizable {

@@ -691,7 +691,7 @@ impl IndexSearcher {
                     continue;
                 };
                 let mut n = 0u64;
-                let mut d = inner_scorer.doc_id();
+                let mut d = inner_scorer.next_doc(); // a fresh scorer's doc_id() is the -1 sentinel
                 while d != NO_MORE_DOCS {
                     n = n.saturating_add(1);
                     d = inner_scorer.next_doc();
@@ -934,7 +934,7 @@ fn sim_term_scorer<'a>(
 
 /// A clause that is a (possibly boosted, already folded into `sim`) BM25 term — the
 /// bulk scorers need BM25's impacts; other similarities fall to the generic paths.
-const fn as_bm25_term(w: &Weight) -> Option<(&Term, Option<&Bm25>)> {
+fn as_bm25_term(w: &Weight) -> Option<(&Term, Option<&Bm25>)> {
     match w {
         Weight::Term { term, sim } => match sim {
             Some(SimWeight::Bm25(b)) => Some((term, Some(b))),
