@@ -316,6 +316,21 @@ impl Scorer for FunctionScorer<'_> {
     }
 }
 
+/// Whether `v` sits inside the bound pair.
+fn in_bounds(v: f64, lower: &std::ops::Bound<f64>, upper: &std::ops::Bound<f64>) -> bool {
+    let lo_ok = match lower {
+        std::ops::Bound::Included(b) => v >= *b,
+        std::ops::Bound::Excluded(b) => v > *b,
+        std::ops::Bound::Unbounded => true,
+    };
+    let hi_ok = match upper {
+        std::ops::Bound::Included(b) => v <= *b,
+        std::ops::Bound::Excluded(b) => v < *b,
+        std::ops::Bound::Unbounded => true,
+    };
+    lo_ok && hi_ok
+}
+
 /// The matching documents for [`FunctionRangeQuery`], ascending.
 pub(crate) fn function_range_docs(
     seg: &SegmentReader,
@@ -325,10 +340,29 @@ pub(crate) fn function_range_docs(
 ) -> Vec<u32> {
     let max_doc = seg.max_doc();
     let mut docs = Vec::new();
-    let Some((lo, hi)) = source.segment_range_nonempty(seg) else {
+    // fast path: a plain field source reads the column directly — the per-doc
+    // eval re-resolves the field name 468k times otherwise
+    if let DoubleValuesSource::Field(name) = source {
+        if let Some(crate::index::doc_values::ColumnKeys::Ram(column)) = seg.column_keys(name) {
+            for (doc, values) in column.iter().enumerate() {
+                let Some(v) = values.first() else {
+                    continue;
+                };
+                let val = match v {
+                    crate::index::doc_values::SortValue::I64(n) => *n as f64,
+                    crate::index::doc_values::SortValue::F64(f) => *f,
+                    _ => continue,
+                };
+                if in_bounds(val, lower, upper) {
+                    docs.push(u32::try_from(doc).unwrap_or(u32::MAX));
+                }
+            }
+            return docs;
+        }
+    }
+    let Some((_lo, _hi)) = source.segment_range_nonempty(seg) else {
         return docs;
     };
-    let _ = (lo, hi);
     for doc in 0..max_doc {
         let v = source.eval(seg, doc);
         let lo_ok = match lower {

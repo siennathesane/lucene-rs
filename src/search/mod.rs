@@ -5,6 +5,8 @@ mod collector;
 mod page;
 pub use page::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};
 pub mod function;
+
+pub use function::{DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery};
 pub mod highlight;
 pub mod intervals;
 pub mod mlt;
