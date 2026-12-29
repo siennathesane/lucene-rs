@@ -88,6 +88,7 @@ pub use index::{
     SnapshotDeletionPolicy, Term,
 };
 pub use queryparser::QueryParser;
+pub use search::function::{DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery};
 pub use search::{
     BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,
     ScoreDoc, SpanQuery, TopDocs,
