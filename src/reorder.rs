@@ -282,7 +282,7 @@ impl BpReorderer {
         iter: u32,
     ) -> bool {
         for (i, &doc) in order.iter().enumerate() {
-            let mut bias = 0f64;
+            let mut bias = 0f32;
             for &t in &forward[doc as usize] {
                 let ti = t as usize;
                 let (from, to) = if i < half {
@@ -291,13 +291,13 @@ impl BpReorderer {
                     (right_df[ti], left_df[ti])
                 };
                 if to > 0 {
-                    bias += log2_approx(f64::from(to));
+                    bias += fast_log2(to);
                 }
                 if from > 0 {
-                    bias -= log2_approx(f64::from(from));
+                    bias -= fast_log2(from);
                 }
             }
-            biases[i] = bias as f32;
+            biases[i] = bias;
         }
         let max_left = biases[..half]
             .iter()
@@ -310,43 +310,79 @@ impl BpReorderer {
         if max_left - min_right <= iter as f32 {
             return false;
         }
-        // move docs across the split by bias order: the highest-bias left docs
-        // swap with the lowest-bias right docs
-        let mut left_idx: Vec<usize> = (0..half).collect();
-        let mut right_idx: Vec<usize> = (half..order.len()).collect();
-        left_idx.sort_by(|&a, &b| {
-            biases[b]
-                .partial_cmp(&biases[a])
+        // the move phase selects the top-half biases around the split (one O(n)
+        // introselect, Lucene's IntroSelector) rather than two full sorts: the
+        // docs whose bias belongs on the other side swap across, and the doc
+        // freqs update per moved doc
+        let len = order.len();
+        let mut pairs: Vec<(f32, u32)> = (0..len).map(|i| (biases[i], order[i])).collect();
+        // descending bias, ties by ascending doc (Lucene's comparePivot)
+        pairs.select_nth_unstable_by(half, |a, b| {
+            b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
         });
-        right_idx.sort_by(|&a, &b| {
-            biases[a]
-                .partial_cmp(&biases[b])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for k in 0..half.min(order.len() - half) {
-            let i = left_idx[k];
-            let j = right_idx[k];
-            // keep left_df/right_df in sync with the doc movement
-            for &t in &forward[order[i] as usize] {
+        // the docs in  are global doc ids; size the membership flags by
+        // the largest one in the slice
+        let size = order
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |d| usize::try_from(d).unwrap_or(0) + 1);
+        let mut belongs_left = vec![false; size];
+        for (_, doc) in &pairs[..half] {
+            belongs_left[*doc as usize] = true;
+        }
+        // walk both sides, swap the misplaced docs in order, updating the
+        // doc freqs per moved doc
+        let mut li = 0usize;
+        let mut ri = half;
+        while li < half && ri < len {
+            if belongs_left[order[li] as usize] {
+                li += 1;
+                continue;
+            }
+            if !belongs_left[order[ri] as usize] {
+                ri += 1;
+                continue;
+            }
+            for &t in &forward[order[li] as usize] {
                 left_df[t as usize] -= 1;
                 right_df[t as usize] += 1;
             }
-            for &t in &forward[order[j] as usize] {
+            for &t in &forward[order[ri] as usize] {
                 right_df[t as usize] -= 1;
                 left_df[t as usize] += 1;
             }
-            order.swap(i, j);
+            order.swap(li, ri);
+            li += 1;
+            ri += 1;
         }
         true
     }
 }
 
-/// log2 with a small table-free approximation — `log2(x) = exponent + log2(1.f)`.
-/// Lucene uses a lookup table; exact `log2` keeps the port simple and the
-/// ordering identical.
-fn log2_approx(x: f64) -> f64 {
-    x.log2()
+/// Lucene's `fastLog2`: the floor exponent plus a 256-entry mantissa table —
+/// the bias loop is the reorderer's hottest inner cycle and `f64::log2` per
+/// doc×term×iteration dominated it.
+fn fast_log2(i: u32) -> f32 {
+    debug_assert!(i > 0);
+    let floor_log2 = i.ilog2();
+    // Java masks shift counts mod 32 (floorLog2 == 0 shifts by 32 = no-op);
+    // Rust panics, so mask explicitly
+    let table_index = (i << ((32 - floor_log2) % 32)) >> (32 - 8);
+    floor_log2 as f32 + log2_table()[table_index as usize]
+}
+
+fn log2_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (1f64 + i as f64 / 256.0).log2() as f32;
+        }
+        t
+    })
 }
 
 /// The distinct selected terms with their doc frequencies (for tests and
