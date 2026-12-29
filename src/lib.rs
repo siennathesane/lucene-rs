@@ -91,6 +91,6 @@ pub use queryparser::QueryParser;
 pub use search::function::{DoubleValuesSource, FunctionRangeQuery, FunctionScoreQuery};
 pub use search::{
     BooleanQuery, HighlightPassage, Highlighter, IndexSearcher, Occur, PhraseQuery, Query,
-    ScoreDoc, SpanQuery, TopDocs,
+    ScoreDoc, SpanQuery, SynonymQuery, TopDocs,
 };
 pub use search::{FieldDoc, MissingValue, Selector, Sort, SortField, SortOrder};

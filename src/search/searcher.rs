@@ -125,6 +125,12 @@ pub(super) enum Weight {
         score: f32,
     },
     /// Union of all terms matching an automaton, at a constant score.
+    /// Lucene's `SynonymQuery`: one pseudo-term over the synonym set.
+    Synonym {
+        field: String,
+        terms: Vec<(Vec<u8>, f32)>,
+        sim: Option<SimWeight>,
+    },
     /// Lucene's `TermInSetQuery`: the union of a sorted term set, constant score.
     TermInSet {
         field: String,
@@ -292,6 +298,50 @@ impl IndexSearcher {
                     ));
                 }
                 (!scorers.is_empty()).then_some(SimWeight::Lm(scorers))
+            }
+        }
+    }
+
+    /// One pseudo-term similarity weight over the synonym set: the pseudo term's
+    /// doc frequency is the maximum of the terms' document frequencies and its
+    /// total frequency their sum (Lucene's `SynonymWeight`).
+    fn synonym_sim_weight(
+        &self,
+        field: &str,
+        terms: &[(Vec<u8>, f32)],
+        boost: f32,
+    ) -> Option<SimWeight> {
+        let config = self.similarity_of(field);
+        let c = self.reader.collection_stats(field)?;
+        let mut max_df = 0u64;
+        let mut ttf = 0u64;
+        for (bytes, _) in terms {
+            let Some(t) = self.reader.term_stats(field, bytes) else {
+                continue;
+            };
+            if t.doc_freq > 0 {
+                max_df = max_df.max(t.doc_freq);
+            }
+            ttf = ttf.saturating_add(t.total_term_freq);
+        }
+        if max_df == 0 {
+            return None;
+        }
+        match config {
+            SimilarityConfig::Bm25 => Some(SimWeight::Bm25(Bm25::new(
+                boost,
+                idf(max_df, c.doc_count),
+                // the average field length comes from the COLLECTION stats, like
+                // Lucene's similarity.scorer(boost, collectionStats, pseudoStats)
+                avg_field_length(c.sum_total_term_freq, c.doc_count),
+            ))),
+            SimilarityConfig::LmDirichlet { mu } => {
+                Some(SimWeight::Lm(vec![LmDirichlet::for_term(
+                    boost,
+                    mu,
+                    ttf,
+                    c.sum_total_term_freq,
+                )]))
             }
         }
     }
@@ -483,6 +533,11 @@ impl IndexSearcher {
                     slop: phrase.slop,
                 }
             }
+            Query::Synonym(s) => Weight::Synonym {
+                field: s.field.clone(),
+                terms: s.terms.clone(),
+                sim: self.synonym_sim_weight(&s.field, &s.terms, boost),
+            },
             Query::Boost(inner, b) => self.create_weight(inner, boost * b),
             Query::ConstantScore(inner) => Weight::ConstantScore {
                 inner: Box::new(self.create_weight(inner, 0.0)),
@@ -1241,6 +1296,28 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
                     docs, *score,
                 )))
             }
+        }
+        Weight::Synonym { field, terms, sim } => {
+            let Some(sim) = sim else {
+                return Ok(None);
+            };
+            let Some(info) = seg.field_infos().get(field) else {
+                return Ok(None);
+            };
+            let mut postings = Vec::with_capacity(terms.len());
+            for (t, boost) in terms {
+                let Some((fi, meta)) = seg.term_meta(field, t) else {
+                    continue;
+                };
+                postings.push((seg.postings(&fi, &meta, false, false), *boost));
+            }
+            (!postings.is_empty()).then(|| -> BoxScorer {
+                Box::new(crate::search::scorer::SynonymScorer::new(
+                    postings,
+                    sim.clone(),
+                    seg.norms(info.number),
+                ))
+            })
         }
         Weight::MultiTerm {
             field,

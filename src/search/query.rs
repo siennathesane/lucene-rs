@@ -147,6 +147,8 @@ pub enum Query {
         n: u32,
         phrase: PhraseQuery,
     },
+    /// Lucene's `SynonymQuery`: the union of the terms scored as one pseudo-term.
+    Synonym(SynonymQuery),
 }
 
 impl PartialEq for Query {
@@ -303,6 +305,7 @@ impl Query {
             (Self::NGramPhrase { n: na, phrase: pa }, Self::NGramPhrase { n: nb, phrase: pb }) => {
                 na == nb && pa == pb
             }
+            (Self::Synonym(a), Self::Synonym(b)) => a == b,
             (
                 Self::Span {
                     field: fa,
@@ -604,6 +607,15 @@ fn rewrite_once(q: &Query) -> Query {
                 query: r,
             })
         }
+        Query::Synonym(s) => match s.terms.as_slice() {
+            // Lucene's rewrite: the empty set matches nothing, and a single
+            // unboosted term is a plain term query
+            [] => Query::MatchNone,
+            [(t, b)] if b.to_bits() == 1.0f32.to_bits() => {
+                Query::Term(Term::from_bytes(s.field.clone(), t.clone()))
+            }
+            _ => Query::Synonym(s.clone()),
+        },
         Query::Boolean(b) => rewrite_boolean(b),
         Query::NGramPhrase { n, phrase } => {
             // Lucene's NGramPhraseQuery rewrite: with slop 0, an n-gram of at
@@ -791,6 +803,69 @@ impl PhraseQuery {
     #[must_use]
     pub const fn build(self) -> Query {
         Query::Phrase(self)
+    }
+}
+
+/// Lucene's `SynonymQuery`: the union of the terms scored as ONE pseudo-term.
+///
+/// The pseudo term's doc frequency is the maximum of the terms' document
+/// frequencies, and a document's frequency is the sum of the boosted per-term
+/// frequencies.
+#[derive(Clone, Debug)]
+pub struct SynonymQuery {
+    pub field: String,
+    /// (term bytes, per-term boost in (0, 1])
+    pub terms: Vec<(Vec<u8>, f32)>,
+}
+
+impl SynonymQuery {
+    #[must_use]
+    pub fn new(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            terms: Vec::new(),
+        }
+    }
+    /// Adds a term with boost 1.
+    #[must_use]
+    pub fn add_term(mut self, text: impl AsRef<[u8]>) -> Self {
+        self.terms.push((text.as_ref().to_vec(), 1.0));
+        self
+    }
+    /// Adds a term whose frequency contribution scales by `boost`
+    /// (Lucene requires a float in (0, 1]).
+    ///
+    /// # Errors
+    /// [`Error::IllegalArgument`](crate::Error::IllegalArgument) when `boost`
+    /// is outside (0, 1].
+    pub fn add_term_boosted(
+        mut self,
+        text: impl AsRef<[u8]>,
+        boost: f32,
+    ) -> Result<Self, crate::Error> {
+        if boost.is_nan() || !(boost > 0.0 && boost <= 1.0) {
+            return Err(crate::Error::IllegalArgument(
+                "boost must be a positive float between 0 (exclusive) and 1 (inclusive)".into(),
+            ));
+        }
+        self.terms.push((text.as_ref().to_vec(), boost));
+        Ok(self)
+    }
+    #[must_use]
+    pub const fn build(self) -> Query {
+        Query::Synonym(self)
+    }
+}
+
+impl PartialEq for SynonymQuery {
+    fn eq(&self, other: &Self) -> bool {
+        self.field == other.field
+            && self.terms.len() == other.terms.len()
+            && self
+                .terms
+                .iter()
+                .zip(&other.terms)
+                .all(|((a, ab), (b, bb))| a == b && ab.to_bits() == bb.to_bits())
     }
 }
 
