@@ -680,6 +680,53 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::mut_mut)] // the closure-sink adapter is `impl AnalyzerSink for &mut F`
+    fn analyzer_builders_and_sink_adapters() {
+        // stop words remove tokens; later tokens shift position by the gaps
+        let a = StandardAnalyzer::with_stop_words(["the", "of"]);
+        assert_eq!(
+            terms(&a, "the cat of the dog"),
+            [("cat".to_string(), 1u32), ("dog".to_string(), 4u32)]
+        );
+        // the english preset ships Lucene's ENGLISH_STOP_WORDS
+        let e = StandardAnalyzer::english();
+        assert_eq!(
+            terms(&e, "the quick fox"),
+            [("quick".to_string(), 1), ("fox".to_string(), 2)]
+        );
+        // over-length tokens split into chunks of `n` at successive positions
+        let m = StandardAnalyzer::new().max_token_length(3);
+        assert_eq!(
+            terms(&m, "abcdefgh"),
+            [
+                ("abc".to_string(), 0),
+                ("def".to_string(), 1),
+                ("gh".to_string(), 2)
+            ]
+        );
+        // an `Arc<T>` analyzer works like the plain one, driven through the
+        // closure-sink adapter
+        let arc = std::sync::Arc::new(StandardAnalyzer::new());
+        let mut got: Vec<(String, u32)> = Vec::new();
+        let mut sink = |t: &str, inc: u32, _s: u32, _e: u32| {
+            got.push((t.to_string(), inc));
+        };
+        arc.analyze("f", "a b", &mut &mut sink);
+        assert_eq!(got, [("a".to_string(), 1), ("b".to_string(), 1)]);
+    }
+
+    #[test]
+    fn fallback_widens_when_one_segment_spans_the_window() {
+        // a run of non-ASCII letters: every 16-char window is a single
+        // segment, forcing the widen-and-retry path
+        let text = format!("{}!", "\u{e9}".repeat(20));
+        let mut got = Vec::new();
+        for_each_word_segment(&text, &mut |seg| got.push(seg.to_string()));
+        let slow: Vec<&str> = text.split_word_bounds().collect();
+        assert_eq!(got, slow);
+    }
+
+    #[test]
     fn standard_uax29() {
         let t: Vec<String> = terms(
             &StandardAnalyzer::new(),
