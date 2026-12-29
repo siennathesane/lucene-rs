@@ -178,8 +178,9 @@ Panama vector module enabled.
   faster, prefix 140–327x, fuzzy 0.93–331x (median-of-medians 2.047x, match sets exact; the
   slowest row sits inside the Java-side run-to-run band)
 - the term-query family gate 42/42 dumps identical (full-walk totals and top-10 scores):
-  term ranges 140–851x faster, term-in-set 70–163x, synonyms/disjunction-max/multi-phrase
-  at parity to 2x
+  term ranges 140–851x faster, term-in-set 70–163x, multi-phrase 1.4–2.6x on the big-df
+  rows; synonym and disjunction-max scoring walk every match (0.2–0.7x on the big-df rows —
+  Lucene prunes those unions block-max; named follow-up)
 - BP index reordering 1.015x of Lucene's computeDocMap (50.0 s vs 50.8 s per 469k-doc
   partitioning at Lucene's defaults)
 - point-range and term×range counts at or ahead on every recorded query; the doc-value sort
