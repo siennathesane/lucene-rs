@@ -228,7 +228,73 @@ impl Scorer for DisjunctionScorer<'_> {
     }
 }
 
-/// Matches of `req` that `excl` does not match.
+/// Lucene's `DisjunctionMaxScorer`: the union of the disjuncts; a document
+/// scores the maximum sub score plus `tie_breaker` times every other sub
+/// score (a tied maximum leaves only the last one in full).
+pub struct DisjunctionMaxScorer<'a> {
+    subs: Vec<BoxScorer<'a>>,
+    tie_breaker: f32,
+    doc: i32,
+}
+
+impl<'a> DisjunctionMaxScorer<'a> {
+    pub const fn new(subs: Vec<BoxScorer<'a>>, tie_breaker: f32) -> Self {
+        Self {
+            subs,
+            tie_breaker,
+            doc: -1,
+        }
+    }
+}
+
+impl Scorer for DisjunctionMaxScorer<'_> {
+    fn doc_id(&self) -> i32 {
+        self.doc
+    }
+    fn next_doc(&mut self) -> i32 {
+        self.advance(self.doc.saturating_add(1))
+    }
+    fn advance(&mut self, target: i32) -> i32 {
+        let mut min = NO_MORE_DOCS;
+        for s in &mut self.subs {
+            let mut d = s.doc_id();
+            if d < target {
+                d = s.advance(target);
+            }
+            min = min.min(d);
+        }
+        self.doc = min;
+        min
+    }
+    // the arithmetic stays Lucene's double-rounding shape — mul_add would fuse
+    // the tie-breaker product and diverge bit-for-bit from the Java scorer
+    #[allow(clippy::suboptimal_flops)]
+    fn score(&mut self) -> f32 {
+        // Lucene's DisjunctionMaxScorer, one pass: the running maximum stays
+        // out of the sum, and every displaced or lower score lands in it —
+        // tied maxima leave only the last one in full, earlier ties carry the
+        // tie breaker
+        let doc = self.doc;
+        let mut score_max = 0f32;
+        let mut other_sum = 0f64;
+        for s in &mut self.subs {
+            if s.doc_id() == doc {
+                let sub = s.score();
+                if sub >= score_max {
+                    other_sum += f64::from(score_max);
+                    score_max = sub;
+                } else {
+                    other_sum += f64::from(sub);
+                }
+            }
+        }
+        (f64::from(score_max) + other_sum * f64::from(self.tie_breaker)) as f32
+    }
+    fn cost(&self) -> i64 {
+        self.subs.iter().map(|s| s.cost()).sum()
+    }
+}
+
 pub struct ReqExclScorer<'a> {
     req: BoxScorer<'a>,
     excl: BoxScorer<'a>,

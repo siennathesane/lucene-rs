@@ -5,7 +5,8 @@
 
 // The reference model is plain float/integer math over small synthetic data, and failures should
 // panic loudly, so the numeric and unwrap lints are relaxed for this file only.
-#![allow(
+#![allow(clippy::suboptimal_flops,
+    
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -256,6 +257,31 @@ impl Reference {
                 .iter()
                 .any(|tok| terms.iter().any(|t| t.as_slice() == tok.as_bytes()))
                 .then(|| f64::from(boost)),
+            Query::DisjunctionMax(dq) => {
+                // Lucene's one-pass combination: the running maximum stays out
+                // of the sum; displaced and lower scores carry the tie breaker
+                let mut matched = false;
+                let mut score_max = 0f64;
+                let mut other_sum = 0f64;
+                for q in &dq.disjuncts {
+                    let Some(sc) = self.score(q, d, boost) else {
+                        continue;
+                    };
+                    matched = true;
+                    if sc >= score_max {
+                        other_sum += score_max;
+                        score_max = sc;
+                    } else {
+                        other_sum += sc;
+                    }
+                }
+                if !matched {
+                    return None;
+                }
+                Some(f64::from(
+                    (score_max + other_sum * f64::from(dq.tie_breaker)) as f32,
+                ))
+            }
             Query::Synonym(s) => {
                 // the pseudo-term: df = max of the terms' dfs, freq = sum of the
                 // boosted per-term frequencies (BM25 over the pseudo stats)

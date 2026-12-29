@@ -149,6 +149,10 @@ pub enum Query {
     },
     /// Lucene's `SynonymQuery`: the union of the terms scored as one pseudo-term.
     Synonym(SynonymQuery),
+    /// Lucene's `DisjunctionMaxQuery`: the union of the disjuncts where a
+    /// document scores the maximum disjunct score plus `tie_breaker` times
+    /// every lower disjunct score.
+    DisjunctionMax(DisjunctionMaxQuery),
 }
 
 impl PartialEq for Query {
@@ -306,6 +310,7 @@ impl Query {
                 na == nb && pa == pb
             }
             (Self::Synonym(a), Self::Synonym(b)) => a == b,
+            (Self::DisjunctionMax(a), Self::DisjunctionMax(b)) => a == b,
             (
                 Self::Span {
                     field: fa,
@@ -551,6 +556,15 @@ impl Query {
         }
     }
 
+    /// Lucene's `DisjunctionMaxQuery` over the disjuncts.
+    ///
+    /// # Errors
+    /// [`Error::IllegalArgument`](crate::Error::IllegalArgument) when
+    /// `tie_breaker` is outside [0, 1].
+    pub fn disjunction_max(disjuncts: Vec<Self>, tie_breaker: f32) -> crate::Result<Self> {
+        DisjunctionMaxQuery::new(disjuncts, tie_breaker).map(Self::DisjunctionMax)
+    }
+
     /// Lucene's `NGramPhraseQuery` over `phrase`.
     #[must_use]
     pub const fn ngram_phrase(n: u32, phrase: PhraseQuery) -> Self {
@@ -606,6 +620,20 @@ fn rewrite_once(q: &Query) -> Query {
                 field: field.clone(),
                 query: r,
             })
+        }
+        Query::DisjunctionMax(d) => {
+            if let [only] = d.disjuncts.as_slice() {
+                return rewrite_once(only);
+            }
+            let rewritten: Vec<Query> = d.disjuncts.iter().map(rewrite_once).collect();
+            if rewritten == d.disjuncts {
+                Query::DisjunctionMax(d.clone())
+            } else {
+                Query::DisjunctionMax(DisjunctionMaxQuery {
+                    disjuncts: rewritten,
+                    tie_breaker: d.tie_breaker,
+                })
+            }
         }
         Query::Synonym(s) => match s.terms.as_slice() {
             // Lucene's rewrite: the empty set matches nothing, and a single
@@ -854,6 +882,39 @@ impl SynonymQuery {
     #[must_use]
     pub const fn build(self) -> Query {
         Query::Synonym(self)
+    }
+}
+
+/// Lucene's `DisjunctionMaxQuery`: the union of the disjuncts where a document
+/// scores the maximum disjunct score plus `tie_breaker` times every lower
+/// disjunct score (Lucene's `DisjunctionMaxScorer`).
+#[derive(Clone, Debug)]
+pub struct DisjunctionMaxQuery {
+    pub disjuncts: Vec<Query>,
+    pub tie_breaker: f32,
+}
+
+impl DisjunctionMaxQuery {
+    /// # Errors
+    /// [`Error::IllegalArgument`](crate::Error::IllegalArgument) when
+    /// `tie_breaker` is outside [0, 1].
+    pub fn new(disjuncts: Vec<Query>, tie_breaker: f32) -> Result<Self, crate::Error> {
+        if !(0.0..=1.0).contains(&tie_breaker) {
+            return Err(crate::Error::IllegalArgument(
+                "tieBreakerMultiplier must be in [0, 1]".into(),
+            ));
+        }
+        Ok(Self {
+            disjuncts,
+            tie_breaker,
+        })
+    }
+}
+
+impl PartialEq for DisjunctionMaxQuery {
+    fn eq(&self, other: &Self) -> bool {
+        self.disjuncts == other.disjuncts
+            && self.tie_breaker.to_bits() == other.tie_breaker.to_bits()
     }
 }
 
