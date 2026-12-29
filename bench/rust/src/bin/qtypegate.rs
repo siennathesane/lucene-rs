@@ -46,7 +46,8 @@ fn prefix_upper(w: &str) -> String {
     // the exclusive upper end of the two-byte prefix: second byte bumped once
     let b = w.as_bytes();
     if b.len() < 2 || b[1] == u8::MAX {
-        return String::from_utf8_lossy(&[b.first().copied().unwrap_or(b'a'), b'z']).into_owned();
+        let first = b.first().copied().unwrap_or(b'a');
+        return String::from_utf8_lossy(&[first, b'z']).into_owned();
     }
     let bumped = [b[0], b[1] + 1];
     String::from_utf8_lossy(&bumped).into_owned()
@@ -64,7 +65,7 @@ fn queries(path: &str) -> Vec<Q> {
         }
         let w1 = &ws[0];
         let w2 = &ws[1];
-        let w3 = ws.get(2).map(String::as_str).unwrap_or(w1);
+        let w3 = ws.get(2).map_or(w1.as_str(), String::as_str);
         out.push(Q {
             name: format!("RANGE_{w1}"),
             query: Query::term_range(
@@ -83,10 +84,7 @@ fn queries(path: &str) -> Vec<Q> {
         });
         out.push(Q {
             name: format!("SYNONYM_{w1}_{w2}"),
-            query: SynonymQuery::new(FIELD)
-                .add_term(w1)
-                .add_term(w2)
-                .build(),
+            query: SynonymQuery::new(FIELD).add_term(w1).add_term(w2).build(),
         });
         out.push(Q {
             name: format!("DISMAX_{w1}_{w2}"),
@@ -94,7 +92,7 @@ fn queries(path: &str) -> Vec<Q> {
                 vec![Query::term(FIELD, w1), Query::term(FIELD, w2)],
                 0.3,
             )
-            .unwrap_or_else(|_| Query::MatchNone),
+            .unwrap_or(Query::MatchNone),
         });
         out.push(Q {
             name: format!("MPHRASE_{w1}_{w2}_{w3}"),
@@ -131,7 +129,8 @@ fn queries(path: &str) -> Vec<Q> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let (Some(idx), Some(queries_path), Some(mode)) = (args.get(1), args.get(2), args.get(3)) else {
+    let (Some(idx), Some(queries_path), Some(mode)) = (args.get(1), args.get(2), args.get(3))
+    else {
         return Err("usage: qtypegate <idx> <queries> dump | bench <warmup> <timed>".into());
     };
     let reader = DirectoryReader::open(idx)?;

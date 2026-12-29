@@ -1,7 +1,7 @@
 //! `filterbench <corpus.txt> bench <warmup> <timed>`: the analysis-throughput
-//! gate against `bench/java/Bench.java`'s filterbench mode. HTMLStrip char
-//! filter + StandardAnalyzer (UAX#29, lowercased) + possessive filter over the
-//! first 1000 lines of the corpus.
+//! gate against `bench/java/Bench.java`'s filterbench mode: `HtmlStripCharFilter`
+//! plus `StandardAnalyzer` (UAX#29, lowercased) plus `EnglishPossessiveFilter`
+//! over the first 1000 lines of the corpus.
 
 // A measurement tool, not library code: timing math and conversions are fine here.
 #![allow(
