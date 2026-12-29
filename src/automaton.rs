@@ -1231,35 +1231,36 @@ mod tests {
 /// leaves the search machinery costs more than stepping the terms.
 const SEQUENTIAL_MAX: usize = 32;
 
+/// The per-hit callbacks of the sorted walk. One object per traversal keeps a
+/// single mutable borrow through the recursive descent.
+trait WalkSink {
+    fn on_match(&mut self, i: usize);
+    fn on_range(&mut self, from: usize, end: usize);
+}
+
 struct SortedWalk<'a> {
     terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
     aut: &'a Automaton,
+    /// scratch reused across every leaf-range visit (allocated once per walk,
+    /// not per node: the per-node vecs were measurable in the fuzzy profile)
+    states: Vec<usize>,
+    prev: Vec<u8>,
 }
 
 impl<'a> SortedWalk<'a> {
-    const fn new(
+    fn new(
         terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
         aut: &'a Automaton,
     ) -> Self {
         // the prefix docFreq sums build lazily: scattered patterns (fuzzy at
         // edit distance 1) never produce a universal subtree, and pre-building
         // a 2M-entry table per count() call was the whole query's cost
-        Self { terms, aut }
-    }
-
-    /// First index in `[from, to)` whose term does NOT start with `prefix`.
-    fn range_end_bounded(&self, from: usize, to: usize, prefix: &[u8]) -> usize {
-        let mut lo = from;
-        let mut hi = to;
-        while lo < hi {
-            let mid = usize::midpoint(lo, hi);
-            if self.terms[mid].0.starts_with(prefix) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        Self {
+            terms,
+            aut,
+            states: Vec::new(),
+            prev: Vec::new(),
         }
-        lo
     }
 
     /// Visits every accepted term: `on_term(i)` per matching term, `on_range(from, end)`
@@ -1277,13 +1278,10 @@ impl<'a> SortedWalk<'a> {
     /// scattered patterns — a fuzzy match at edit distance 1 keeps every term
     /// shorter than the target alive, and the walk visited ~90k of 2M terms per
     /// query before this.
-    fn walk(&self) -> (Vec<usize>, Vec<(usize, usize)>) {
-        let mut matches = Vec::new();
-        let mut ranges = Vec::new();
+    fn visit(&mut self, sink: &mut dyn WalkSink) {
         if !self.terms.is_empty() {
-            self.descend(0, self.terms.len(), 0, 0, &mut matches, &mut ranges);
+            self.descend(0, self.terms.len(), 0, 0, sink);
         }
-        (matches, ranges)
     }
 
     /// One true-byte node: every term in `lo..hi` starts with the node's prefix
@@ -1291,24 +1289,23 @@ impl<'a> SortedWalk<'a> {
     /// it, and the node's own term — the one string equal to the prefix — sorts
     /// first, when it exists.
     fn descend(
-        &self,
+        &mut self,
         lo: usize,
         hi: usize,
         depth: usize,
         state: usize,
-        matches: &mut Vec<usize>,
-        ranges: &mut Vec<(usize, usize)>,
+        sink: &mut dyn WalkSink,
     ) {
         if hi - lo <= SEQUENTIAL_MAX {
             // near the leaves the ranges are tiny: per-term stepping is exact
             // and cheaper than the search machinery
-            self.sequential(lo, hi, depth, state, matches, ranges);
+            self.sequential(lo, hi, depth, state, sink);
             return;
         }
         let mut lo = lo;
         if self.terms[lo].0.len() == depth {
             if self.aut.accepts(state) {
-                matches.push(lo);
+                sink.on_match(lo);
             }
             lo += 1;
         }
@@ -1318,7 +1315,7 @@ impl<'a> SortedWalk<'a> {
         if self.aut.is_universal_state(state) {
             // every continuation from here is accepted: the whole subtree
             // bulk-adds through the prefix docFreq sum
-            ranges.push((lo, hi));
+            sink.on_range(lo, hi);
             return;
         }
         for t in self.aut.state_transitions(state) {
@@ -1345,8 +1342,7 @@ impl<'a> SortedWalk<'a> {
                     end,
                     depth + 1,
                     usize::try_from(t.dest).unwrap_or(usize::MAX),
-                    matches,
-                    ranges,
+                    sink,
                 );
                 cur = end;
             }
@@ -1386,18 +1382,21 @@ impl<'a> SortedWalk<'a> {
     /// range share the node's first `depth` bytes, which the entry state
     /// already consumed.
     fn sequential(
-        &self,
+        &mut self,
         lo: usize,
         hi: usize,
         depth: usize,
         state: usize,
-        matches: &mut Vec<usize>,
-        ranges: &mut Vec<(usize, usize)>,
+        sink: &mut dyn WalkSink,
     ) {
         // states[d] = the automaton state after the node's `depth` bytes plus
-        // `d` more bytes of the current term's tail context
-        let mut states: Vec<usize> = vec![state];
-        let mut prev: Vec<u8> = Vec::new();
+        // `d` more bytes of the current term's tail context; both buffers are
+        // struct-level scratch reused across every node visit
+        let states = &mut self.states;
+        states.clear();
+        states.push(state);
+        let prev = &mut self.prev;
+        prev.clear();
         let mut i = lo;
         while i < hi {
             let term = self.terms[i].0.as_slice();
@@ -1421,22 +1420,22 @@ impl<'a> SortedWalk<'a> {
             if let Some(k) = dead_at {
                 // nothing under term[..=k] can be live: skip the whole group,
                 // bounded to this node's range
-                let end = self.range_end_bounded(i, hi, &term[..=k]).max(i + 1);
+                let end = range_end_bounded(self.terms, i, hi, &term[..=k]).max(i + 1);
                 i = end;
                 prev.clear();
                 prev.extend_from_slice(&term[..=k]);
                 continue;
             }
             if self.aut.is_universal_state(last) {
-                let end = self.range_end_bounded(i, hi, term).max(i + 1);
-                ranges.push((i, end));
+                let end = range_end_bounded(self.terms, i, hi, term).max(i + 1);
+                sink.on_range(i, end);
                 i = end;
                 prev.clear();
                 prev.extend_from_slice(term);
                 continue;
             }
             if self.aut.accepts(last) {
-                matches.push(i);
+                sink.on_match(i);
             }
             i += 1;
             prev.clear();
@@ -1458,32 +1457,26 @@ impl<'a> SortedWalk<'a> {
 
     /// Total docFreq over every accepted term.
     #[must_use]
-    pub fn doc_freq_sum(&self) -> u64 {
-        let (matches, ranges) = self.walk();
-        let mut total = 0u64;
-        for &i in &matches {
-            total = total.saturating_add(u64::from(self.terms[i].1.doc_freq));
-        }
-        for (from, end) in ranges {
-            // bulk ranges cover exactly the terms inside them, and their total
-            // size is bounded by the walk's visited terms: sum directly rather
-            // than maintaining a whole-dictionary prefix table (a prefix query
-            // hits one universal subtree per count — the table cost the entire
-            // query, the direct sum costs the range)
-            let sum = self.terms[from..end]
-                .iter()
-                .map(|(_, meta)| u64::from(meta.doc_freq))
-                .sum::<u64>();
-            total = total.saturating_add(sum);
-        }
-        total
+    pub fn doc_freq_sum(&mut self) -> u64 {
+        let mut sink = DfSumSink {
+            terms: self.terms,
+            total: 0,
+        };
+        self.visit(&mut sink);
+        sink.total
     }
 
     /// Every accepted `(term, meta)` in dictionary order: one merge loop over
     /// singles and bulk ranges by start index (ranges are disjoint and ascending).
     #[must_use]
-    pub fn intersect(&self) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
-        let (matches, ranges) = self.walk();
+    pub fn intersect(&mut self) -> Vec<(Vec<u8>, crate::codec::postings_reader::TermMeta)> {
+        let mut sink = CollectSink::default();
+        self.visit(&mut sink);
+        let CollectSink {
+            mut matches,
+            mut ranges,
+            ..
+        } = sink;
         let mut out = Vec::new();
         let mut mi = 0usize;
         let mut ri = 0usize;
@@ -1514,6 +1507,65 @@ impl<'a> SortedWalk<'a> {
             ri += 1;
         }
         out
+    }
+}
+
+/// First index in `[from, to)` whose term does NOT start with `prefix`.
+fn range_end_bounded(
+    terms: &[(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    from: usize,
+    to: usize,
+    prefix: &[u8],
+) -> usize {
+    let mut lo = from;
+    let mut hi = to;
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if terms[mid].0.starts_with(prefix) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Sums docFreq over the visited singles and bulk ranges.
+struct DfSumSink<'a> {
+    terms: &'a [(Vec<u8>, crate::codec::postings_reader::TermMeta)],
+    total: u64,
+}
+
+impl WalkSink for DfSumSink<'_> {
+    fn on_match(&mut self, i: usize) {
+        self.total = self
+            .total
+            .saturating_add(u64::from(self.terms[i].1.doc_freq));
+    }
+
+    fn on_range(&mut self, from: usize, end: usize) {
+        let sum = self.terms[from..end]
+            .iter()
+            .map(|(_, meta)| u64::from(meta.doc_freq))
+            .sum::<u64>();
+        self.total = self.total.saturating_add(sum);
+    }
+}
+
+/// Materializes the visited singles and bulk ranges in dictionary order.
+#[derive(Default)]
+struct CollectSink {
+    matches: Vec<usize>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl WalkSink for CollectSink {
+    fn on_match(&mut self, i: usize) {
+        self.matches.push(i);
+    }
+
+    fn on_range(&mut self, from: usize, end: usize) {
+        self.ranges.push((from, end));
     }
 }
 
@@ -1579,7 +1631,7 @@ mod walk_tests {
         let mut terms = terms.to_vec();
         terms.sort_by(|a, b| a.0.cmp(&b.0));
         let terms = terms.as_slice();
-        let walk = SortedWalk::new(terms, aut);
+        let mut walk = SortedWalk::new(terms, aut);
         assert_eq!(
             walk.doc_freq_sum(),
             naive_doc_freq(aut, terms),
