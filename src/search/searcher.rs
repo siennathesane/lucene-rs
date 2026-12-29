@@ -972,6 +972,7 @@ const fn as_bm25_term(w: &Weight) -> Option<(&Term, Option<&Bm25>)> {
 }
 
 /// Scores one segment, using Lucene's specialized bulk scorers where they apply.
+#[allow(clippy::too_many_lines)] // one arm per weight shape
 fn score_segment(w: &Weight, seg: &SegmentReader, c: &mut TopScoreDocCollector) -> Result<()> {
     let live = seg.live_docs();
     match w {
@@ -1462,10 +1463,8 @@ pub(super) fn scorer<'a>(w: &Weight, seg: &'a SegmentReader) -> Result<Option<Bo
             })
         }
         Weight::Synonym { field, terms, sim } => {
-            let Some(s) = synonym_scorer(seg, field, terms, sim.as_ref())? else {
-                return Ok(None);
-            };
-            Some(Box::new(s) as BoxScorer)
+            let s = synonym_scorer(seg, field, terms, sim.as_ref())?;
+            s.map(|sc| -> BoxScorer { Box::new(sc) })
         }
         Weight::MultiTerm {
             field,
