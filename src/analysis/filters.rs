@@ -5,9 +5,9 @@
 //! the token stream after it.
 //!
 //! The engine's analyzer pipeline is callback-based, so filters compose through
-//! two traits: [`CharFilter`] (text → text, applied first) and [`TokenFilter`]
+//! two traits: [`CharFilter`](crate::analysis::filters::CharFilter) (text → text, applied first) and [`TokenFilter`](crate::analysis::filters::TokenFilter)
 //! (token vector → token vector, applied after the base tokenizer).
-//! [`FilteredAnalyzer`] chains a char filter, a base analyzer and ordered token
+//! [`FilteredAnalyzer`](crate::analysis::filters::FilteredAnalyzer) chains a char filter, a base analyzer and ordered token
 //! filters into one [`Analyzer`].
 //!
 //! Every filter is checked against a brute-force reference or Lucene-documented
