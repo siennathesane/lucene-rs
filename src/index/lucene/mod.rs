@@ -34,8 +34,11 @@ use std::path::Path;
 pub(crate) mod doc_values;
 pub(crate) mod dv_reader;
 pub(crate) mod points;
+pub(crate) mod points_nd;
 pub(crate) mod points_reader;
 pub(crate) mod postings;
+pub mod quantized;
+pub mod quantizer;
 pub(crate) mod reader;
 pub(crate) mod segment_writer;
 pub(crate) mod stored;
@@ -490,6 +493,9 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         if f.index_options != IndexOptions::None && !f.has_norms {
             bits |= 0x2; // OMIT_NORMS
         }
+        if f.store_payloads {
+            bits |= 0x4; // STORE_PAYLOADS
+        }
         out.write_byte(bits);
         out.write_byte(match f.index_options {
             IndexOptions::None => 0,
@@ -515,7 +521,11 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
         if f.vector.is_some() {
             attributes.push((
                 "PerFieldKnnVectorsFormat.format".to_string(),
-                VECTORS_FORMAT.to_string(),
+                if f.vector_quantized {
+                    crate::index::lucene::quantized::QUANT_FORMAT.to_string()
+                } else {
+                    VECTORS_FORMAT.to_string()
+                },
             ));
             attributes.push((
                 "PerFieldKnnVectorsFormat.suffix".to_string(),
@@ -547,10 +557,14 @@ pub fn fnm_image(id: &[u8; 16], infos: &crate::index::field_infos::FieldInfos) -
             ));
         }
         write_map_of_strings(&mut out, &attributes);
-        out.write_vint(u32::from(f.point_kind.is_some()));
+        out.write_vint(if f.point_kind.is_some() {
+            f.point_dims
+        } else {
+            0
+        }); // pointDimensionCount
         if f.point_kind.is_some() {
-            out.write_vint(1); // pointIndexDimensionCount
-            out.write_vint(8); // pointNumBytes (i64/f64)
+            out.write_vint(f.point_dims); // pointIndexDimensionCount
+            out.write_vint(f.point_num_bytes); // pointNumBytes
         }
         let (dim, sim) = f.vector.unwrap_or((0, crate::VectorSim::Euclidean));
         out.write_vint(dim);
@@ -755,9 +769,13 @@ mod tests {
                 has_norms: false,
                 doc_values: None,
                 point_kind: None,
+                point_dims: 1,
+                point_num_bytes: 8,
                 vector: None,
                 dv_multi: false,
                 soft_deletes: false,
+                store_payloads: false,
+                vector_quantized: false,
             })
             .unwrap();
         let fnm = fnm_image(&id, &infos).unwrap();

@@ -130,6 +130,8 @@ impl StoredFieldsWriter {
             .iter()
             .map(|&o| old[usize::try_from(o).unwrap_or(usize::MAX)].clone())
             .collect();
+        // once per flush cycle: re-sum the reordered records' capacities
+        self.records_ram = self.records.iter().map(Vec::capacity).sum();
     }
 }
 

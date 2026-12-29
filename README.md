@@ -184,50 +184,6 @@ Both directions are gated in CI:
 | `analysis` | `StandardAnalyzer` (UAX#29), `WhitespaceAnalyzer`, `SimpleAnalyzer`, `KeywordAnalyzer`, `PerFieldAnalyzerWrapper` |
 | `queryparser` | classic `QueryParser` |
 
-### Lucene compatibility
-
-The written index format is Apache Lucene 10.6.1's own (Lucene104 postings, Lucene103
-BlockTree terms, Lucene90 doc values, Lucene90 stored fields, Lucene90 BKD points,
-Lucene99 HNSW vectors, Lucene99 norms). Indexes written here open in Apache Lucene
-(`bench/java/LuceneGate.java` + `CheckIndex -level 3` gate every file), and the reader
-tiers open Lucene-written indexes.
-
-### Not yet
-
-An FST-style term dictionary — Lucene prunes fuzzy count at arc granularity, so scattered
-fuzzy counts run a few times slower here (match sets are exact, and wildcard/prefix counts
-are faster) — similarities beyond BM25, and multi-block BKD point ranges at Lucene's exact
-leaf-visit granularity.
-
-`search_after` collects hits after a score/sort-value and document-ID boundary, without
-cursor state or a total count. Call `count` separately when needed.
-
-before upgrading; downgrade requires restoring the backup.
-
-## Correctness
-
-- **Against Lucene.** `bench/` indexes the same corpus with both engines and diffs the top-10
-  of every query. The text suite is 1,201/1,201 identical (docs, order, bit-identical scores,
-  hit counts); the newer gates add prefix/wildcard/fuzzy match sets exactly equal on 60
-  derived queries, sloppy phrases 300/300, offset spans 60/60, and point ranges equal.
-  See [`bench/README.md`](bench/README.md).
-- **Against a brute-force model.** `tests/random_vs_reference.rs` indexes random documents
-  across many segments (flushes and merges) and checks 1,500 random queries of every shape
-  against BM25 computed directly from the raw tokens. Planting bugs in the pruning or matching
-  logic makes it fail.
-- **Lucene compatibility.** `bench/java/LuceneGate.java` reads Rust-written indexes and
-  `lucgate` reads Lucene-written ones; `org.apache.lucene.index.CheckIndex -level 3`
-  validates every written file.
-- **Lifecycle.** `tests/index_lifecycle.rs` covers updates and deletes across flushes and
-  merges, commit visibility, reopen, locking, rollback, corruption detection and the parser;
-  `tests/concurrent_nrt.rs` covers concurrent indexing and near-real-time visibility;
-  `tests/soft_deletes.rs` covers soft-deleted documents: invisibility, recovery reads,
-  reopen, and merge retention; `tests/index_sort.rs` covers index-time sorting: flush and
-  merge order, missing keys, recorded sort, and early-terminating sorted search;
-  `tests/commit_snapshots.rs` covers the commit surface: snapshot policies (refcounting,
-  cleanup across merges, release, persistence across reopen), commit user data, rollback,
-  and opening writers or readers from a specific commit.
-
 ## Performance
 
 Recorded single-threaded mean latency per query (per-query median across three rounds;

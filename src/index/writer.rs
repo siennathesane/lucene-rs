@@ -1143,26 +1143,34 @@ impl IndexWriter {
                 .or_default()
                 .push(file);
         }
-        state.infos.segments.splice(
-            range,
-            merged.as_ref().map(|(info, soft)| {
-                let (del_gen, hard) = liv_materialized.unwrap_or((0, 0));
-                SegmentCommitInfo {
-                    name: name.clone(),
-                    max_doc: info.max_doc,
-                    del_gen,
-                    // the retained marks are already deletions in the published
-                    // live docs; the sidecar keeps the soft accounting
-                    del_count: if soft.is_some() { hard } else { 0 },
-                    soft_del_gen: u64::from(soft.is_some()),
-                    soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
-                    field_infos_gen: -1,
-                    doc_values_gen: -1,
-                    id: crate::index::lucene::segment_id(&name),
-                    files: info.files.clone(),
-                }
-            }),
-        );
+        // remove exactly the merged sources by name and insert the merged segment at
+        // the first source's position (tiered sources need not be adjacent)
+        let source_names: Vec<String> = segs.iter().map(|s| s.name.clone()).collect();
+        state
+            .infos
+            .segments
+            .retain(|s| !source_names.contains(&s.name));
+        let merged_info = merged.as_ref().map(|(info, soft)| {
+            let (del_gen, hard) = liv_materialized.unwrap_or((0, 0));
+            SegmentCommitInfo {
+                name: name.clone(),
+                max_doc: info.max_doc,
+                del_gen,
+                // the retained marks are already deletions in the published
+                // live docs; the sidecar keeps the soft accounting
+                del_count: if soft.is_some() { hard } else { 0 },
+                soft_del_gen: u64::from(soft.is_some()),
+                soft_del_count: soft.as_ref().map_or(0, SoftDeletes::num_marked),
+                field_infos_gen: -1,
+                doc_values_gen: -1,
+                id: crate::index::lucene::segment_id(&name),
+                files: info.files.clone(),
+            }
+        });
+        if let Some(info) = merged_info {
+            let at = first_index.min(state.infos.segments.len());
+            state.infos.segments.insert(at, info);
+        }
         state.pending_segments.push(name);
         for s in segs {
             state.readers.remove(&s.name);

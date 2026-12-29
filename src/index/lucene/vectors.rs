@@ -60,6 +60,9 @@ fn builds_graph(count: usize) -> bool {
 }
 
 pub struct LuceneVectorsWriter {
+    /// HNSW group writers include the graph (`.vex`/`.vem`); the raw float
+    /// delegate of the quantized format is flat-only (`Lucene99FlatVectorsFormat`).
+    pub graph: bool,
     pub vec: LuceneOut,
     pub vemf: LuceneOut,
     pub vex: LuceneOut,
@@ -77,6 +80,7 @@ impl LuceneVectorsWriter {
         let mut vem = LuceneOut::new();
         index_header(&mut vem, GRAPH_META_CODEC, GRAPH_VERSION, id, suffix);
         Self {
+            graph: true,
             vec,
             vemf,
             vex,
@@ -107,7 +111,9 @@ impl LuceneVectorsWriter {
         }
         let ordinal = similarity_ordinal(sim);
         self.write_flat(number, ordinal, dim, count, vectors);
-        self.write_graph(number, sim, ordinal, dim, count, vectors);
+        if self.graph {
+            self.write_graph(number, sim, ordinal, dim, count, vectors);
+        }
         Ok(())
     }
 
@@ -254,15 +260,18 @@ impl LuceneVectorsWriter {
         self.vemf.write_int(u32::MAX);
         self.vemf.footer();
         self.vec.footer();
-        self.vem.write_int(u32::MAX);
-        self.vem.footer();
-        self.vex.footer();
-        vec![
+        let mut files = vec![
             (".vec".to_string(), self.vec.buf().to_vec()),
             (".vemf".to_string(), self.vemf.buf().to_vec()),
-            (".vem".to_string(), self.vem.buf().to_vec()),
-            (".vex".to_string(), self.vex.buf().to_vec()),
-        ]
+        ];
+        if self.graph {
+            self.vem.write_int(u32::MAX);
+            self.vem.footer();
+            self.vex.footer();
+            files.push((".vem".to_string(), self.vem.buf().to_vec()));
+            files.push((".vex".to_string(), self.vex.buf().to_vec()));
+        }
+        files
     }
 }
 

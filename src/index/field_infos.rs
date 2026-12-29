@@ -23,6 +23,9 @@ pub struct FieldInfo {
     pub point_num_bytes: u32,
     /// The field carries a dense knn vector: dimension and similarity.
     pub vector: Option<(u32, VectorSim)>,
+    /// The knn vectors are scalar-quantized (`Lucene104ScalarQuantizedVectorsFormat`)
+    /// instead of the default HNSW format.
+    pub vector_quantized: bool,
     /// Some document of the field carries more than one doc value (Lucene's
     /// `SORTED_NUMERIC`/`SORTED_SET` against `NUMERIC`/`SORTED`/`BINARY`). Fixed
     /// for the whole index once any segment was written.
@@ -30,6 +33,8 @@ pub struct FieldInfo {
     /// The field designates Lucene's soft-deletes marker: its per-document value
     /// marks the soft-deleted documents (`.fnm` flags bit 0x8).
     pub soft_deletes: bool,
+    /// Per-position payloads ride the postings (`.fnm` flags bit 0x4).
+    pub store_payloads: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,8 +108,10 @@ impl FieldInfos {
             point_dims: ft.point_dims,
             point_num_bytes: ft.point_num_bytes,
             vector: ft.vector,
+            vector_quantized: ft.vector_quantized,
             dv_multi: false,
             soft_deletes: false,
+            store_payloads: ft.payloads && ft.index_options.has_positions(),
         })?;
         Ok(number)
     }
