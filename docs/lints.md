@@ -14,6 +14,11 @@ the hottest paths (decoding 256-value blocks, skipping, scoring, collecting):
 - `src/search/{bulk,term_scorer,collector,util,scorer}.rs`
 - `src/sim.rs`, `src/index/{buffer,terms,segment_writer}.rs`
 
+`src/analysis.rs` joins this group for the word-boundary scanner: it is the Rust counterpart of
+Lucene's JFlex `StandardTokenizerImpl` and walks byte offsets into the text; every index it takes
+is a char boundary established by the scan itself (differential-tested against
+`unicode-segmentation` in the unit tests).
+
 These modules start with one `#![allow(...)]` that relaxes only `indexing_slicing`,
 `arithmetic_side_effects`, `as_conversions` and the `cast_*` lints. Rewriting ~1,300 index,
 offset and cast sites with checked operations would cost measurable speed and break the 1:1

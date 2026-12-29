@@ -42,23 +42,31 @@
     clippy::let_and_return
 )]
 use crate::analysis::{Analyzer, AnalyzerSink};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// A rewrite of the raw field text, applied before tokenization (Lucene's
-/// `CharFilter`).
+/// `CharFilter`). Returning `Cow::Borrowed(text)` passes the text through
+/// without copying when no rewrite applies.
 pub trait CharFilter: Send + Sync {
     /// The rewritten text.
-    fn filter(&self, text: &str) -> String;
+    fn filter<'a>(&self, text: &'a str) -> Cow<'a, str>;
 }
+
+/// One token in flight through a token filter: term, position, start/end
+/// offsets. The term may borrow the analyzer's text when the filter keeps it
+/// unchanged.
+pub type FilterToken<'a> = (Cow<'a, str>, u32, u32, u32);
 
 /// A rewrite of the token stream, applied after tokenization (Lucene's
 /// `TokenFilter`).
 ///
 /// Terms, position increments and offsets may all change; a filter emits any
-/// tokens it drops as gaps by raising later increments.
+/// tokens it drops as gaps by raising later increments. Filters that keep a
+/// term unchanged should hand it back borrowed (no copy).
 pub trait TokenFilter: Send + Sync {
     /// The rewritten token stream, in order.
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)>;
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>>;
 }
 
 /// A full pipeline: char filter → base analyzer → ordered token filters.
@@ -99,27 +107,30 @@ impl Analyzer for FilteredAnalyzer {
         let filtered = self
             .char_filter
             .as_ref()
-            .map_or_else(|| text.to_string(), |f| f.filter(text));
-        let mut tokens = Vec::new();
-        struct Collector<'b> {
-            out: &'b mut Vec<(String, u32, u32, u32)>,
-            next: u32,
-        }
-        impl AnalyzerSink for Collector<'_> {
-            fn token(&mut self, t: &str, inc: u32, start: u32, end: u32) {
-                let pos = self.next.saturating_add(inc).saturating_sub(1);
-                self.out.push((t.to_string(), pos, start, end));
-                self.next = pos.saturating_add(1);
+            .map_or_else(|| Cow::Borrowed(text), |f| f.filter(text));
+        let mut tokens = {
+            struct Collector<'b> {
+                out: &'b mut Vec<FilterToken<'static>>,
+                next: u32,
             }
-        }
-        self.base.analyze(
-            field,
-            &filtered,
-            &mut Collector {
-                out: &mut tokens,
-                next: 0,
-            },
-        );
+            impl AnalyzerSink for Collector<'_> {
+                fn token(&mut self, t: &str, inc: u32, start: u32, end: u32) {
+                    let pos = self.next.saturating_add(inc).saturating_sub(1);
+                    self.out.push((Cow::Owned(t.to_string()), pos, start, end));
+                    self.next = pos.saturating_add(1);
+                }
+            }
+            let mut tokens: Vec<FilterToken<'static>> = Vec::new();
+            self.base.analyze(
+                field,
+                &filtered,
+                &mut Collector {
+                    out: &mut tokens,
+                    next: 0,
+                },
+            );
+            tokens
+        };
         for f in &self.token_filters {
             tokens = f.apply(tokens);
         }
@@ -129,7 +140,7 @@ impl Analyzer for FilteredAnalyzer {
         for (term, pos, start, end) in tokens {
             let inc = pos.saturating_sub(prev).max(1);
             prev = pos;
-            sink.token(term.as_str(), inc, start, end);
+            sink.token(term.as_ref(), inc, start, end);
         }
     }
 }
@@ -165,7 +176,7 @@ impl MappingCharFilter {
 }
 
 impl CharFilter for MappingCharFilter {
-    fn filter(&self, text: &str) -> String {
+    fn filter<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
         let mut i = 0usize;
@@ -186,7 +197,7 @@ impl CharFilter for MappingCharFilter {
                 i += ch_len;
             }
         }
-        out
+        Cow::Owned(out)
     }
 }
 
@@ -201,10 +212,18 @@ impl CharFilter for MappingCharFilter {
 pub struct AsciiFoldingFilter;
 
 impl TokenFilter for AsciiFoldingFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         tokens
             .into_iter()
-            .map(|(term, inc, s, e)| (fold_to_ascii(&term), inc, s, e))
+            .map(|(term, inc, s, e)| {
+                let folded = fold_to_ascii(&term);
+                let out = if folded == term.as_ref() {
+                    term
+                } else {
+                    Cow::Owned(folded)
+                };
+                (out, inc, s, e)
+            })
             .collect()
     }
 }
@@ -280,6 +299,46 @@ pub fn fold_to_ascii(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// EnglishPossessiveFilter
+// ---------------------------------------------------------------------------
+
+/// Strips a trailing `'s` / `’s` from each token (Lucene's
+/// `EnglishPossessiveFilter`). Positions and offsets are kept; a token of
+/// just `'s` becomes empty rather than dropped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnglishPossessiveFilter;
+
+impl TokenFilter for EnglishPossessiveFilter {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
+        tokens
+            .into_iter()
+            .map(|(term, inc, s, e)| {
+                let stripped = strip_possessive(&term);
+                let out = if stripped.len() == term.len() {
+                    term
+                } else {
+                    Cow::Owned(stripped.to_string())
+                };
+                (out, inc, s, e)
+            })
+            .collect()
+    }
+}
+
+/// Strip a trailing `'s` / `’s` from `term` (pass-through otherwise).
+#[must_use]
+pub fn strip_possessive(term: &str) -> &str {
+    let mut chars = term.char_indices().rev();
+    if chars.next().is_none_or(|(_, c)| c != 's') {
+        return term;
+    }
+    match chars.next() {
+        Some((i, '\'' | '\u{2019}')) => &term[..i],
+        _ => term,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PatternReplaceFilter (Lucene's `PatternReplaceFilter`)
 // ---------------------------------------------------------------------------
 
@@ -321,7 +380,7 @@ impl PatternReplaceFilter {
 }
 
 impl TokenFilter for PatternReplaceFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         tokens
             .into_iter()
             .map(|(term, inc, s, e)| {
@@ -330,7 +389,12 @@ impl TokenFilter for PatternReplaceFilter {
                 } else {
                     self.regex.replace(&term, self.replacement.as_str())
                 };
-                (replaced.to_string(), inc, s, e)
+                let out = if replaced == *term {
+                    term
+                } else {
+                    Cow::Owned(replaced.into_owned())
+                };
+                (out, inc, s, e)
             })
             .collect()
     }
@@ -367,7 +431,7 @@ impl NGramFilter {
 }
 
 impl TokenFilter for NGramFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         let mut out = Vec::new();
         for (term, inc, s, e) in tokens {
             let chars: Vec<char> = term.chars().collect();
@@ -377,7 +441,7 @@ impl TokenFilter for NGramFilter {
                 }
                 for start in 0..=(chars.len() - n) {
                     let gram: String = chars[start..start + n].iter().collect();
-                    out.push((gram, inc, s, e));
+                    out.push((Cow::Owned(gram), inc, s, e));
                 }
             }
         }
@@ -406,7 +470,7 @@ impl EdgeNGramFilter {
 }
 
 impl TokenFilter for EdgeNGramFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         let mut out = Vec::new();
         for (term, inc, s, e) in tokens {
             let chars: Vec<char> = term.chars().collect();
@@ -415,7 +479,7 @@ impl TokenFilter for EdgeNGramFilter {
                     EdgeSide::Front => chars[..n].iter().collect(),
                     EdgeSide::Back => chars[chars.len() - n..].iter().collect(),
                 };
-                out.push((gram, inc, s, e));
+                out.push((Cow::Owned(gram), inc, s, e));
             }
         }
         out
@@ -451,7 +515,7 @@ impl ShingleFilter {
 }
 
 impl TokenFilter for ShingleFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         let n = tokens.len();
         let mut out = Vec::new();
         for start in 0..n {
@@ -464,10 +528,10 @@ impl TokenFilter for ShingleFilter {
                     // offsets are contiguous only when no token was dropped
                     text.push(' ');
                 }
-                text.push_str(term);
+                text.push_str(term.as_ref());
                 end_pos = *e;
                 if width >= self.min {
-                    out.push((text.clone(), 1, *s0, end_pos));
+                    out.push((Cow::Owned(text.clone()), 1, *s0, end_pos));
                 }
             }
         }
@@ -601,19 +665,20 @@ fn char_class(c: char) -> CharClass {
 }
 
 impl TokenFilter for WordDelimiterFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         let mut out = Vec::new();
         for (term, inc, s, e) in tokens {
             let pieces = split_word_delimiters(&term);
             let joined: String = pieces.join("");
+            let unchanged = joined == *term;
             if self.preserve_original {
-                out.push((term.clone(), inc, s, e));
+                out.push((term, inc, s, e));
             }
             for p in &pieces {
-                out.push((p.clone(), inc, s, e));
+                out.push((Cow::Owned(p.clone()), inc, s, e));
             }
-            if self.catenate_all && joined != term && !pieces.is_empty() {
-                out.push((joined.clone(), inc, s, e));
+            if self.catenate_all && !unchanged && !pieces.is_empty() {
+                out.push((Cow::Owned(joined.clone()), inc, s, e));
             }
             if self.catenate_words {
                 let words: String = pieces
@@ -622,7 +687,7 @@ impl TokenFilter for WordDelimiterFilter {
                     .cloned()
                     .collect();
                 if words.len() > 1 && words != joined {
-                    out.push((words, inc, s, e));
+                    out.push((Cow::Owned(words), inc, s, e));
                 }
             }
             if self.catenate_numbers {
@@ -632,7 +697,7 @@ impl TokenFilter for WordDelimiterFilter {
                     .cloned()
                     .collect();
                 if nums.len() > 1 {
-                    out.push((nums, inc, s, e));
+                    out.push((Cow::Owned(nums), inc, s, e));
                 }
             }
             let _ = joined;
@@ -684,7 +749,7 @@ fn fnv1a(salted: &str, salt: u64) -> u64 {
 }
 
 impl TokenFilter for MinHashFilter {
-    fn apply(&self, tokens: Vec<(String, u32, u32, u32)>) -> Vec<(String, u32, u32, u32)> {
+    fn apply<'a>(&self, tokens: Vec<FilterToken<'a>>) -> Vec<FilterToken<'a>> {
         let n = tokens.len();
         if n == 0 {
             return tokens;
@@ -692,7 +757,7 @@ impl TokenFilter for MinHashFilter {
         // the shingle windows (Lucene partitions the stream into disjoint
         // shingle_len windows rather than sliding)
         let mut minima: Vec<Option<(u64, String)>> = vec![None; self.hashes];
-        let mut windows: Vec<Vec<&(String, u32, u32, u32)>> = Vec::new();
+        let mut windows: Vec<Vec<&FilterToken>> = Vec::new();
         if self.with_padding {
             let mut idx = 0usize;
             while idx < n {
@@ -716,7 +781,7 @@ impl TokenFilter for MinHashFilter {
             }
             let shingle: String = w
                 .iter()
-                .map(|(t, _, _, _)| t.as_str())
+                .map(|(t, _, _, _)| t.as_ref())
                 .collect::<Vec<_>>()
                 .join(" ");
             for bucket in 0..self.hashes {
@@ -735,7 +800,7 @@ impl TokenFilter for MinHashFilter {
             .enumerate()
             .map(|(bucket, slot)| {
                 let text = slot.map_or_else(|| String::from("MINHASH_NONE"), |(_, sh)| sh);
-                (format!("{bucket}:{text}"), 1, s0, e_last)
+                (Cow::Owned(format!("{bucket}:{text}")), 1, s0, e_last)
             })
             .collect()
     }
@@ -753,8 +818,16 @@ impl TokenFilter for MinHashFilter {
 pub struct HtmlStripCharFilter;
 
 /// Decode the common named entities and `&#N;`/`&#xH;` numeric entities.
+/// Text without `&` passes through without copying.
 #[must_use]
 pub fn decode_entities(text: &str) -> String {
+    match decode_entities_cow(text) {
+        Cow::Borrowed(b) => b.to_string(),
+        Cow::Owned(o) => o,
+    }
+}
+
+fn decode_entities_cow(text: &str) -> Cow<'_, str> {
     let named: &[(&str, &str)] = &[
         ("amp", "&"),
         ("lt", "<"),
@@ -766,15 +839,21 @@ pub fn decode_entities(text: &str) -> String {
         ("ndash", "\u{2013}"),
         ("hellip", "\u{2026}"),
     ];
-    let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'&') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            // one UTF-8 char
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(text.get(i..i + ch_len).unwrap_or(""));
-            i += ch_len;
+            // copy the run up to the next `&`
+            let next = bytes[i..]
+                .iter()
+                .position(|&b| b == b'&')
+                .map_or(bytes.len(), |p| i + p);
+            out.push_str(&text[i..next]);
+            i = next;
             continue;
         }
         let Some(semi) = text[i..].find(';') else {
@@ -783,24 +862,24 @@ pub fn decode_entities(text: &str) -> String {
             continue;
         };
         let entity = &text[i + 1..i + semi];
-        let decoded: Option<String> = if let Some(hex) = entity
+        let decoded: Option<Cow<'_, str>> = if let Some(hex) = entity
             .strip_prefix("#x")
             .or_else(|| entity.strip_prefix("#X"))
         {
             u32::from_str_radix(hex, 16)
                 .ok()
                 .and_then(char::from_u32)
-                .map(String::from)
+                .map(|c| Cow::Owned(c.to_string()))
         } else if let Some(dec) = entity.strip_prefix('#') {
             dec.parse::<u32>()
                 .ok()
                 .and_then(char::from_u32)
-                .map(String::from)
+                .map(|c| Cow::Owned(c.to_string()))
         } else {
             named
                 .iter()
                 .find(|(k, _)| *k == entity)
-                .map(|(_, v)| (*v).to_string())
+                .map(|(_, v)| Cow::Borrowed(*v))
         };
         if let Some(d) = decoded {
             out.push_str(&d);
@@ -810,19 +889,27 @@ pub fn decode_entities(text: &str) -> String {
             i += 1;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The tag-stripping half: comments, script/style bodies, and regular tags.
-fn strip_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Text without `<` passes through without copying.
+fn strip_html(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'<') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'<' {
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(text.get(i..i + ch_len).unwrap_or(""));
-            i += ch_len;
+            // copy the run up to the next `<`
+            let next = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |p| i + p);
+            out.push_str(&text[i..next]);
+            i = next;
             continue;
         }
         let rest = &text[i..];
@@ -869,12 +956,21 @@ fn strip_html(text: &str) -> String {
             None => i = bytes.len(),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 impl CharFilter for HtmlStripCharFilter {
-    fn filter(&self, text: &str) -> String {
-        decode_entities(&strip_html(text))
+    fn filter<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match strip_html(text) {
+            Cow::Borrowed(b) => match decode_entities_cow(b) {
+                Cow::Borrowed(_) => Cow::Borrowed(text),
+                Cow::Owned(o) => Cow::Owned(o),
+            },
+            Cow::Owned(s) => match decode_entities_cow(&s) {
+                Cow::Borrowed(_) => Cow::Owned(s),
+                Cow::Owned(o) => Cow::Owned(o),
+            },
+        }
     }
 }
 
@@ -885,6 +981,22 @@ mod tests {
 
     fn toks(text: &str) -> Vec<(String, u32, u32, u32)> {
         tokenize_offsets(&StandardAnalyzer::new(), "body", text)
+    }
+
+    /// Owned-term view of a filter result for comparisons.
+    fn owned(tokens: &[FilterToken<'_>]) -> Vec<(String, u32, u32, u32)> {
+        tokens
+            .iter()
+            .map(|(t, i, s, e)| (t.to_string(), *i, *s, *e))
+            .collect()
+    }
+
+    /// Convert analyzer output to an owned filter input.
+    fn cow_toks(tokens: Vec<(String, u32, u32, u32)>) -> Vec<FilterToken<'static>> {
+        tokens
+            .into_iter()
+            .map(|(t, i, s, e)| (std::borrow::Cow::Owned(t), i, s, e))
+            .collect()
     }
 
     #[test]
@@ -908,6 +1020,33 @@ mod tests {
         let f = AsciiFoldingFilter;
         let out = f.apply(vec![("café".into(), 1, 0, 4)]);
         assert_eq!(out[0].0, "cafe");
+    }
+
+    #[test]
+    fn english_possessive_strips_trailing_s() {
+        let f = EnglishPossessiveFilter;
+        let out = f.apply(vec![
+            ("bob's".into(), 1, 0, 5),
+            ("bob\u{2019}s".into(), 2, 5, 11),
+            ("ss".into(), 3, 11, 13),
+            ("plain".into(), 4, 13, 18),
+            ("'s".into(), 5, 18, 20),
+        ]);
+        assert_eq!(
+            owned(&out),
+            vec![
+                ("bob".to_string(), 1, 0, 5),
+                ("bob".to_string(), 2, 5, 11),
+                ("ss".to_string(), 3, 11, 13),
+                ("plain".to_string(), 4, 13, 18),
+                (String::new(), 5, 18, 20),
+            ]
+        );
+        assert_eq!(strip_possessive("bob's"), "bob");
+        assert_eq!(strip_possessive("bob\u{2019}s"), "bob");
+        assert_eq!(strip_possessive("plain"), "plain");
+        assert_eq!(strip_possessive("s"), "s");
+        assert_eq!(strip_possessive(""), "");
     }
 
     #[test]
@@ -997,15 +1136,15 @@ mod tests {
         let f = WordDelimiterFilter::new().preserve_original();
         let out = f.apply(vec![("PowerShot".into(), 1, 0, 9)]);
         assert_eq!(out[0].0, "PowerShot");
-        assert!(out[1..].contains(&("Power".to_string(), 1, 0, 9)));
-        assert!(out[1..].contains(&("Shot".to_string(), 1, 0, 9)));
+        assert!(owned(&out[1..]).contains(&("Power".to_string(), 1, 0, 9)));
+        assert!(owned(&out[1..]).contains(&("Shot".to_string(), 1, 0, 9)));
     }
 
     #[test]
     fn minhash_picks_minima_per_bucket() {
         let f = MinHashFilter::new(2, 3, false);
         let tokens = toks("alpha beta gamma delta epsilon zeta");
-        let out = f.apply(tokens);
+        let out = f.apply(cow_toks(tokens));
         // one hash per bucket
         assert_eq!(out.len(), 3);
         // each bucket token is its minimal shingle: verify by recomputation
@@ -1058,19 +1197,21 @@ mod tests {
         // "WiFi" so nothing extra is emitted
         let f = WordDelimiterFilter::new().catenate_words();
         let out = f.apply(vec![("Wi-Fi".into(), 1, 0, 5)]);
-        assert!(!out.contains(&("WiFi".to_string(), 1, 0, 5)));
+        assert!(!owned(&out).contains(&("WiFi".to_string(), 1, 0, 5)));
         let out = f.apply(vec![("Wi-Fi-42".into(), 1, 0, 8)]);
-        assert!(out.contains(&("WiFi".to_string(), 1, 0, 8)));
+        assert!(owned(&out).contains(&("WiFi".to_string(), 1, 0, 8)));
         // catenate_numbers: the numeric pieces joined
         let f = WordDelimiterFilter::new().catenate_numbers();
         let out = f.apply(vec![("v-42x9".into(), 1, 0, 6)]);
         // pieces: v, 42, x, 9 — numeric join "429" (len 2 > 1) emitted
-        assert!(out.contains(&("429".to_string(), 1, 0, 6)));
+        assert!(owned(&out).contains(&("429".to_string(), 1, 0, 6)));
         // Default impl = new()
         let f = WordDelimiterFilter::default();
         let out = f.apply(vec![("a-b".into(), 1, 0, 3)]);
         assert_eq!(
-            out.iter().map(|(t, _, _, _)| t.clone()).collect::<Vec<_>>(),
+            out.iter()
+                .map(|(t, _, _, _)| t.to_string())
+                .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
     }
@@ -1093,16 +1234,19 @@ mod tests {
         // with_padding pads short streams to the bucket count
         let f = MinHashFilter::new(2, 4, true);
         let tokens = toks("alpha beta");
-        let out = f.apply(tokens);
+        let out = f.apply(cow_toks(tokens));
         // one window + three padded buckets = 4 outputs
         assert_eq!(out.len(), 4);
         // without padding, a stream shorter than the shingle length yields no
         // windows: every bucket pads with the MINHASH_NONE token
         let f = MinHashFilter::new(2, 3, false);
         let tokens = toks("alpha");
-        let out = f.apply(tokens);
+        let out = f.apply(cow_toks(tokens));
         assert_eq!(out.len(), 3);
-        assert!(out.iter().all(|(t, _, _, _)| t.ends_with("MINHASH_NONE")));
+        assert!(
+            out.iter()
+                .all(|(t, _, _, _)| t.as_ref().ends_with("MINHASH_NONE"))
+        );
     }
 
     #[test]
